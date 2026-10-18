@@ -71,6 +71,7 @@ jobs:
           python3 -I .github/scripts/quarantine_list_test.py
           python3 -I .github/scripts/pytest_filter_argument_test.py
           python3 -I .github/scripts/quarantine_overlay_test.py
+          python3 -I .github/scripts/test_validate_containerfile_context.py
       # The EC2 runner gets ansible-core 2.15, and its template results differ
       # from the current version's. It does not run on Python 3.14.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7
