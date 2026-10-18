@@ -68,6 +68,11 @@ AB
   chmod +x "$3/bin/"*
 fi
 STUB
+cat > "${WORK}/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+echo "validator $*" >> "${STUB_LOG}"
+exit "${STUB_VALIDATOR_RC:-0}"
+STUB
 cat > "${WORK}/bin/oc" <<'STUB'
 #!/usr/bin/env bash
 echo "oc $*" >> "${STUB_LOG}"
@@ -106,7 +111,7 @@ reset() {
   rm -rf "${COMPONENT_STATE_DIR}"
   : > "${STUB_LOG}"
   : > "${GITHUB_OUTPUT}"
-  unset STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC
+  unset STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC STUB_VALIDATOR_RC
   export COMPONENTS_JSON_INPUT='[]'
 }
 
@@ -129,6 +134,11 @@ test_build_core_only() {
   # The first clone resolves OSAC_BRANCH; the other five reuse the commit it resolved to.
   assert_eq "$(count_calls '^git .* fetch .* deadbeef$')" 1 "git fetches of OSAC_BRANCH"
   assert_eq "$(count_calls '^git .* fetch .* abc123$')" 5 "git fetches of the commit the first clone resolved"
+  assert_eq "$(count_calls '^validator ')" 5 "Containerfile context validations"
+  local last_validator first_build
+  last_validator=$(grep -n '^validator ' "${STUB_LOG}" | tail -n 1 | cut -d: -f1)
+  first_build=$(grep -n '^podman build' "${STUB_LOG}" | head -n 1 | cut -d: -f1)
+  [[ "${last_validator}" -lt "${first_build}" ]] || fail "a build started before every context was validated"
 }
 
 test_build_ignores_overridden_core_keys() {
@@ -203,6 +213,14 @@ test_build_falls_back_when_mirror_pull_fails() {
   assert_contains "${OUT}" "could not pull ghcr.io/osac-project/ubi10-minimal" "fallback warning"
   assert_eq "$(count_calls '^podman tag ')" 0 "prepull retags after a failed pull"
   assert_eq "$(count_calls '^podman build')" 6 "podman build count"
+}
+
+test_build_fails_before_build_when_context_is_invalid() {
+  reset build_fails_before_build_when_context_is_invalid
+  export STUB_VALIDATOR_RC=1
+  run build
+  [[ "${RC}" -ne 0 ]] || fail "expected a non-zero exit"
+  assert_eq "$(count_calls '^podman build')" 0 "podman build count"
 }
 
 test_requires_state_dir() {
@@ -356,6 +374,7 @@ test_build_fails_when_podman_fails
 test_build_prepulls_and_retags_ubi_bases
 test_build_pulls_mirror_when_missing_locally
 test_build_falls_back_when_mirror_pull_fails
+test_build_fails_before_build_when_context_is_invalid
 test_requires_state_dir
 
 if [[ "${FAILED}" -ne 0 ]]; then
