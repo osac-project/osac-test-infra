@@ -77,6 +77,16 @@ AB
   chmod +x "$3/bin/"*
 fi
 STUB
+REAL_PYTHON3="$(command -v python3)"
+export REAL_PYTHON3
+cat > "${WORK}/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *validate_containerfile_context.py* ]]; then
+  echo "validator $*" >> "${STUB_LOG}"
+  exit "${STUB_VALIDATOR_RC:-0}"
+fi
+exec "${REAL_PYTHON3}" "$@"
+STUB
 cat > "${WORK}/bin/oc" <<'STUB'
 #!/usr/bin/env bash
 echo "oc $*" >> "${STUB_LOG}"
@@ -118,7 +128,9 @@ reset() {
   : > "${STUB_LOG}"
   rm -rf "${STUB_LOG}".failure-*
   : > "${GITHUB_OUTPUT}"
-  unset STUB_GATED_TAG STUB_FAILING_TAG STUB_FETCH_FAILURES STUB_BUILD_FAILURES STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC
+  unset STUB_GATED_TAG STUB_FAILING_TAG STUB_FETCH_FAILURES STUB_BUILD_FAILURES \
+    STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC \
+    STUB_VALIDATOR_RC
   export COMPONENTS_JSON_INPUT='[]'
 }
 
@@ -141,6 +153,11 @@ test_build_core_only() {
   # The first clone resolves OSAC_BRANCH; the other five reuse the commit it resolved to.
   assert_eq "$(count_calls '^git .* fetch .* deadbeef$')" 1 "git fetches of OSAC_BRANCH"
   assert_eq "$(count_calls '^git .* fetch .* abc123$')" 5 "git fetches of the commit the first clone resolved"
+  assert_eq "$(count_calls '^validator ')" 5 "Containerfile context validations"
+  local last_validator first_build
+  last_validator=$(grep -n '^validator ' "${STUB_LOG}" | tail -n 1 | cut -d: -f1)
+  first_build=$(grep -n '^podman build' "${STUB_LOG}" | head -n 1 | cut -d: -f1)
+  [[ "${last_validator}" -lt "${first_build}" ]] || fail "a build started before every context was validated"
 }
 
 test_build_ignores_overridden_core_keys() {
@@ -252,6 +269,14 @@ test_build_falls_back_when_mirror_pull_fails() {
   assert_contains "${OUT}" "could not pull ghcr.io/osac-project/ubi10-minimal" "fallback warning"
   assert_eq "$(count_calls '^podman tag ')" 0 "prepull retags after a failed pull"
   assert_eq "$(count_calls '^podman build')" 6 "podman build count"
+}
+
+test_build_fails_before_build_when_context_is_invalid() {
+  reset build_fails_before_build_when_context_is_invalid
+  export STUB_VALIDATOR_RC=1
+  run build
+  [[ "${RC}" -ne 0 ]] || fail "expected a non-zero exit"
+  assert_eq "$(count_calls '^podman build')" 0 "podman build count"
 }
 
 test_requires_state_dir() {
@@ -486,6 +511,11 @@ test_abort_without_a_build() {
   run abort
   assert_eq "${RC}" 0 "exit code (${OUT})"
 }
+
+# Keep the wall-clock concurrency assertion isolated from the validator
+# subprocesses started by every other test; run all remaining tests at once.
+test_build_runs_the_images_at_once
+unset -f test_build_runs_the_images_at_once
 
 # All at once: each test has its own state directory and call log.
 names=() pids=()
