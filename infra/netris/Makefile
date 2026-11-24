@@ -27,25 +27,15 @@ export OSAC_PULL_SECRET_PATH
 KUBECONFIG_ABS = $(abspath $(KUBECONFIG))
 OSAC_VM_KUBECONFIG_ABS = $(abspath $(OSAC_VM_KUBECONFIG))
 
-# Lab storage endpoint (OSAC-8073). The backend is vendor-neutral NFS or VAST;
-# both are reported to the suite through the same OSAC_STORAGE_* variables.
-LAB_STORAGE_BACKEND ?= nfs
-LAB_NFS_SERVER_IP ?= 192.168.123.10
-LAB_NFS_EXPORT ?= /srv/osac-storage
-LAB_NFS_SSH_HOST ?= osac@$(LAB_NFS_SERVER_IP)
-LAB_NFS_SSH_IDENTITY ?= /root/.ssh/lab-nfs
-LAB_NFS_LOG_PATH ?= /var/log/osac-nfs-clients.log
+# Lab VAST storage endpoint (OSAC-8073). Reported to the suite through the
+# OSAC_STORAGE_* variables so the suite stays backend-agnostic.
+LAB_VAST_DOMAIN ?= vast-5-4
 LAB_VAST_SERVER_IP ?= 192.168.124.20
 LAB_VAST_MGMT_IP ?= 192.168.16.60
 LAB_VAST_EXPORT ?= /lab-storage
 LAB_VAST_SSH_HOST ?= centos@$(LAB_VAST_MGMT_IP)
 LAB_VAST_SSH_IDENTITY ?= /root/.ssh/lab-vast
 LAB_VAST_LOG_PATH ?= /var/log/osac-vast-clients.log
-STORAGE_SERVER = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SERVER_IP),$(LAB_NFS_SERVER_IP))
-STORAGE_EXPORT = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_EXPORT),$(LAB_NFS_EXPORT))
-STORAGE_SSH_HOST = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SSH_HOST),$(LAB_NFS_SSH_HOST))
-STORAGE_SSH_IDENTITY = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SSH_IDENTITY),$(LAB_NFS_SSH_IDENTITY))
-STORAGE_LOG_PATH = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_LOG_PATH),$(LAB_NFS_LOG_PATH))
 
 # Public Make inputs are translated here into Ansible variables. User
 # EXTRA_VARS comes first; backend-owned deployment context and path mappings
@@ -109,13 +99,115 @@ deploy-infra: _check-osac-images
 
 # Additive lab storage endpoint (OSAC-8073). Safe to run against a live lab.
 deploy-storage:
-	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) -e netris_storage_backend=$(LAB_STORAGE_BACKEND)
+	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA)
+	@$(MAKE) --no-print-directory _storage-env
 
 verify-storage:
-	ansible-playbook playbooks/verify-storage.yml $(ANSIBLE_EXTRA) -e netris_storage_backend=$(LAB_STORAGE_BACKEND)
+	ansible-playbook playbooks/verify-storage.yml $(ANSIBLE_EXTRA)
 
 destroy-storage:
 	ansible-playbook playbooks/destroy-storage.yml $(ANSIBLE_EXTRA)
+	@if [ -f $(ENV_INFRA) ]; then sed -i '/^OSAC_STORAGE_/d' $(ENV_INFRA); fi
+
+# (Re)write the endpoint in .env.infra; deploy-osac calls it when the appliance runs.
+_storage-env:
+	@touch $(ENV_INFRA)
+	@sed -i '/^OSAC_STORAGE_/d' $(ENV_INFRA)
+	@printf '%s\n' \
+		'OSAC_STORAGE_NFS_SERVER=$(LAB_VAST_SERVER_IP)' \
+		'OSAC_STORAGE_NFS_EXPORT=$(LAB_VAST_EXPORT)' \
+		'OSAC_STORAGE_SSH_HOST=$(LAB_VAST_SSH_HOST)' \
+		'OSAC_STORAGE_SSH_IDENTITY=$(LAB_VAST_SSH_IDENTITY)' \
+		'OSAC_STORAGE_LOG_PATH=$(LAB_VAST_LOG_PATH)' \
+		>> $(ENV_INFRA)
+
+# After a green verify-storage: capture the appliance so later deploys clone it.
+capture-golden:
+	ansible-playbook playbooks/capture-golden.yml $(ANSIBLE_EXTRA)
+
+# The license is a one-month term, so a golden image is only usable for ~30
+# days from the install it was captured from. Report both dates, and fail when
+# fewer than LAB_VAST_GOLDEN_LICENSE_MIN_DAYS (14) remain.
+LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
+LAB_VAST_GOLDEN_REF ?=
+LAB_VAST_GOLDEN_LICENSE_MIN_DAYS ?= 14
+# Optional registry credentials file for oras (push and pull). oras looks in
+# ~/.docker/config.json by default, which does not exist on the lab; podman
+# stores its login in /run/user/0/containers/auth.json. CI logs in with
+# `oras login` instead and leaves this empty.
+LAB_VAST_REGISTRY_CONFIG ?=
+_ORAS_AUTH = $(if $(LAB_VAST_REGISTRY_CONFIG),--registry-config $(LAB_VAST_REGISTRY_CONFIG),)
+golden-info: LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
+golden-info:
+	$(abspath scripts/vast-golden-info.py) \
+		--meta $(LAB_VAST_GOLDEN_IMAGE).meta \
+		--min-days $(LAB_VAST_GOLDEN_LICENSE_MIN_DAYS)
+
+# Rebuild the golden image from the base image and (when a ref is set) publish
+# it. This is the periodic job: a full install re-activates the trial license,
+# capture-golden snapshots it, and push-golden copies it to the registry.
+build-golden:
+	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
+		echo "ERROR: set LAB_VAST_GOLDEN_REF (e.g. quay.io/<org>/osac-vast-golden:<tag>)" >&2; exit 2; fi
+	-$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta \
+		--min-days 0
+	$(MAKE) --no-print-directory destroy-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory deploy-storage EXTRA_VARS='lab_vast_use_golden=false $(EXTRA_VARS)'
+	$(MAKE) --no-print-directory verify-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory capture-golden EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory push-golden LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF)
+
+# Publish the captured golden (qcow2 + .meta) as an OCI artifact.
+push-golden:
+	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
+		echo "ERROR: set LAB_VAST_GOLDEN_REF" >&2; exit 2; fi
+	@if [ ! -f "$(LAB_VAST_GOLDEN_IMAGE)" ]; then \
+		echo "ERROR: $(LAB_VAST_GOLDEN_IMAGE) does not exist; run make capture-golden" >&2; exit 2; fi
+	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(_ORAS_AUTH) $(LAB_VAST_GOLDEN_REF) \
+		--artifact-type application/vnd.osac.vast-golden.v1 \
+		$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
+		$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta
+	$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta --min-days 0
+	@echo "published $(LAB_VAST_GOLDEN_REF)"
+
+# Publish the VAST UI on the lab host (like the OCP ingress on :9444).
+vast-ui-forward:
+	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) --tags lab_vast_ui
+
+# Re-align the VAST VIP policy routes. OSAC creates tenant VIP pools while it
+# onboards tenants, after deploy-storage ran, so their policy tables need the
+# same alignment before a client can mount them.
+vast-vip-routes:
+	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) --tags lab_vast_vip_routes
+
+# Remove OSAC-owned Netris objects left by a previous install. destroy-ocp runs
+# it so a fresh install does not collide with the old ExternalIPPool CIDR.
+netris-orphan-sweep:
+	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config)
+
+# Register the VAST backend and the NFS/BLOCK tiers the E2E storage suite
+# selects, and publish the tier names to .env.infra. Run after deploy-osac.
+setup-storage:
+	ansible-playbook playbooks/setup-storage.yml $(ANSIBLE_EXTRA)
+
+# Remove the Netris objects a test run created (tenant VPCs/VNets/Subnets/NAT/
+# ExternalIPs) while keeping the lab ExternalIPPool, so the cluster stays
+# installed and ready for another run. netris-orphan-sweep is the full reset
+# (everything, including the pool) used before a fresh install.
+clean-netris:
+	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config) --preserve-external-ip-pool
+
+# Remove the OSAC-owned objects (tenants, VIP pools, logins, views, quotas,
+# volumes) from the lab VAST appliance, keeping the lab's own objects.
+# destroy-ocp runs it too. Does nothing when the appliance is not running.
+# Deletes tenant data: it only targets LAB_VAST_MGMT_IP.
+LAB_VAST_ADMIN_USER ?= admin
+LAB_VAST_ADMIN_PASSWORD ?= 123456
+clean-vast:
+	@if ! virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then \
+		echo "VAST $(LAB_VAST_DOMAIN) is not running; nothing to clean"; exit 0; fi; \
+	$(abspath scripts/vast-orphan-sweep.py) --host $(LAB_VAST_MGMT_IP) \
+		--user $(LAB_VAST_ADMIN_USER) --password '$(LAB_VAST_ADMIN_PASSWORD)' $(if $(DRY_RUN),--dry-run)
 
 deploy-ocp:
 	@rm -f .evpn-values.yaml
@@ -129,13 +221,8 @@ deploy-osac:
 		'OSAC_VM_KUBECONFIG=$(if $(filter $(EVPN_DEPLOY_SUITES),$(DEPLOY_SUITE)),$(OSAC_VM_KUBECONFIG_ABS),$(KUBECONFIG_ABS))' \
 		'OSAC_PULL_SECRET_PATH=$(OSAC_PULL_SECRET_PATH)' \
 		'OSAC_E2E_FABRIC_SNAPSHOT_CMD=$(abspath scripts/fabric-snapshot.sh)' \
-		'OSAC_STORAGE_BACKEND=$(LAB_STORAGE_BACKEND)' \
-		'OSAC_STORAGE_NFS_SERVER=$(STORAGE_SERVER)' \
-		'OSAC_STORAGE_NFS_EXPORT=$(STORAGE_EXPORT)' \
-		'OSAC_STORAGE_SSH_HOST=$(STORAGE_SSH_HOST)' \
-		'OSAC_STORAGE_SSH_IDENTITY=$(STORAGE_SSH_IDENTITY)' \
-		'OSAC_STORAGE_LOG_PATH=$(STORAGE_LOG_PATH)' \
 		> $(ENV_INFRA)
+	@if virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then $(MAKE) --no-print-directory _storage-env; fi
 
 # VMaaS setup/gather is read-only: tenant resources remain owned by the suite fixtures.
 setup-vmaas: DEPLOY_SUITE = vmaas
@@ -171,6 +258,10 @@ test-maas-networking test-maas_networking:
 prepare-suite:
 	@case "$(DEPLOY_SUITE)" in caas|maas|bmaas|vmaas|full) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
 	$(MAKE) setup-$(DEPLOY_SUITE) DEPLOY_SUITE=$(DEPLOY_SUITE)
+	@if virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running && \
+	    KUBECONFIG=$(KUBECONFIG_ABS) kubectl -n $(OSAC_NAMESPACE) get configmap storage-operations-ig >/dev/null 2>&1; then \
+		$(MAKE) --no-print-directory setup-storage DEPLOY_SUITE=$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)'; \
+	fi
 
 # Persistent deployment playbooks prepare tenants and Netris networking before workloads.
 # The target name is unrelated to the DEPLOY_SUITE variable.
@@ -202,15 +293,6 @@ deploy-caas:
 	  -e 'caas_worker_count=$(CAAS_WORKER_COUNT)' \
 	  -e 'osac_test_tenant_name=$(OSAC_TEST_TENANT_NAME)' \
 	  $(ANSIBLE_EXTRA)
-
-destroy-osac:
-	@echo "=== Tearing down OSAC ==="
-	cd /opt/osac/osac-installer && KUBECONFIG=$(KUBECONFIG_ABS) make uninstall \
-		PLATFORM=openshift \
-		PROFILE=$(OSAC_PROFILE) \
-		NS=$(OSAC_NAMESPACE) 2>/dev/null || true
-	rm -rf /opt/osac
-	@rm -f $(ENV_INFRA)
 
 destroy-ocp:
 	ansible-playbook playbooks/destroy-ocp.yml $(OCP_ANSIBLE_EXTRA)
@@ -375,6 +457,7 @@ cleanup-dns:
 
 destroy-full:
 	ansible-playbook playbooks/destroy-full.yml $(ANSIBLE_EXTRA)
+	@if [ -f $(ENV_INFRA) ]; then sed -i '/^OSAC_STORAGE_/d' $(ENV_INFRA); fi
 
 # DEPLOY_SUITE=caas (default), maas, or bmaas — selects setup/deploy flow.
 redeploy-fresh redeploy-continue: SHELL := /bin/bash
@@ -410,11 +493,13 @@ health-check:
 # ─── .PHONY ────────────────────────────────────────────────────────
 
 .PHONY: deploy \
-        deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage deploy-ocp deploy-osac _check-osac-images \
+        deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
+        vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
+        golden-info build-golden push-golden \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
-        destroy-osac destroy-ocp destroy-infra destroy-setup destroy-full destroy-suite \
+        destroy-ocp destroy-infra destroy-setup destroy-full destroy-suite \
         destroy-caas force-destroy-caas \
         setup-maas deploy-maas destroy-maas force-destroy-maas \
         gather-infra gather-mgmt-cluster gather-caas \
