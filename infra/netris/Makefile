@@ -27,13 +27,25 @@ export OSAC_PULL_SECRET_PATH
 KUBECONFIG_ABS = $(abspath $(KUBECONFIG))
 OSAC_VM_KUBECONFIG_ABS = $(abspath $(OSAC_VM_KUBECONFIG))
 
-# Vendor-neutral NFS endpoint (OSAC-8073). These are the role defaults; the
-# storage-over-SNAT suite reads them through .env.infra.
+# Lab storage endpoint (OSAC-8073). The backend is vendor-neutral NFS or VAST;
+# both are reported to the suite through the same OSAC_STORAGE_* variables.
+LAB_STORAGE_BACKEND ?= nfs
 LAB_NFS_SERVER_IP ?= 192.168.123.10
 LAB_NFS_EXPORT ?= /srv/osac-storage
 LAB_NFS_SSH_HOST ?= osac@$(LAB_NFS_SERVER_IP)
 LAB_NFS_SSH_IDENTITY ?= /root/.ssh/lab-nfs
 LAB_NFS_LOG_PATH ?= /var/log/osac-nfs-clients.log
+LAB_VAST_SERVER_IP ?= 192.168.124.20
+LAB_VAST_MGMT_IP ?= 192.168.16.60
+LAB_VAST_EXPORT ?= /lab-storage
+LAB_VAST_SSH_HOST ?= centos@$(LAB_VAST_MGMT_IP)
+LAB_VAST_SSH_IDENTITY ?= /root/.ssh/lab-vast
+LAB_VAST_LOG_PATH ?= /var/log/osac-vast-clients.log
+STORAGE_SERVER = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SERVER_IP),$(LAB_NFS_SERVER_IP))
+STORAGE_EXPORT = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_EXPORT),$(LAB_NFS_EXPORT))
+STORAGE_SSH_HOST = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SSH_HOST),$(LAB_NFS_SSH_HOST))
+STORAGE_SSH_IDENTITY = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_SSH_IDENTITY),$(LAB_NFS_SSH_IDENTITY))
+STORAGE_LOG_PATH = $(if $(filter vast,$(LAB_STORAGE_BACKEND)),$(LAB_VAST_LOG_PATH),$(LAB_NFS_LOG_PATH))
 
 # Public Make inputs are translated here into Ansible variables. User
 # EXTRA_VARS comes first; backend-owned deployment context and path mappings
@@ -97,10 +109,13 @@ deploy-infra: _check-osac-images
 
 # Additive lab storage endpoint (OSAC-8073). Safe to run against a live lab.
 deploy-storage:
-	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA)
+	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) -e netris_storage_backend=$(LAB_STORAGE_BACKEND)
 
 verify-storage:
-	ansible-playbook playbooks/verify-storage.yml $(ANSIBLE_EXTRA)
+	ansible-playbook playbooks/verify-storage.yml $(ANSIBLE_EXTRA) -e netris_storage_backend=$(LAB_STORAGE_BACKEND)
+
+destroy-storage:
+	ansible-playbook playbooks/destroy-storage.yml $(ANSIBLE_EXTRA)
 
 deploy-ocp:
 	@rm -f .evpn-values.yaml
@@ -114,11 +129,12 @@ deploy-osac:
 		'OSAC_VM_KUBECONFIG=$(if $(filter $(EVPN_DEPLOY_SUITES),$(DEPLOY_SUITE)),$(OSAC_VM_KUBECONFIG_ABS),$(KUBECONFIG_ABS))' \
 		'OSAC_PULL_SECRET_PATH=$(OSAC_PULL_SECRET_PATH)' \
 		'OSAC_E2E_FABRIC_SNAPSHOT_CMD=$(abspath scripts/fabric-snapshot.sh)' \
-		'OSAC_STORAGE_NFS_SERVER=$(LAB_NFS_SERVER_IP)' \
-		'OSAC_STORAGE_NFS_EXPORT=$(LAB_NFS_EXPORT)' \
-		'OSAC_STORAGE_SSH_HOST=$(LAB_NFS_SSH_HOST)' \
-		'OSAC_STORAGE_SSH_IDENTITY=$(LAB_NFS_SSH_IDENTITY)' \
-		'OSAC_STORAGE_LOG_PATH=$(LAB_NFS_LOG_PATH)' \
+		'OSAC_STORAGE_BACKEND=$(LAB_STORAGE_BACKEND)' \
+		'OSAC_STORAGE_NFS_SERVER=$(STORAGE_SERVER)' \
+		'OSAC_STORAGE_NFS_EXPORT=$(STORAGE_EXPORT)' \
+		'OSAC_STORAGE_SSH_HOST=$(STORAGE_SSH_HOST)' \
+		'OSAC_STORAGE_SSH_IDENTITY=$(STORAGE_SSH_IDENTITY)' \
+		'OSAC_STORAGE_LOG_PATH=$(STORAGE_LOG_PATH)' \
 		> $(ENV_INFRA)
 
 # VMaaS setup/gather is read-only: tenant resources remain owned by the suite fixtures.
@@ -394,7 +410,7 @@ health-check:
 # ─── .PHONY ────────────────────────────────────────────────────────
 
 .PHONY: deploy \
-        deploy-setup setup-infra deploy-infra deploy-storage verify-storage deploy-ocp deploy-osac _check-osac-images \
+        deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage deploy-ocp deploy-osac _check-osac-images \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
