@@ -384,11 +384,54 @@ oc get installplan -A -o wide > "$MGMT_CLUSTER_DIR/olm/installplans.txt" 2>&1 ||
 oc get catalogsource -n openshift-marketplace -o yaml > "$MGMT_CLUSTER_DIR/olm/catalogsources.yaml" 2>&1 || true
 oc get pods -n openshift-marketplace -o wide > "$MGMT_CLUSTER_DIR/olm/marketplace-pods.txt" 2>&1 || true
 
+# Project the kubelet summary before writing anything to the artifact.
+collect_node_disk_usage() {
+    # Leave time for the rest of the gather even if several nodes are unreachable.
+    local deadline=$((SECONDS + 20)) nodes node remaining summary
+    if ! nodes=$(capture_with_timeout "disk stats node discovery" 6s oc --request-timeout=5s \
+        get nodes -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null) \
+        || [[ -z "$nodes" ]]; then
+        printf '%s\n' '{"status":"node-discovery-unavailable"}'
+        return
+    fi
+
+    while IFS= read -r node; do
+        remaining=$((deadline - SECONDS))
+        (( remaining > 6 )) && remaining=6
+        # Kubernetes node names are DNS subdomains and need no JSON escaping.
+        if (( remaining <= 0 )); then
+            printf '{"node":"%s","status":"collection-budget-exhausted"}\n' "$node"
+        elif summary=$(capture_with_timeout "node disk stats" "${remaining}s" \
+            oc --request-timeout=5s get --raw "/api/v1/nodes/${node}/proxy/stats/summary" 2>/dev/null \
+            | jq -cse --arg node "$node" '
+                def fs_stats:
+                    objects
+                    | ({capacityBytes, usedBytes, availableBytes, inodes, inodesUsed, inodesFree}
+                       | with_entries(.value |= (numbers // null))) + {time: (.time | strings // null)};
+                select(length == 1) | .[0] | select(.node | objects) | {
+                    node: $node,
+                    nodefs: (.node.fs | fs_stats // null),
+                    imagefs: (.node.runtime.imageFs | fs_stats // null),
+                    containerfs: (.node.runtime.containerFs | fs_stats // null),
+                    topPodsByEphemeralStorage: ((.pods | arrays | map({
+                        namespace: (.podRef.namespace | strings // null),
+                        name: (.podRef.name | strings // null),
+                        usedBytes: ."ephemeral-storage".usedBytes
+                    } | select(.usedBytes | numbers)) | sort_by(.usedBytes) | reverse | .[:10]) // null)
+                }' 2>/dev/null); then
+            printf '%s\n' "$summary"
+        else
+            printf '{"node":"%s","status":"unavailable"}\n' "$node"
+        fi
+    done <<< "$nodes"
+}
+
 echo "Collecting node resource usage..."
 oc adm top node > "$MGMT_CLUSTER_DIR/node-resources.txt" 2>&1 || true
 oc adm top pod -n "${E2E_NAMESPACE}" --sort-by=memory > "$MGMT_CLUSTER_DIR/pod-resources.txt" 2>&1 || true
 oc get nodes -o wide > "$MGMT_CLUSTER_DIR/nodes.txt" 2>&1 || true
 oc describe node > "$MGMT_CLUSTER_DIR/node-describe.txt" 2>&1 || true
+collect_node_disk_usage > "$MGMT_CLUSTER_DIR/node-disk-usage.jsonl" || true
 
 echo "Collecting cluster operator status..."
 oc get co > "$MGMT_CLUSTER_DIR/clusteroperators.txt" 2>&1 || true
