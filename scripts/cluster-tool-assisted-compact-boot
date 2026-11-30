@@ -37,6 +37,8 @@ if [[ "${relative_path}" != "${runner_name}/_work/_temp/pull-secret.json" ||
 fi
 
 runner_temp="${runner_home}/action-runners/${runner_name}/_work/_temp"
+[[ "${pull_secret}" == "${runner_temp}/pull-secret.json" ]] ||
+  { echo "Pull secret must use the absolute runner temp path" >&2; exit 2; }
 for dir in "${runner_home}/action-runners" "${runner_home}/action-runners/${runner_name}" \
            "${runner_home}/action-runners/${runner_name}/_work" "${runner_temp}"; do
   [[ -d "${dir}" && ! -L "${dir}" ]] ||
@@ -79,12 +81,55 @@ stop_watchdog() {
 }
 trap stop_watchdog EXIT
 
+secret_dir=$(mktemp -d /run/osac-assisted-secret.XXXXXXXX)
+chmod 0700 "${secret_dir}"
+cleanup_secret() {
+  stop_watchdog
+  rm -rf -- "${secret_dir}"
+}
+trap cleanup_secret EXIT
+/usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
+  "${pull_secret}" "${secret_dir}/pull-secret.json"
+pull_secret="${secret_dir}/pull-secret.json"
+
+state_file=/root/.config/cluster-tool/state.json
+if [[ ${#resume_args[@]} -eq 0 ]]; then
+  if jq -e --arg clone "${clone_id}" '.clones[$clone] != null' "${state_file}" >/dev/null; then
+    echo "Clone '${clone_id}' already exists; refusing to start watchdog" >&2
+    exit 1
+  fi
+else
+  jq -e --arg clone "${clone_id}" --arg flavor "${flavor}" \
+    '.clones[$clone].flavor == $flavor and .clones[$clone].topology == "compact"' \
+    "${state_file}" >/dev/null ||
+    { echo "Resume clone does not match requested flavor" >&2; exit 1; }
+fi
+boot_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
 /usr/bin/python3 "${cluster_tool_path}" compact-boot \
   --flavor "${flavor}" --name "${clone_id}" --host local \
   --pull-secret "${pull_secret}" "${resume_args[@]}" &
 boot_pid=$!
-/usr/local/sbin/assisted-compact-watchdog.py "${clone_id}" "${source_prefix}" "${boot_pid}" &
-watchdog_pid=$!
+if [[ ${#resume_args[@]} -eq 0 ]]; then
+  # cluster-tool records the clone in root state after its flavor checks and
+  # before writing clone disks. Do not repair a rejected or stale clone.
+  for ((attempt = 0; attempt < 600; attempt++)); do
+    if jq -e --arg clone "${clone_id}" --arg flavor "${flavor}" \
+        '.clones[$clone].flavor == $flavor and .clones[$clone].topology == "compact" and
+         .clones[$clone].status == "booting"' "${state_file}" >/dev/null 2>&1; then
+      /usr/local/sbin/assisted-compact-watchdog.py \
+        "${clone_id}" "${source_prefix}" "${boot_pid}" "${boot_started}" &
+      watchdog_pid=$!
+      break
+    fi
+    [[ "$(ps -o stat= -p "${boot_pid}" 2>/dev/null)" != Z* ]] || break
+    sleep 2
+  done
+else
+  /usr/local/sbin/assisted-compact-watchdog.py \
+    "${clone_id}" "${source_prefix}" "${boot_pid}" "${boot_started}" &
+  watchdog_pid=$!
+fi
 if wait "${boot_pid}"; then
   rc=0
 else

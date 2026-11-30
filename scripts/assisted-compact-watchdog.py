@@ -24,9 +24,9 @@ def fail(message):
     raise SystemExit(message)
 
 
-if len(sys.argv) != 4 or os.geteuid() != 0:
-    fail("Usage (as root): assisted-compact-watchdog.py CLONE SOURCE_PREFIX BOOT_PID")
-clone, source_prefix, boot_pid_text = sys.argv[1:]
+if len(sys.argv) != 5 or os.geteuid() != 0:
+    fail("Usage (as root): assisted-compact-watchdog.py CLONE SOURCE_PREFIX BOOT_PID BOOT_STARTED")
+clone, source_prefix, boot_pid_text, boot_started_text = sys.argv[1:]
 if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,29}[a-z0-9])?", clone):
     fail("Invalid clone ID")
 if not re.fullmatch(r"test-infra-cluster-[a-f0-9]{8}", source_prefix):
@@ -34,6 +34,12 @@ if not re.fullmatch(r"test-infra-cluster-[a-f0-9]{8}", source_prefix):
 if not boot_pid_text.isdecimal() or int(boot_pid_text) < 2:
     fail("Invalid boot process ID")
 boot_pid = int(boot_pid_text)
+try:
+    boot_started = datetime.fromisoformat(boot_started_text.replace("Z", "+00:00"))
+    if boot_started.tzinfo is None:
+        raise ValueError("Boot time must include a timezone")
+except ValueError:
+    fail("Invalid boot start time")
 clone_dir = Path("/var/lib/libvirt/images") / clone
 kubeconfig = clone_dir / "clone.kubeconfig"
 running = True
@@ -87,6 +93,15 @@ def age_seconds(timestamp):
         return (datetime.now(timezone.utc) - created).total_seconds()
     except ValueError:
         return 0
+
+
+def created_during_boot(timestamp):
+    if not timestamp:
+        return False
+    try:
+        return datetime.fromisoformat(timestamp.replace("Z", "+00:00")) > boot_started
+    except ValueError:
+        return False
 
 
 def expected_source_node(name):
@@ -188,7 +203,7 @@ def repair_ovn_and_controller():
     # Snapshot pods can report Ready from their old status. Count only pods
     # created during this boot when deciding whether a controller can move.
     ready_ovn = sum(1 for pod in ovn_pods if ready_containers(pod) and
-                    0 < age_seconds((pod.get("metadata") or {}).get("creationTimestamp")) < 30 * 60)
+                    created_during_boot((pod.get("metadata") or {}).get("creationTimestamp")))
     for pod in mco.get("items", []):
         metadata, spec = pod.get("metadata") or {}, pod.get("spec") or {}
         name, node = metadata.get("name", ""), spec.get("nodeName", "")
@@ -238,23 +253,40 @@ def clear_transient_mcd_errors():
         return
     for node in nodes.get("items", []):
         metadata = node.get("metadata") or {}
-        name, annotations = metadata.get("name", ""), metadata.get("annotations") or {}
+        name = metadata.get("name", "")
         if not re.fullmatch(r"master-0-[012]", name) or name in cleared_mcd:
             continue
-        reason = annotations.get("machineconfiguration.openshift.io/reason", "")
-        ready = any(condition.get("type") == "Ready" and condition.get("status") == "True"
-                    for condition in (node.get("status") or {}).get("conditions") or [])
-        if (ready and age_seconds(metadata.get("creationTimestamp")) > 60 and
-                annotations.get("machineconfiguration.openshift.io/state") == "Degraded" and
-                annotations.get("machineconfiguration.openshift.io/currentConfig") ==
-                annotations.get("machineconfiguration.openshift.io/desiredConfig") and
-                reason.startswith("failed to set annotations on node:") and
-                ("Timeout" in reason or "connection reset by peer" in reason)):
-            result = oc("annotate", "node", name, "machineconfiguration.openshift.io/state=Done",
-                        "machineconfiguration.openshift.io/reason-", "--overwrite")
+        for _ in range(3):
+            metadata = node.get("metadata") or {}
+            annotations = metadata.get("annotations") or {}
+            reason = annotations.get("machineconfiguration.openshift.io/reason", "")
+            ready = any(condition.get("type") == "Ready" and condition.get("status") == "True"
+                        for condition in (node.get("status") or {}).get("conditions") or [])
+            current_config = annotations.get("machineconfiguration.openshift.io/currentConfig")
+            version = metadata.get("resourceVersion")
+            if not (ready and version and age_seconds(metadata.get("creationTimestamp")) > 60 and
+                    annotations.get("machineconfiguration.openshift.io/state") == "Degraded" and
+                    current_config and current_config ==
+                    annotations.get("machineconfiguration.openshift.io/desiredConfig") and
+                    reason.startswith("failed to set annotations on node:") and
+                    ("Timeout" in reason or "connection reset by peer" in reason)):
+                break
+            patch = [
+                {"op": "test", "path": "/metadata/resourceVersion", "value": version},
+                {"op": "replace", "path": "/metadata/annotations/machineconfiguration.openshift.io~1state",
+                 "value": "Done"},
+                {"op": "remove", "path": "/metadata/annotations/machineconfiguration.openshift.io~1reason"},
+            ]
+            result = oc("patch", "node", name, "--type=json", "-p", json.dumps(patch))
             if result is not None and result.returncode == 0:
                 cleared_mcd.add(name)
                 print(f"Cleared transient MCD API error on {name}", flush=True)
+                break
+            # A changed resourceVersion can mean a new MCD failure. Re-read
+            # every condition before trying another patch.
+            node = get_json("node", name)
+            if node is None:
+                break
 
 
 def repair_etcd_endpoints():
@@ -302,10 +334,11 @@ def repair_etcd_endpoints():
         updated = {key: old_to_new[value] for key, value in data.items()}
         result = oc("patch", "cm", "etcd-endpoints", "-n", "openshift-etcd",
                     "--type=merge", "-p", json.dumps({"data": updated}))
-        if result is None or result.returncode != 0:
+        if result is not None and result.returncode != 0:
             return
         etcd_operator_restart_pending = True
-        print("Replaced captured etcd member IPs with clone node IPs", flush=True)
+        if result is not None:
+            print("Replaced captured etcd member IPs with clone node IPs", flush=True)
     if etcd_operator_restart_pending:
         result = oc("rollout", "restart", "deployment/etcd-operator", "-n",
                     "openshift-etcd-operator")

@@ -18,10 +18,24 @@ command -v grpcurl >/dev/null || { echo "grpcurl is required" >&2; exit 1; }
 domain=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')
 [[ -n "${domain}" ]] || { echo "Cluster ingress domain is unavailable" >&2; exit 1; }
 address="fulfillment-internal-api-${OSAC_NAMESPACE}.${domain}:443"
+route_host=$(oc get route fulfillment-internal-api -n "${OSAC_NAMESPACE}" -o jsonpath='{.spec.host}')
+[[ "${route_host}" == "${address%:443}" ]] || {
+  echo "Fulfillment route hostname does not match the expected cluster domain" >&2
+  exit 1
+}
+ca_file=$(mktemp)
+trap 'rm -f -- "${ca_file}"' EXIT
+# The internal API Route uses TLS passthrough. Its certificate is issued by
+# OSAC's default-ca ClusterIssuer, not by the OpenShift ingress router.
+if ! oc get secret default-ca -n cert-manager \
+    -o jsonpath='{.data.tls\.crt}' | base64 -d > "${ca_file}" || [[ ! -s "${ca_file}" ]]; then
+  echo "Could not read the clone's fulfillment route CA" >&2
+  exit 1
+fi
 token=$(oc create token admin -n "${OSAC_NAMESPACE}" --duration 10m --as system:admin)
 registered=false
 for ((attempt = 1; attempt <= 10; attempt++)); do
-  if response=$(grpcurl -insecure -max-time 20 -H "Authorization: Bearer ${token}" \
+  if response=$(grpcurl -cacert "${ca_file}" -max-time 20 -H "Authorization: Bearer ${token}" \
       -d '{"object":{"metadata":{"name":"tenant1"}}}' \
       "${address}" osac.private.v1.Tenants/Create 2>&1); then
     registered=true
@@ -80,10 +94,15 @@ def quantity(value):
 
 
 nodes = json.loads(subprocess.check_output(["oc", "get", "nodes", "-o", "json"]))["items"]
+masters = [node for node in nodes if re.fullmatch(r"master-0-[0-2]", node["metadata"]["name"])]
+if len(masters) != 3 or {node["metadata"]["name"] for node in masters} != {
+    "master-0-0", "master-0-1", "master-0-2"
+}:
+    raise SystemExit("Expected exactly three compact masters")
 choices = []
-for node in nodes:
+for node in masters:
     name = node["metadata"]["name"]
-    if not re.fullmatch(r"master-0-[0-2]", name):
+    if node["spec"].get("unschedulable"):
         continue
     if not any(c.get("type") == "Ready" and c.get("status") == "True"
                for c in node["status"].get("conditions", [])):
@@ -97,8 +116,8 @@ for node in nodes:
     free = allocatable - quantity(request.group(1))
     choices.append((free, name))
 
-if len(choices) != 3:
-    raise SystemExit("Expected three Ready compact masters")
+if not choices:
+    raise SystemExit("No Ready, schedulable compact master is available")
 best_free, best_node = max(choices)
 # virt-launcher asks for 8500Mi. Keep a small margin for storage jobs.
 minimum = quantity("8628Mi")

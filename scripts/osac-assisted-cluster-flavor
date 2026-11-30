@@ -32,7 +32,7 @@ case "${ACTION}" in
       chronyc tracking | grep -Eq '^Leap status[[:space:]]*:[[:space:]]*Normal$' &&
       chronyc accheck 192.168.127.10 | grep -q 'Access allowed' ||
       fail "Host chronyd must be synchronized and serve the Assisted source network."
-    for helper in osac-assisted-cluster-tool cluster-tool-assisted-compact-boot assisted-compact-watchdog.py osac-compact-dns osac-cluster-kubeconfig; do
+    for helper in osac-assisted-cluster-tool cluster-tool-assisted-compact-boot assisted-compact-watchdog.py osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
       [[ -x "/usr/local/sbin/${helper}" ]] ||
         fail "Missing /usr/local/sbin/${helper}; run install-osac-privileged-helper.sh."
     done
@@ -86,6 +86,14 @@ fi
 [[ "${OPENSHIFT_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
   fail "Invalid OpenShift version '${OPENSHIFT_VERSION}'. Expected MAJOR.MINOR or MAJOR.MINOR.PATCH."
 [[ "${FLAVOR_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]] || fail "Invalid flavor name."
+[[ "${CLUSTER_TOPOLOGY}" == sno || "${CLUSTER_TOPOLOGY}" == mno ]] ||
+  fail "Unsupported cluster topology '${CLUSTER_TOPOLOGY}'. Choose sno or mno."
+[[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] ||
+  fail "Assisted flavor name must match this workflow run and topology."
+[[ -f /root/.config/cluster-tool/config && -f /root/.config/cluster-tool/servers.json &&
+   -f /root/.config/cluster-tool/state.json && -s /root/.config/cluster-tool/cluster-tool.key &&
+   -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
+  fail "cluster-tool is not configured for root on this runner."
 
 RUNNER_HOME=$(getent passwd "${RUNNER_USER}" | cut -d: -f6)
 RUNNER_UID=$(id -u "${RUNNER_USER}")
@@ -95,17 +103,12 @@ RUNNER_TEMP_DIR="${PULL_SECRET_FILE%/pull-secret.json}"
 [[ -d "${RUNNER_TEMP_DIR}" && ! -L "${RUNNER_TEMP_DIR}" &&
    "$(stat -c '%u' -- "${RUNNER_TEMP_DIR}")" == "${RUNNER_UID}" ]] ||
   fail "Runner temp directory is not a runner-owned directory."
-[[ ! -L "${PULL_SECRET_FILE}" && -f "${PULL_SECRET_FILE}" && -s "${PULL_SECRET_FILE}" ]] ||
-  fail "The pull secret must be a non-empty regular file."
-[[ "$(stat -c '%u' -- "${PULL_SECRET_FILE}")" == "${RUNNER_UID}" ]] ||
-  fail "The pull secret must be owned by ${RUNNER_USER}."
 [[ ! -L "${WORK_ROOT}" ]] || fail "Refusing to use a symlinked helper work root."
 install -d -o root -g root -m 0700 "${WORK_ROOT}"
 [[ "$(stat -c '%u:%a' "${WORK_ROOT}")" == "0:700" ]] || fail "Invalid helper work-root ownership or mode."
 [[ ! -e "${RUN_WORKDIR}" ]] || fail "Work directory for this run already exists."
 install -d -o root -g root -m 0700 "${RUN_WORKDIR}"
-install -o root -g root -m 0600 "${PULL_SECRET_FILE}" "${RUN_WORKDIR}/pull-secret.json"
-PULL_SECRET_FILE="${RUN_WORKDIR}/pull-secret.json"
+trap 'rm -f -- "${RUN_WORKDIR}/pull-secret.json"' EXIT
 
 ATI_REF=83fab407fb19efe9191e85ecbea5babcc53b8028
 CLUSTER_TOOL_REF=8d3be5059469ec8c6e6d5b224a53eea3864ecdb0
@@ -138,11 +141,6 @@ case "${CLUSTER_TOPOLOGY}" in
     fail "Unsupported cluster topology '${CLUSTER_TOPOLOGY}'. Choose sno or mno."
     ;;
 esac
-
-[[ -f /root/.config/cluster-tool/config && -f /root/.config/cluster-tool/servers.json &&
-   -f /root/.config/cluster-tool/state.json && -s /root/.config/cluster-tool/cluster-tool.key &&
-   -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
-  fail "cluster-tool is not configured for root on this runner."
 
 delete_hub_namespace() {
   command -v kubectl >/dev/null 2>&1 || return 0
@@ -194,13 +192,14 @@ cleanup_source_cluster() {
   local source_iso=""
   local domain pool network volume
   trap - EXIT INT TERM
+  rm -f -- "${RUN_WORKDIR}/pull-secret.json" || true
   update_source_host_alias remove || true
   if [[ -d "${ATI_DIR}" ]]; then
     echo "Cleaning Assisted Test Infra resources for '${CLUSTER_ID}'..."
-    if [[ -s "${tfvars}" ]]; then
-      primary_network=$(jq -r '.libvirt_network_name // empty' "${tfvars}")
-      secondary_network=$(jq -r '.libvirt_secondary_network_name // empty' "${tfvars}")
-      source_iso=$(jq -r '.image_path // empty' "${tfvars}")
+    if [[ -s "${tfvars}" ]] && jq -e . "${tfvars}" >/dev/null 2>&1; then
+      primary_network=$(jq -r '.libvirt_network_name // empty' "${tfvars}" 2>/dev/null || true)
+      secondary_network=$(jq -r '.libvirt_secondary_network_name // empty' "${tfvars}" 2>/dev/null || true)
+      source_iso=$(jq -r '.image_path // empty' "${tfvars}" 2>/dev/null || true)
     fi
     while IFS= read -r domain; do
       [[ "${domain}" == "${DOMAIN_PREFIX}"* ]] || continue
@@ -236,12 +235,19 @@ cleanup_source_cluster() {
     delete_hub_namespace
     rm -rf "${ATI_DIR}"
   fi
-  rm -f -- "${RUN_WORKDIR}/pull-secret.json"
+  if [[ "${status}" -ne 0 || "${CLUSTER_TOPOLOGY}" == sno ||
+        ! -s "${RUN_WORKDIR}/flavor-name" ]]; then
+    rm -rf -- "${CLUSTER_TOOL_DIR}"
+  fi
   exit "${status}"
 }
 trap cleanup_source_cluster EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+/usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
+  "${PULL_SECRET_FILE}" "${RUN_WORKDIR}/pull-secret.json"
+PULL_SECRET_FILE="${RUN_WORKDIR}/pull-secret.json"
 
 git clone --quiet https://github.com/openshift/assisted-test-infra.git "${ATI_DIR}"
 git -C "${ATI_DIR}" checkout --detach "${ATI_REF}"
@@ -645,13 +651,44 @@ new_vip_wait = '''            short_name = shlex.quote(node["role"])
                                 "sudo mv /etc/kubernetes/manifests/keepalived.yaml "
                                 "/var/tmp/keepalived.yaml.osac-assisted-disabled", identity)
                             for release_attempt in range(30):
-                                if _vm(node["ip"], vip_present, identity,
-                                       check=False).returncode != 0:
+                                released = _vm(
+                                    node["ip"],
+                                    f"if {vip_present}; then echo PRESENT; else echo ABSENT; fi",
+                                    identity, check=False)
+                                if released.returncode == 0 and released.stdout.strip() == "ABSENT":
                                     break
                                 time.sleep(2)
                             else:
-                                sys.exit(f"Duplicate API VIP did not release on {node['role']}. "
+                                restored = _vm(
+                                    node["ip"],
+                                    "sudo mv /var/tmp/keepalived.yaml.osac-assisted-disabled "
+                                    "/etc/kubernetes/manifests/keepalived.yaml",
+                                    identity, check=False)
+                                sys.exit(f"Duplicate API VIP did not release on {node['role']} "
+                                         f"(keepalived restore rc={restored.returncode}). "
                                          f"Log: {work}/clone.log")
+                            peer_serving = False
+                            for peer in nodes:
+                                if peer["role"] == node["role"]:
+                                    continue
+                                serving = _vm(
+                                    peer["ip"],
+                                    f"if {vip_present} && {api_healthy}; then echo SERVING; "
+                                    "else echo UNAVAILABLE; fi",
+                                    identity, check=False)
+                                if serving.returncode == 0 and serving.stdout.strip() == "SERVING":
+                                    peer_serving = True
+                                    break
+                            if not peer_serving:
+                                restored = _vm(
+                                    node["ip"],
+                                    "sudo mv /var/tmp/keepalived.yaml.osac-assisted-disabled "
+                                    "/etc/kubernetes/manifests/keepalived.yaml",
+                                    identity, check=False)
+                                sys.exit(
+                                    f"No healthy peer serves API VIP after release on {node['role']} "
+                                    f"(keepalived restore rc={restored.returncode}). "
+                                    f"Log: {work}/clone.log")
                             _clone_log(work, f"disabled duplicate API VIP on {node['role']}")
                             break
                 result = env.run(f"{clone_oc} get node {short_name} -o json", check=False)'''

@@ -32,10 +32,19 @@ with_cluster_key() {
   ' osac-cluster-key "$@"
 }
 
+auth_for_flavor() {
+  local flavor="$1"
+  [[ "${flavor}" =~ ^osac-(sno|mno)-([1-9][0-9]{0,19})-([1-9][0-9]{0,3})$ ]] ||
+    fail "Assisted flavor name must include the topology, run ID, and attempt."
+  export REGISTRY_AUTH_FILE="/root/.config/containers/osac-assisted-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}/pull-secret.json"
+  [[ -s "${REGISTRY_AUTH_FILE}" ]] || fail "Job-scoped registry auth is missing."
+}
+
 case "${1:-}" in
   flavor)
     shift
     if [[ "${1:-}" == create ]]; then
+      auth_for_flavor "${4:-}"
       with_cluster_key /usr/local/sbin/osac-assisted-cluster-flavor "$@"
     fi
     exec /usr/local/sbin/osac-assisted-cluster-flavor "$@"
@@ -43,12 +52,14 @@ case "${1:-}" in
   cluster-tool)
     shift
     if [[ "${1:-}" == boot ]]; then
+      auth_for_flavor "${2:-}"
       with_cluster_key /usr/local/sbin/osac-assisted-cluster-tool "$@"
     fi
     exec /usr/local/sbin/osac-assisted-cluster-tool "$@"
     ;;
   compact-boot)
     shift
+    auth_for_flavor "${1:-}"
     with_cluster_key /usr/local/sbin/cluster-tool-assisted-compact-boot "$@"
     ;;
   kubeconfig)
@@ -60,17 +71,31 @@ case "${1:-}" in
     exec /usr/local/sbin/osac-compact-dns "$@"
     ;;
   auth-stage)
-    [[ $# -eq 1 ]] || fail "Usage: osac-privileged auth-stage"
-    source_file="${CALLER_HOME}/.config/containers/auth.json"
-    [[ -f "${source_file}" && ! -L "${source_file}" &&
-       "$(stat -c '%u' -- "${source_file}")" == "${PKEXEC_UID}" ]] ||
-      fail "Registry auth must be a caller-owned regular file."
+    [[ $# -eq 4 && "$2" =~ ^[1-9][0-9]{0,19}$ && "$3" =~ ^[1-9][0-9]{0,3}$ ]] ||
+      fail "Usage: osac-privileged auth-stage RUN_ID ATTEMPT PULL_SECRET"
+    auth_dir="/root/.config/containers/osac-assisted-${2}-${3}"
+    [[ ! -e "${auth_dir}" ]] || fail "Registry auth directory already exists."
     install -d -o root -g root -m 0700 /root/.config/containers
-    install -o root -g root -m 0600 "${source_file}" /root/.config/containers/auth.json
+    install -d -o root -g root -m 0700 "${auth_dir}"
+    /usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret "$4" "${auth_dir}/pull-secret.json"
     ;;
   auth-clean)
-    [[ $# -eq 1 ]] || fail "Usage: osac-privileged auth-clean"
-    rm -f /root/.config/containers/auth.json
+    [[ $# -eq 3 && "$2" =~ ^[1-9][0-9]{0,19}$ && "$3" =~ ^[1-9][0-9]{0,3}$ ]] ||
+      fail "Usage: osac-privileged auth-clean RUN_ID ATTEMPT"
+    auth_dir="/root/.config/containers/osac-assisted-${2}-${3}"
+    if [[ -e "${auth_dir}" ]]; then
+      [[ -d "${auth_dir}" && ! -L "${auth_dir}" &&
+         "$(stat -c '%u:%a' -- "${auth_dir}")" == '0:700' ]] ||
+        fail "Unexpected registry auth directory."
+      rm -rf -- "${auth_dir}"
+    fi
+    ;;
+  disk-available)
+    [[ $# -eq 1 ]] || fail "Usage: osac-privileged disk-available"
+    data_root=$(sed -n 's/^CLUSTER_TOOL_DATA=//p' /root/.config/cluster-tool/config)
+    [[ "${data_root}" == /* && "${data_root}" != *$'\n'* &&
+       -d "${data_root}/overlays" ]] || fail "Invalid root cluster-tool overlay directory."
+    exec df -B1 --output=avail -- "${data_root}/overlays"
     ;;
   bridge-down|bridge-delete)
     [[ $# -eq 2 && "$2" =~ ^br-[a-zA-Z0-9_.-]{1,12}$ ]] ||

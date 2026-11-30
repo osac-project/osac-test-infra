@@ -159,13 +159,21 @@ jobs:
       - name: Check Assisted flavor runner helper
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
+          FLAVOR_NAME: ${{ inputs.flavor-name }}
         run: |
+          [[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] || {
+            echo "::error::Flavor name must match this workflow run and topology."
+            exit 2
+          }
           if ! podman info >/dev/null; then
             echo "::error::The runner user cannot use rootless Podman. Configure user namespaces before running this workflow."
             exit 1
           fi
           /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor check "${CLUSTER_TOPOLOGY}"
           bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
+
+      - name: Scan test source before building its image
+        run: bash scripts/scan-assisted-source.sh "$GITHUB_WORKSPACE"
 
       - name: Stage local Assisted secrets
         uses: ./.github/actions/stage-local-assisted-secrets
@@ -197,24 +205,30 @@ jobs:
           echo "Released flavor lock."
 
           # --- Clean up stale clone resources ---
-          # Remove stale compact DNS entries before destroying a previous MNO clone.
-          if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
-          fi
           # Destroy any leftover clone from a previous run attempt, then
           # remove orphaned Linux bridges that survive virsh net-destroy
           # (e.g. from interrupted teardowns). Only targets bridges matching
           # this clone's truncated name — safe with concurrent jobs.
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>/dev/null || true
-          SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
-          COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
-          while IFS= read -r bridge; do
-            if [[ "${bridge}" == "${SNO_BRIDGE_PREFIX}"* || "${bridge}" == "${COMPACT_BRIDGE_PREFIX}"* ]]; then
-              echo "Removing stale bridge ${bridge}..."
-              /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-down "${bridge}" 2>/dev/null || true
-              /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-delete "${bridge}" 2>/dev/null || true
-            fi
-          done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
+          clone_destroyed=false
+          if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>&1; then
+            clone_destroyed=true
+          fi
+          if [[ "${clone_destroyed}" == true && "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
+            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
+          fi
+          if [[ "${CLUSTER_TOPOLOGY}" != "mno" || "${clone_destroyed}" == true ]]; then
+            SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
+            COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
+            while IFS= read -r bridge; do
+              if [[ "${bridge}" == "${SNO_BRIDGE_PREFIX}"* || "${bridge}" == "${COMPACT_BRIDGE_PREFIX}"* ]]; then
+                echo "Removing stale bridge ${bridge}..."
+                /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-down "${bridge}" 2>/dev/null || true
+                /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-delete "${bridge}" 2>/dev/null || true
+              fi
+            done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
+          else
+            echo "Preserving compact bridges because stale clone destruction failed."
+          fi
 
       - name: Boot cluster clone
         id: boot
@@ -248,6 +262,21 @@ jobs:
           fi
           chmod 600 "$RUNNER_TEMP/kubeconfig"
 
+      - name: Fetch component source
+        if: inputs.component-repo != ''
+        env:
+          COMPONENT_REPO: ${{ inputs.component-repo }}
+          COMPONENT_REF: ${{ inputs.component-ref }}
+        run: |
+          [[ "${COMPONENT_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || exit 2
+          echo "Cloning ${COMPONENT_REPO}@${COMPONENT_REF}..."
+          git clone --depth 1 --branch "${COMPONENT_REF}" \
+            "https://github.com/${COMPONENT_REPO}.git" "$RUNNER_TEMP/component-src"
+
+      - name: Scan component source before building its image
+        if: inputs.component-repo != ''
+        run: bash scripts/scan-assisted-source.sh "$RUNNER_TEMP/component-src"
+
       - name: Build and load component image
         if: inputs.component-repo != ''
         env:
@@ -259,10 +288,6 @@ jobs:
           COMPONENT_BUILD_TYPE: ${{ inputs.component-build-type }}
         run: |
           COMPONENT_TAG="localhost/component-pr:${GITHUB_RUN_ID}"
-
-          echo "Cloning ${COMPONENT_REPO}@${COMPONENT_REF}..."
-          git clone --depth 1 --branch "${COMPONENT_REF}" \
-            "https://github.com/${COMPONENT_REPO}.git" "$RUNNER_TEMP/component-src"
 
           # --- Build component image ---
           SRC="$RUNNER_TEMP/component-src"
@@ -391,6 +416,7 @@ jobs:
       - name: Install infrastructure operators
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ inputs.installer-ref }}
           INSTALLER_REPO: ${{ inputs.installer-repo }}
           TEST_REF: ${{ inputs.test-ref }}
@@ -404,6 +430,10 @@ jobs:
           fi
           command -v jq >/dev/null || { echo "jq is required on the runner" >&2; exit 1; }
           command -v yq >/dev/null || { echo "yq is required on the runner" >&2; exit 1; }
+          [[ ${#OSAC_NAMESPACE} -le 63 && "${OSAC_NAMESPACE}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+            echo "Invalid OSAC namespace" >&2
+            exit 2
+          }
           [[ "${INSTALLER_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
             echo "Invalid installer repository" >&2
             exit 2
@@ -418,6 +448,7 @@ jobs:
             "https://github.com/${INSTALLER_REPO}.git" "$INSTALLER_REF"
           git -C "$INSTALLER_CLONE" checkout FETCH_HEAD
           echo "Installer source: $(git -C "$INSTALLER_CLONE" rev-parse HEAD)"
+          bash "$GITHUB_WORKSPACE/scripts/scan-assisted-source.sh" "$INSTALLER_CLONE"
           if [[ -d "$INSTALLER_CLONE/osac-installer" ]]; then
             INSTALLER_DIR="$INSTALLER_CLONE/osac-installer"
           else
@@ -425,7 +456,7 @@ jobs:
           fi
           echo "INSTALLER_DIR=$INSTALLER_DIR" >> "$GITHUB_ENV"
           cd "$INSTALLER_DIR"
-          make install-infra PLATFORM=openshift PROFILE=vmaas-ci NS="${{ inputs.namespace }}"
+          make install-infra PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}"
 
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
@@ -434,23 +465,24 @@ jobs:
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           AAP_LICENSE_FILE: ${{ runner.temp }}/aap-license.zip
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
         run: |
           cd "$INSTALLER_DIR"
           make install-osac AAP_LICENSE_FILE="$AAP_LICENSE_FILE" \
-            PLATFORM=openshift PROFILE=vmaas-ci NS="${{ inputs.namespace }}"
-          for tenant in "${{ inputs.namespace }}" shared; do
+            PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}"
+          for tenant in "${OSAC_NAMESPACE}" shared; do
             oc apply -f - <<EOF
           apiVersion: osac.openshift.io/v1alpha1
           kind: Tenant
           metadata:
             name: ${tenant}
-            namespace: ${{ inputs.namespace }}
+            namespace: ${OSAC_NAMESPACE}
           spec: {}
           EOF
           done
           DOMAIN=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')
-          GRPC_ADDR="fulfillment-api-${{ inputs.namespace }}.${DOMAIN}:443"
-          GRPC_TOKEN=$(oc create token admin -n "${{ inputs.namespace }}" \
+          GRPC_ADDR="fulfillment-api-${OSAC_NAMESPACE}.${DOMAIN}:443"
+          GRPC_TOKEN=$(oc create token admin -n "${OSAC_NAMESPACE}" \
             --duration 10m --as system:admin)
           ready=false
           for ((attempt = 1; attempt <= 30; attempt++)); do
@@ -534,6 +566,8 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/test-output"
 
+          # The test container reaches the cloned cluster API through host libvirt
+          # bridges and host DNS; rootless Podman's bridge cannot reach that network.
           podman run --rm --network=host \
             -v "${KUBECONFIG_PATH}":/root/.kube/config:ro,Z \
             -v "${RUNNER_TEMP}/pull-secret.json":/root/pull-secret:ro,Z \

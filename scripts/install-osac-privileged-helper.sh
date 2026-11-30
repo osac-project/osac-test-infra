@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 for helper in osac-privileged osac-assisted-cluster-flavor osac-assisted-cluster-tool \
               cluster-tool-assisted-compact-boot assisted-compact-watchdog.py \
-              osac-compact-dns osac-cluster-kubeconfig; do
+              osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
   install -o root -g root -m 0755 "${SCRIPT_DIR}/${helper}" "/usr/local/sbin/${helper}"
 done
 printf '%s\n' "${CALLER_USER}" > /etc/osac-assisted-caller

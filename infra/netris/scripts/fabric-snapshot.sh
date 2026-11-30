@@ -61,6 +61,7 @@ fi
 
 WORK="$(mktemp -d)" || fail "cannot create a temporary directory"
 trap 'rm -rf -- "${WORK}"' EXIT
+trap 'exit 124' TERM
 chmod 700 "${WORK}"
 (umask 077 && : > "${WORK}/jar")
 
