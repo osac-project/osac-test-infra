@@ -79,7 +79,14 @@ write_pending_bmh_names() {
     local tmp
     tmp="$(mktemp)"
     if [[ $# -gt 0 ]]; then
-        printf '%s\n' "$@" >"$tmp"
+        # This function runs under "if", so a failed printf does not abort.
+        # Leave the previous pending file in place until the new one is complete.
+        if ! printf '%s\n' "$@" >"$tmp"; then
+            rm -f "$tmp"
+            echo "ERROR: failed to record BareMetalHost names for a later delete" >&2
+            cleanup_failed=1
+            return 1
+        fi
     fi
     if ! mv "$tmp" "$PENDING_BMH_FILE"; then
         rm -f "$tmp"

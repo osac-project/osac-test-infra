@@ -157,6 +157,11 @@ class ProofPayloadTest(unittest.TestCase):
         )
         self.assertFalse(
             prove_bmi._retryable_poll_error(
+                prove_bmi.GrpcError("svc", "Failed to dial target host: no such host", "")
+            )
+        )
+        self.assertFalse(
+            prove_bmi._retryable_poll_error(
                 prove_bmi.GrpcError("svc", "x509: certificate signed by unknown authority", "")
             )
         )
@@ -263,6 +268,51 @@ class ProofPayloadTest(unittest.TestCase):
                 code = prove_bmi.main(["--delete", "--namespace", "osac-bmaas-lab", "--state-file", str(state_path)])
             self.assertEqual(code, 0)
 
+    def test_delete_uses_the_recorded_tenant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(
+                '{"tenant": "lab-other", "api": "api.example:443", "vnet_id": "vnet-1"}'
+            )
+            with (
+                mock.patch.dict(os.environ, {"OSAC_TENANT": ""}),
+                mock.patch("prove_bmi._api_address", return_value="api.example:443"),
+                mock.patch("prove_bmi._token", return_value="not-used"),
+                mock.patch("prove_bmi.ingress_ca_file", return_value="/tmp/ca.crt"),
+                mock.patch.object(prove_bmi.Api, "call", return_value={}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = prove_bmi.main(
+                    ["--delete", "--namespace", "osac-e2e-ci", "--state-file", str(state_path)]
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse(state_path.exists())
+
+    def test_delete_without_resources_does_not_contact_the_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text('{"tenant": "osac-e2e-ci", "api": "api.example:443"}')
+            with mock.patch("prove_bmi._api_address", side_effect=AssertionError("route lookup")):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    code = prove_bmi.main(["--delete", "--state-file", str(state_path)])
+            self.assertEqual(code, 0)
+            self.assertIn("removed the checkpoint", output.getvalue())
+            self.assertFalse(state_path.exists())
+
+    def test_a_call_timeout_stays_within_the_default(self) -> None:
+        api = prove_bmi.Api(address="api.example:443", token="not-used", ca_file="/tmp/ca.crt", call_timeout=30)
+        seen: dict[str, float] = {}
+
+        def run(command, **kwargs):
+            seen["timeout"] = kwargs["timeout"]
+            return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+        with mock.patch("prove_bmi.subprocess.run", side_effect=run):
+            api.call("svc", timeout=120)
+            self.assertEqual(seen["timeout"], 30)
+            api.call("svc", timeout=5)
+            self.assertEqual(seen["timeout"], 5)
+
     def test_a_late_poll_reply_is_not_accepted(self) -> None:
         clock = {"now": 0.0}
 
@@ -293,7 +343,13 @@ class ProofPayloadTest(unittest.TestCase):
             workspace = root / "workspace"
             (workspace / "scripts").mkdir(parents=True)
             gather = workspace / "scripts" / "gather-osac-logs.sh"
-            gather.write_text("#!/bin/sh\nprintf partial > \"$1/partial-cluster.txt\"\nexit 0\n")
+            invoked = root / "gather-invoked"
+            gather.write_text(
+                "#!/bin/sh\n"
+                'printf partial > "$1/partial-cluster.txt"\n'
+                f"printf invoked > {invoked}\n"
+                "exit 0\n"
+            )
             gather.chmod(0o755)
             bindir = root / "bin"
             bindir.mkdir()
@@ -322,6 +378,42 @@ class ProofPayloadTest(unittest.TestCase):
             self.assertEqual(staged.read_text(), "kept\n")
             self.assertFalse((root / "osac-artifacts" / "partial-cluster.txt").exists())
             self.assertTrue((root / "osac-artifacts" / ".redaction-complete").is_file())
+            self.assertEqual(invoked.read_text(), "invoked")
+
+    def test_unmarked_agentless_diagnostics_are_removed(self) -> None:
+        script = ROOT / ".github" / "scripts" / "collect-artifacts.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            partial = root / "osac-artifacts" / "agentless-net"
+            partial.mkdir(parents=True)
+            (partial / "partial.txt").write_text("unfinished\n")
+            (root / "kubeconfig").write_text("cluster\n")
+            workspace = root / "workspace"
+            (workspace / "scripts").mkdir(parents=True)
+            gather = workspace / "scripts" / "gather-osac-logs.sh"
+            gather.write_text("#!/bin/sh\nexit 0\n")
+            gather.chmod(0o755)
+            bindir = root / "bin"
+            bindir.mkdir()
+            (bindir / "timeout").write_text("#!/bin/sh\nshift\n\"$@\"\nexit 0\n")
+            (bindir / "timeout").chmod(0o755)
+            (bindir / "oc").write_text("#!/bin/sh\nexit 1\n")
+            (bindir / "oc").chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{bindir}:{env['PATH']}"
+            env["RUNNER_TEMP"] = str(root)
+            env["GITHUB_WORKSPACE"] = str(workspace)
+            env["KUBECONFIG"] = str(root / "kubeconfig")
+            completed = subprocess.run(
+                ["bash", str(script)],
+                cwd=root,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(partial.exists())
 
     def test_interrupted_checkpoint_keeps_the_previous_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +639,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("${dest}/.collection-complete", stage["run"])
         upload = (ROOT / ".github" / "actions" / "upload-artifacts" / "action.yml").read_text()
         self.assertIn("agentless-net/.collection-complete", upload)
+        self.assertLess(upload.index("AGENTLESS_DIAGNOSTICS=true"), upload.index('FAIL_CLOSED=true'))
+        self.assertIn("command -v podman", CALLER.read_text())
+        self.assertIn("command -v podman", WORKFLOW.read_text())
         self.assertNotIn("osac-ec2-runner-artifacts", stage["run"])
         self.assertLess(steps.index(stage), steps.index(gather))
         host_action = (ROOT / ".github" / "actions" / "gather-ec2-runner-artifacts" / "action.yml").read_text()

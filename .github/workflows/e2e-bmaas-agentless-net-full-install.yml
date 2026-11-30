@@ -36,7 +36,7 @@ on:
         description: "Commands to verify on the box before the install"
         required: false
         type: string
-        default: "dnf install -y ansible-core python3-pip make; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make"
+        default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
       osac-repo:
         description: "Override osac mono-repo git URI -- empty means upstream"
         required: false

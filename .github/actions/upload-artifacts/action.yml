@@ -143,15 +143,28 @@ runs:
         fi
 
         COMPACT_DIAGNOSTICS=false
+        AGENTLESS_DIAGNOSTICS=false
         if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
           COMPACT_DIAGNOSTICS=true
+        fi
+        if [[ -f "${ARTIFACT_DIR}/agentless-net/.collection-complete" ]]; then
+          AGENTLESS_DIAGNOSTICS=true
         fi
 
         # The post-upload scanner reads the artifacts of this run. A private
         # publication never lands there, so nothing would catch what a failed
         # or incomplete scan lets through: fail closed, as for compact-boot.
-        FAIL_CLOSED=${COMPACT_DIAGNOSTICS}
-        SCAN_SUBJECT="compact-boot diagnostics"
+        # A completed Agentless bundle is the same kind of diagnostic upload.
+        FAIL_CLOSED=false
+        SCAN_SUBJECT="artifacts"
+        if [[ "${COMPACT_DIAGNOSTICS}" == "true" ]]; then
+          FAIL_CLOSED=true
+          SCAN_SUBJECT="compact-boot diagnostics"
+        fi
+        if [[ "${AGENTLESS_DIAGNOSTICS}" == "true" ]]; then
+          FAIL_CLOSED=true
+          SCAN_SUBJECT="Agentless diagnostics"
+        fi
         if [[ -n "${PRIVATE_REPO}" ]]; then
           FAIL_CLOSED=true
           SCAN_SUBJECT="artifacts bound for ${PRIVATE_REPO}"

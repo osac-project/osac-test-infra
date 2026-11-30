@@ -119,7 +119,7 @@ def _grpc_code(detail: str) -> str:
     return match.group(1) if match else ""
 
 
-_DIAL_TIMEOUT = re.compile(r"(?i)(context deadline exceeded|failed to dial|i/o timeout)")
+_DIAL_TIMEOUT = re.compile(r"(?i)(context deadline exceeded|i/o timeout)")
 _PERMANENT_TRANSPORT = re.compile(r"(?i)(certificate|x509|tls:|unauth|permission denied|invalid credentials)")
 
 
@@ -181,7 +181,7 @@ class Api:
             service=service,
             data=data,
         )
-        limit = self.call_timeout if timeout is None else timeout
+        limit = self.call_timeout if timeout is None else min(timeout, self.call_timeout)
         if limit <= 0:
             raise CallTimeout(f"{service} timed out after {limit}s")
         timed_out = False
@@ -574,22 +574,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=int, default=2700)
     parser.add_argument("--interval-seconds", type=int, default=20)
     args = parser.parse_args(argv)
-    # prove-bmi.sh records the namespace when OSAC_TENANT is unset. destroy-bmaas.sh
-    # passes only --namespace, so the same default has to apply here.
-    if not args.tenant:
-        args.tenant = os.environ.get("OSAC_TENANT") or args.namespace
-
     state_path = Path(args.state_file)
     if args.delete and not state_path.is_file():
         print(f"no proof state at {state_path}; nothing to delete")
         return 0
+
+    loaded: dict[str, str] | None = None
+    if args.delete:
+        loaded = _load_state(state_path)
+        if not any(loaded.get(key) for key in _RESOURCE_KEYS):
+            state_path.unlink()
+            print(f"no proof resources in {state_path}; removed the checkpoint")
+            return 0
+
+    # Creation uses the namespace when no tenant was given. Deletion uses the
+    # tenant stored in the checkpoint, so a later shell without OSAC_TENANT can
+    # still remove the resources. An explicit tenant that does not match is rejected.
+    env_tenant = os.environ.get("OSAC_TENANT") or ""
+    if not args.tenant:
+        if env_tenant:
+            args.tenant = env_tenant
+        elif loaded and loaded.get("tenant"):
+            args.tenant = loaded["tenant"]
+        else:
+            args.tenant = args.namespace
+
     api = Api(
         address=_api_address(args.namespace),
         token=_token(args.namespace),
         ca_file=ingress_ca_file(args.namespace),
     )
     if args.delete:
-        state = _load_state(state_path)
+        assert loaded is not None
+        state = loaded
         _bind_identity(state, state_path, tenant=args.tenant, api_address=api.address)
         if not delete_proof(api, state, state_path):
             return 1

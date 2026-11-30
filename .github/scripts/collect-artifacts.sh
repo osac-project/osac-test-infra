@@ -27,6 +27,12 @@ rm -f "${ARTIFACT_DIR}/.redaction-complete"
 # into that bundle or cause the upload gate to discard it. compact-boot is the
 # helper-validated bundle. agentless-net is the staged BMaaS bundle, marked
 # only after its copy finishes.
+# A copy that stops early leaves this directory without the marker. Do not
+# publish that partial tree when cluster collection later succeeds.
+if [[ -d "${ARTIFACT_DIR}/agentless-net" ]] \
+  && [[ ! -f "${ARTIFACT_DIR}/agentless-net/.collection-complete" ]]; then
+  rm -rf -- "${ARTIFACT_DIR:?}/agentless-net"
+fi
 completed=()
 if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
   completed+=(compact-boot)
