@@ -50,8 +50,14 @@ for spec in "${COMPONENTS[@]}"; do
         containerfile_name="$(basename "$file")"
     fi
     if [[ "$build_type" == "ansible-builder" ]]; then
-        /usr/bin/python3 -m pip install --ignore-installed --quiet 'ansible-builder~=3.0'
-        ansible-builder create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
+        # Keep ansible-builder off the system Python. deploy-fabric runs
+        # ansible-playbook from that interpreter after this build.
+        venv="${RUNNER_TEMP:-/tmp}/osac-ansible-builder-venv"
+        if [[ ! -x "${venv}/bin/ansible-builder" ]]; then
+            /usr/bin/python3 -m venv "$venv"
+            "${venv}/bin/pip" install --quiet 'ansible-builder~=3.0'
+        fi
+        "${venv}/bin/ansible-builder" create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
         podman build -t "$tag" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
     else
         build_context="${src}/${context}"

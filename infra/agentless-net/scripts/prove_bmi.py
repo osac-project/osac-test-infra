@@ -228,15 +228,49 @@ def _load_state(path: Path) -> dict[str, str]:
     return {str(key): str(value) for key, value in loaded.items() if value}
 
 
+_RESOURCE_KEYS = (
+    "vnet_id",
+    "subnet_id",
+    "type_id",
+    "disk_image_id",
+    "catalog_id",
+    "bmi_id",
+)
+
+
+def _bind_identity(state: dict[str, str], state_path: Path, *, tenant: str, api_address: str) -> None:
+    """Reject a checkpoint recorded for another tenant or API."""
+    recorded_tenant = state.get("tenant", "")
+    recorded_api = state.get("api", "")
+    has_resources = any(state.get(key) for key in _RESOURCE_KEYS)
+    if has_resources and (not recorded_tenant or not recorded_api):
+        raise RuntimeError(f"{state_path} has resource ids without a tenant and API identity")
+    if recorded_tenant and recorded_tenant != tenant:
+        raise RuntimeError(f"{state_path} belongs to tenant {recorded_tenant}, not {tenant}")
+    if recorded_api and recorded_api != api_address:
+        raise RuntimeError(f"{state_path} belongs to API {recorded_api}, not {api_address}")
+    changed = False
+    if state.get("tenant") != tenant:
+        state["tenant"] = tenant
+        changed = True
+    if state.get("api") != api_address:
+        state["api"] = api_address
+        changed = True
+    if changed:
+        _save_state(state_path, state)
+
+
 def create_proof(
     api: Api,
     *,
     tenant: str,
+    api_address: str,
     disk_image_ref: str,
     template_name: str,
     state_path: Path,
 ) -> dict[str, str]:
     state = _load_state(state_path)
+    _bind_identity(state, state_path, tenant=tenant, api_address=api_address)
 
     def remember(key: str, value: str) -> None:
         state[key] = value
@@ -519,7 +553,9 @@ def main(argv: list[str] | None = None) -> int:
         if not state_path.is_file():
             print(f"no proof state at {state_path}; nothing to delete")
             return 0
-        if not delete_proof(api, json.loads(state_path.read_text()), state_path):
+        state = _load_state(state_path)
+        _bind_identity(state, state_path, tenant=args.tenant, api_address=api.address)
+        if not delete_proof(api, state, state_path):
             return 1
         state_path.unlink()
         return 0
@@ -527,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     state = create_proof(
         api,
         tenant=args.tenant,
+        api_address=api.address,
         disk_image_ref=args.disk_image_ref,
         template_name=args.template,
         state_path=state_path,

@@ -96,7 +96,20 @@ restore_host_bridge_sysctls() {
         echo "ERROR: failed to restore net.bridge.bridge-nf-call-ip6tables; keeping ${STATE_FILE}." >&2
         return 1
     fi
-    sudo rm -f "$SYSCTL_FILE" "$STATE_FILE"
+    # This function runs under "||", so a failed rm does not abort on its own.
+    # Remove the override first and keep the checkpoint until that removal is verified.
+    if ! sudo rm -f "$SYSCTL_FILE"; then
+        echo "ERROR: failed to remove ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
+        echo "ERROR: ${SYSCTL_FILE} is still present; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    if ! sudo rm -f "$STATE_FILE"; then
+        echo "ERROR: restored the runtime sysctls but could not remove ${STATE_FILE}." >&2
+        return 1
+    fi
     info "Restored bridge netfilter sysctls"
 }
 
@@ -131,13 +144,22 @@ prepare_failed() {
         fi
     fi
     if [[ "$sysctl_file_written" -eq 1 ]]; then
+        restored=0
         if [[ "$sysctl_file_existed" -eq 1 && -n "$sysctl_backup" ]]; then
-            sudo tee "$SYSCTL_FILE" <"$sysctl_backup" >/dev/null || true
+            if sudo tee "$SYSCTL_FILE" <"$sysctl_backup" >/dev/null; then
+                restored=1
+            else
+                echo "ERROR: failed to restore ${SYSCTL_FILE}; keeping ${sysctl_backup}." >&2
+            fi
+        elif sudo rm -f "$SYSCTL_FILE"; then
+            restored=1
         else
-            sudo rm -f "$SYSCTL_FILE" || true
+            echo "ERROR: failed to remove ${SYSCTL_FILE}." >&2
         fi
-    fi
-    if [[ -n "$sysctl_backup" ]]; then
+        if [[ "$restored" -eq 1 && -n "$sysctl_backup" ]]; then
+            rm -f "$sysctl_backup" || true
+        fi
+    elif [[ -n "$sysctl_backup" ]]; then
         rm -f "$sysctl_backup" || true
     fi
     exit "$status"

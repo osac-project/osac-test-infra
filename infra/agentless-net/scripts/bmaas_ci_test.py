@@ -171,7 +171,9 @@ class ProofPayloadTest(unittest.TestCase):
         test_token = "not-used"
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
-            state_path.write_text('{"vnet_id": "vnet-1"}')
+            state_path.write_text(
+                '{"tenant": "osac-e2e-ci", "api": "api.example:443", "vnet_id": "vnet-1"}'
+            )
             with (
                 mock.patch("prove_bmi._api_address", return_value="api.example:443"),
                 mock.patch("prove_bmi._token", return_value=test_token),
@@ -187,7 +189,9 @@ class ProofPayloadTest(unittest.TestCase):
         test_token = "not-used"
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
-            state_path.write_text('{"vnet_id": "vnet-1"}')
+            state_path.write_text(
+                '{"tenant": "osac-e2e-ci", "api": "api.example:443", "vnet_id": "vnet-1"}'
+            )
             with (
                 mock.patch("prove_bmi._api_address", return_value="api.example:443"),
                 mock.patch("prove_bmi._token", return_value=test_token),
@@ -198,6 +202,19 @@ class ProofPayloadTest(unittest.TestCase):
                 code = prove_bmi.main(["--delete", "--state-file", str(state_path)])
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(state_path.read_text())["vnet_id"], "vnet-1")
+
+    def test_delete_rejects_a_checkpoint_without_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text('{"vnet_id": "vnet-1"}')
+            with (
+                mock.patch("prove_bmi._api_address", return_value="api.example:443"),
+                mock.patch("prove_bmi._token", return_value="not-used"),
+                mock.patch("prove_bmi.ingress_ca_file", return_value="/tmp/ca.crt"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    prove_bmi.main(["--delete", "--state-file", str(state_path)])
+            self.assertTrue(state_path.exists())
 
     def test_interrupted_checkpoint_keeps_the_previous_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,11 +239,14 @@ class ProofPayloadTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
-            state_path.write_text('{"vnet_id": "vnet-kept"}')
+            state_path.write_text(
+                '{"tenant": "osac-e2e-ci", "api": "api.example:443", "vnet_id": "vnet-kept"}'
+            )
             api = RecordingApi()
             result = prove_bmi.create_proof(
                 api,
                 tenant="osac-e2e-ci",
+                api_address="api.example:443",
                 disk_image_ref="oci://example/image:1",
                 template_name="bm-host-provisioning",
                 state_path=state_path,
@@ -234,6 +254,20 @@ class ProofPayloadTest(unittest.TestCase):
         self.assertEqual(result["vnet_id"], "vnet-kept")
         self.assertNotIn(f"{prove_bmi.PUBLIC_API}.VirtualNetworks/Create", api.services)
         self.assertIn(f"{prove_bmi.PUBLIC_API}.Subnets/Create", api.services)
+
+    def test_a_checkpoint_from_another_tenant_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text('{"tenant": "other", "api": "api.example:443", "vnet_id": "vnet-1"}')
+            with self.assertRaises(RuntimeError):
+                prove_bmi.create_proof(
+                    object(),
+                    tenant="osac-e2e-ci",
+                    api_address="api.example:443",
+                    disk_image_ref="oci://example/image:1",
+                    template_name="bm-host-provisioning",
+                    state_path=state_path,
+                )
 
     def test_delete_reports_a_failed_resource(self) -> None:
         class FailingApi:
@@ -396,6 +430,8 @@ class WorkflowContractTest(unittest.TestCase):
             'export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/agentless-lab-mgmt.kubeconfig}"',
             build,
         )
+        self.assertIn("osac-ansible-builder-venv", build)
+        self.assertNotIn("pip install --ignore-installed", build)
         stage = next(step for step in steps if step.get("name") == "Stage Agentless diagnostics for redaction")
         gather = next(step for step in steps if step.get("name") == "Gather and redact artifacts")
         self.assertIn("always()", stage["if"])
@@ -471,7 +507,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("failed to delete BareMetalHost", destroy)
         self.assertNotIn("|| true", destroy)
         self.assertLess(destroy.index("failed to read virtual BMH inventory"), destroy.index('if [[ -n "${BMH_NAME:-}" ]]'))
-        self.assertEqual(destroy.count("exit 1"), 1)
+        self.assertEqual(destroy.count("exit 1"), 2)
+        self.assertLess(destroy.index("refusing to delete"), destroy.index("prove_bmi.py"))
+        self.assertLess(destroy.index("require_recorded_cluster"), destroy.index("prove_bmi.py"))
         self.assertIn('{"metadata":{"finalizers":null}}', destroy)
         self.assertIn("NotFound", destroy)
         delete_bmh = destroy.split("delete_bmh()", 1)[1].split("cleanup_failed=0", 1)[0]
@@ -517,10 +555,12 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertLess(bridges.index("sysctl -n net.bridge.bridge-nf-call-iptables"), bridges.index("net.bridge.bridge-nf-call-iptables=0"))
         self.assertIn("restore_host_bridge_sysctls", bridges)
         restore = bridges.split("restore_host_bridge_sysctls()", 1)[1].split("prepare_failed()", 1)[0]
-        removal = restore.index('sudo rm -f "$SYSCTL_FILE" "$STATE_FILE"')
-        self.assertLess(restore.index('net.bridge.bridge-nf-call-iptables=${ipt}'), removal)
-        self.assertLess(restore.index('net.bridge.bridge-nf-call-ip6tables=${ip6}'), removal)
-        self.assertLess(restore.rindex("return 1"), removal)
+        sysctl_removal = restore.index('sudo rm -f "$SYSCTL_FILE"')
+        state_removal = restore.index('sudo rm -f "$STATE_FILE"')
+        self.assertLess(restore.index('net.bridge.bridge-nf-call-iptables=${ipt}'), sysctl_removal)
+        self.assertLess(restore.index('net.bridge.bridge-nf-call-ip6tables=${ip6}'), sysctl_removal)
+        self.assertLess(sysctl_removal, restore.index("is still present"))
+        self.assertLess(restore.index("is still present"), state_removal)
         corrupt = restore.split("has no saved bridge sysctl values", 1)[1]
         self.assertLess(corrupt.index("return 1"), corrupt.index("sysctl -w"))
         self.assertIn("restore_host_bridge_sysctls || exit", bridges)

@@ -9,17 +9,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${INFRA_DIR}/../.." && pwd)"
 STATE_FILE="${INFRA_DIR}/.bmaas-proof.json"
-
-if [[ -f "${INFRA_DIR}/.mgmt-network" ]]; then
-    # shellcheck source=use-kubeconfig.sh
-    source "${SCRIPT_DIR}/use-kubeconfig.sh"
-    use_kubeconfig "${INFRA_DIR}/.mgmt-network"
-fi
-
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
 BMH_NAMESPACE="${BMH_NAMESPACE:-host-inventory}"
 CLONE_NAME="${MGMT_CLONE_NAME:-agentless-lab-mgmt}"
 INVENTORY_FILE="${HOME}/virtual-bmh-inventory-${CLONE_NAME}.json"
+
+# A live delete needs the lab that recorded these objects. An inherited
+# KUBECONFIG must not select a different cluster.
+if [[ -f "$STATE_FILE" || -f "$INVENTORY_FILE" || -n "${BMH_NAME:-}" ]]; then
+    if [[ ! -f "${INFRA_DIR}/.mgmt-network" ]]; then
+        echo "ERROR: refusing to delete; the lab kubeconfig was not recorded" >&2
+        exit 1
+    fi
+    # shellcheck source=use-kubeconfig.sh
+    source "${SCRIPT_DIR}/use-kubeconfig.sh"
+    use_kubeconfig "${INFRA_DIR}/.mgmt-network"
+    require_recorded_cluster
+fi
 
 info() { echo "==> $*"; }
 
