@@ -231,7 +231,9 @@ def _cel_quote(value: str) -> str:
 
 def _matching_subnet_id(item: dict[str, Any], *, tenant: str, network_id: str) -> str:
     metadata = item.get("metadata") or {}
-    network = (item.get("spec") or {}).get("virtual_network") or {}
+    spec = item.get("spec") or {}
+    # grpcurl 1.9.1 emits the proto JSON name. Keep the proto name for any other client.
+    network = spec.get("virtualNetwork") or spec.get("virtual_network") or {}
     if metadata.get("name") != SUBNET_NAME or metadata.get("tenant") != tenant or network.get("id") != network_id:
         return ""
     return str(item.get("id") or "")
@@ -519,17 +521,22 @@ def delete_proof(api: Api, state: dict[str, str], state_path: Path | None = None
     to Get instead of Create. Ids whose delete failed stay in the file.
     """
     ok = True
+    preserve_network = False
     if not state.get("subnet_id") and state.get(SUBNET_INTENT) == SUBNET_NAME:
         try:
             recovered = recover_subnet_id(api, state)
         except RuntimeError as exc:
             ok = False
+            # The subnet may still exist. Deleting the network would drop the
+            # only id a later lookup can use to find it.
+            preserve_network = True
             print(f"ERROR: failed to reconcile the subnet intent: {exc}", file=sys.stderr)
             recovered = ""
-        if recovered:
-            state["subnet_id"] = recovered
-            if state_path is not None:
-                _save_state(state_path, state)
+        else:
+            if recovered:
+                state["subnet_id"] = recovered
+                if state_path is not None:
+                    _save_state(state_path, state)
     for service, key in (
         (f"{PUBLIC_API}.BareMetalInstances/Delete", "bmi_id"),
         (f"{PUBLIC_API}.BareMetalInstanceCatalogItems/Delete", "catalog_id"),
@@ -538,6 +545,8 @@ def delete_proof(api: Api, state: dict[str, str], state_path: Path | None = None
         (f"{PUBLIC_API}.Subnets/Delete", "subnet_id"),
         (f"{PUBLIC_API}.VirtualNetworks/Delete", "vnet_id"),
     ):
+        if preserve_network and key == "vnet_id":
+            continue
         resource_id = state.get(key, "")
         if not resource_id:
             continue
