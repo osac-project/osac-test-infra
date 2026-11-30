@@ -233,7 +233,7 @@ objects; each command has a five-minute limit.
 If two masters claim the API VIP, the rewrite disables keepalived on a master
 whose local VIP cannot serve the API while another master can.
 On MNO clones, the job lowers the memory requests of the installer-provided
-CoreDNS, HAProxy, and Keepalived static pods from 200 MiB to 64 MiB per
+CoreDNS, HAProxy, and Keepalived static pods from 200 MiB to 16 MiB per
 container when present. It waits for each master's active pods to become Ready
 before proceeding; a disabled duplicate Keepalived pod is excluded.
 The MNO E2E suite runs with one pytest worker so 8-GiB test VMs do not compete

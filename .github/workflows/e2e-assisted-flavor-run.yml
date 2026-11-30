@@ -367,7 +367,7 @@ jobs:
           # node are healthy again and the updated config is active.
           echo "Waiting for the API to recover after the node reboot..."
           api_ready=false
-          for attempt in $(seq 1 90); do
+          for ((attempt = 1; attempt <= 90; attempt++)); do
             if oc get --raw /readyz >/dev/null 2>&1; then
               api_ready=true
               break
@@ -453,7 +453,7 @@ jobs:
           GRPC_TOKEN=$(oc create token admin -n "${{ inputs.namespace }}" \
             --duration 10m --as system:admin)
           ready=false
-          for attempt in $(seq 1 30); do
+          for ((attempt = 1; attempt <= 30; attempt++)); do
             if grpcurl -insecure -H "Authorization: Bearer ${GRPC_TOKEN}" \
                 -format json "${GRPC_ADDR}" grpc.health.v1.Health/Check 2>/dev/null \
                 | jq -e '.status == "SERVING"' >/dev/null; then
