@@ -166,6 +166,54 @@ class TestCollect:
         assert R("osac/actions/runs/99") not in github.calls
         assert exporter.active_runs == []
 
+    def _active(self, exporter, repo):
+        """A pull-request run with three e2e suites running, plus a lint run: the run row
+        is the flow's own bookkeeping (automation), each suite is an e2e row of its own."""
+        pr_run = exporter._make_job_record(make_run(id=1, name="E2E for pull requests", status="in_progress",
+                                                    conclusion=None), repo)
+        pr_run["category"] = "automation"
+        suites = [dict(pr_run, id=100 + n, run_id=1, suite=True, category="e2e", status="in_progress")
+                  for n in range(3)]
+        lint = exporter._make_job_record(make_run(id=2, name="pre-commit", status="in_progress", conclusion=None), repo)
+        lint["category"] = "lint"
+        return [pr_run, *suites, lint]
+
+    def test_in_progress_total_is_the_e2e_jobs_plus_everything_else(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        # GitHub counts two RUNS in progress (the pull-request run and the lint run).
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 2}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        active = self._active(exporter, "osac")
+        monkeypatch.setattr(exporter, "_fetch_active_runs", lambda repo: (active, True))
+        exporter.collect()
+
+        # The e2e series counts the three suites that are actually running ...
+        assert gauge(wfe.in_progress_by_category, org=org, category="e2e") == 3
+        assert gauge(wfe.in_progress_by_category, org=org, category="automation") == 1
+        assert gauge(wfe.in_progress_by_category, org=org, category="lint") == 1
+        # ... and "All" is e2e plus the rest (3 + 1 + 1), not GitHub's 2 runs, so e2e never exceeds it.
+        total = gauge(wfe.in_progress_total, org=org)
+        assert total == 5
+        assert gauge(wfe.in_progress_by_category, org=org, category="e2e") <= total
+        # The per-repo gauge still reports GitHub's run count.
+        assert gauge(wfe.in_progress_runs, org=org, repo="osac") == 2
+
+    def test_incomplete_active_fetch_keeps_the_in_progress_total(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        wfe.in_progress_total.labels(org=org).set(9)
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 2}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        monkeypatch.setattr(exporter, "_fetch_active_runs", lambda repo: ([], False))
+        exporter.collect()
+        # A partial fetch would undercount, so the total keeps its last value like the categories do.
+        assert gauge(wfe.in_progress_total, org=org) == 9
+
 
 class TestMain:
     class Stop(BaseException):

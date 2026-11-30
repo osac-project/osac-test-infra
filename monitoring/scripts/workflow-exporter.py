@@ -200,7 +200,8 @@ zombie_total = Gauge(
 )
 in_progress_total = Gauge(
     "github_actions_in_progress_runs_org",
-    "Total in-progress workflow runs across all repos",
+    "In-progress work across all repos: the e2e suites and integration legs that are actually running plus "
+    "every other in-progress workflow run (the sum of github_actions_in_progress_runs_by_category)",
     ["org"],
 )
 queued_by_category = Gauge(
@@ -4261,7 +4262,6 @@ class WorkflowExporter:
         if counts_complete:
             queued_total.labels(org=ORG).set(tot_queued)
             zombie_total.labels(org=ORG).set(tot_zombies)
-            in_progress_total.labels(org=ORG).set(tot_in_progress)
         else:
             # A repo's count failed: the sums are undercounts, not answers.
             # The per-repo gauges already keep their last values; the org
@@ -4304,11 +4304,18 @@ class WorkflowExporter:
             for cat in set(WorkflowExporter.WORKFLOW_CATEGORIES.keys()) | {"ci"}:
                 queued_by_category.labels(org=ORG, category=cat).set(category_queued.get(cat, 0))
                 in_progress_by_category.labels(org=ORG, category=cat).set(category_in_progress.get(cat, 0))
+            # The in-progress total is the sum of the categories, so "All" is
+            # always "e2e + everything else running" and e2e can never exceed
+            # it. GitHub's own run count is not used for it: a pull-request
+            # or CI run is one run for GitHub but holds several e2e suites or
+            # integration legs, and those are counted as rows of their own
+            # (see _suite_records) next to the run's own bookkeeping row.
+            in_progress_total.labels(org=ORG).set(sum(category_in_progress.values()))
         else:
             logger.warning(
                 "Active-runs fetch incomplete this cycle -- skipping "
-                "by-category queued/in-progress gauge update, keeping "
-                "previous values"
+                "by-category queued/in-progress gauge update and the "
+                "in-progress org total, keeping previous values"
             )
 
         # Catch-up for runs that dropped out of the active list since last

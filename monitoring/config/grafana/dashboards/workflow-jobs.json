@@ -162,7 +162,7 @@
     {
       "id": 7,
       "title": "Queue Depth & In-Progress Runs",
-      "description": "Unified queue saturation view. The all-category series stays visible for fleet capacity, while the second pair follows the Category filter (E2E by default).",
+      "description": "Unified queue saturation view. The all-category series stays visible for fleet capacity, while the second pair follows the Category filter (E2E by default). In-Progress counts the e2e suites and integration legs that are actually running; In-Progress (All) is those plus every other running workflow run, so the e2e line never exceeds it.",
       "type": "timeseries",
       "gridPos": { "h": 11, "w": 24, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
