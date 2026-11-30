@@ -453,6 +453,51 @@ class ProofPayloadTest(unittest.TestCase):
         self.assertEqual(result["vnet_id"], "vnet-kept")
         self.assertNotIn(f"{prove_bmi.PUBLIC_API}.VirtualNetworks/Create", api.services)
         self.assertIn(f"{prove_bmi.PUBLIC_API}.Subnets/Create", api.services)
+        self.assertNotIn("subnet_intent", result)
+
+    def test_a_subnet_created_before_its_id_was_saved_is_reused(self) -> None:
+        class ListingApi:
+            def __init__(self) -> None:
+                self.address = "api.example:443"
+                self.services: list[str] = []
+
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
+                self.services.append(service)
+                if service.endswith("Subnets/List"):
+                    return {
+                        "total": 1,
+                        "items": [
+                            {
+                                "id": "subnet-kept",
+                                "metadata": {"name": "bmaas-proof-subnet", "tenant": "osac-e2e-ci"},
+                                "spec": {"virtual_network": {"id": "vnet-kept"}},
+                            }
+                        ],
+                    }
+                if service.endswith("Subnets/Create"):
+                    raise AssertionError(service)
+                if service.endswith("/Get"):
+                    return {"object": {"metadata": {"name": "kept"}, "status": {"state": "SUBNET_STATE_READY"}}}
+                return {"object": {"id": "created-id", "metadata": {"name": "created"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(
+                '{"tenant": "osac-e2e-ci", "api": "api.example:443", "vnet_id": "vnet-kept", "subnet_intent": "bmaas-proof-subnet"}'
+            )
+            api = ListingApi()
+            result = prove_bmi.create_proof(
+                api,
+                tenant="osac-e2e-ci",
+                api_address="api.example:443",
+                disk_image_ref="oci://example/image:1",
+                template_name="bm-host-provisioning",
+                state_path=state_path,
+            )
+        self.assertEqual(result["subnet_id"], "subnet-kept")
+        self.assertNotIn("subnet_intent", result)
+        self.assertNotIn(f"{prove_bmi.PUBLIC_API}.Subnets/Create", api.services)
+        self.assertIn(f"{prove_bmi.PUBLIC_API}.Subnets/List", api.services)
 
     def test_a_checkpoint_from_another_tenant_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -468,7 +513,43 @@ class ProofPayloadTest(unittest.TestCase):
                     state_path=state_path,
                 )
 
-    def test_delete_reports_a_failed_resource(self) -> None:
+    def test_delete_uses_a_subnet_recorded_only_as_an_intent(self) -> None:
+        class ListingApi:
+            def __init__(self) -> None:
+                self.address = "api.example:443"
+                self.deleted: list[str] = []
+
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
+                if service.endswith("Subnets/List"):
+                    return {
+                        "total": 1,
+                        "items": [
+                            {
+                                "id": "subnet-kept",
+                                "metadata": {"name": "bmaas-proof-subnet", "tenant": "osac-e2e-ci"},
+                                "spec": {"virtual_network": {"id": "vnet-kept"}},
+                            }
+                        ],
+                    }
+                if service.endswith("/Delete"):
+                    if service.endswith("Subnets/Delete"):
+                        self.deleted.append(data["id"])
+                    return {}
+                raise AssertionError(service)
+
+        api = ListingApi()
+        with contextlib.redirect_stdout(io.StringIO()):
+            removed = prove_bmi.delete_proof(
+                api,
+                {
+                    "tenant": "osac-e2e-ci",
+                    "api": "api.example:443",
+                    "vnet_id": "vnet-kept",
+                    "subnet_intent": "bmaas-proof-subnet",
+                },
+            )
+        self.assertTrue(removed)
+        self.assertEqual(api.deleted, ["subnet-kept"])
         class FailingApi:
             def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 raise RuntimeError("api rejected the delete")

@@ -25,6 +25,8 @@ PRIVATE_API = "osac.private.v1"
 FABRIC_INTERFACE = "eth9"
 DEFAULT_DISK_IMAGE = "oci://quay.io/osac-project/fedora-cloud-bmi:44"
 DEFAULT_TEMPLATE = "bm-host-provisioning"
+SUBNET_NAME = "bmaas-proof-subnet"
+SUBNET_INTENT = "subnet_intent"
 
 
 def bmi_create_body(
@@ -223,6 +225,48 @@ def _object_name(response: dict[str, Any]) -> str:
     return str(response["object"]["metadata"]["name"])
 
 
+def _cel_quote(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _matching_subnet_id(item: dict[str, Any], *, tenant: str, network_id: str) -> str:
+    metadata = item.get("metadata") or {}
+    network = (item.get("spec") or {}).get("virtual_network") or {}
+    if metadata.get("name") != SUBNET_NAME or metadata.get("tenant") != tenant or network.get("id") != network_id:
+        return ""
+    return str(item.get("id") or "")
+
+
+def recover_subnet_id(api: Api, state: dict[str, str]) -> str:
+    """Return a saved subnet id, or the id created for this tenant and API before the checkpoint finished."""
+    saved = state.get("subnet_id", "")
+    if saved:
+        return saved
+    if state.get(SUBNET_INTENT) != SUBNET_NAME:
+        return ""
+    if state.get("api") != api.address or not state.get("tenant") or not state.get("vnet_id"):
+        raise RuntimeError("subnet intent does not belong to this tenant and API")
+    response = api.call(
+        f"{PUBLIC_API}.Subnets/List",
+        {
+            "filter": (
+                f'this.metadata.name == "{_cel_quote(SUBNET_NAME)}"'
+                f' && this.metadata.tenant == "{_cel_quote(state["tenant"])}"'
+                f' && this.spec.virtual_network.id == "{_cel_quote(state["vnet_id"])}"'
+            )
+        },
+    )
+    items = response.get("items") or []
+    if not isinstance(items, list):
+        raise RuntimeError("Subnets/List did not return a list")
+    if int(response.get("total") or len(items)) > len(items):
+        raise RuntimeError("Subnets/List was truncated; refusing to guess the subnet id")
+    matches = [found for item in items if isinstance(item, dict) and (found := _matching_subnet_id(item, tenant=state["tenant"], network_id=state["vnet_id"]))]
+    if len(matches) > 1:
+        raise RuntimeError(f"more than one subnet named {SUBNET_NAME} on {state['vnet_id']}")
+    return matches[0] if matches else ""
+
+
 def _save_state(state_path: Path, state: dict[str, str]) -> None:
     """Replace the checkpoint without truncating the previous ids first."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,18 +356,28 @@ def create_proof(
         interval_seconds=5,
     )
     subnet_id = state.get("subnet_id", "")
+    if not subnet_id and state.get(SUBNET_INTENT) == SUBNET_NAME:
+        subnet_id = recover_subnet_id(api, state)
+        if subnet_id:
+            remember("subnet_id", subnet_id)
     if not subnet_id:
+        # The intent is durable before the RPC. A retry can find the subnet if this
+        # process stops after Create and before the id is saved.
+        remember(SUBNET_INTENT, SUBNET_NAME)
         subnet = api.call(
             f"{PUBLIC_API}.Subnets/Create",
             {
                 "object": {
-                    "metadata": {"name": "bmaas-proof-subnet", "tenant": tenant},
+                    "metadata": {"name": SUBNET_NAME, "tenant": tenant},
                     "spec": {"virtual_network": {"id": network_id}, "ipv4_cidr": "10.100.1.0/24"},
                 }
             },
         )
         subnet_id = _object_id(subnet, "Subnets/Create")
         remember("subnet_id", subnet_id)
+    if state.get(SUBNET_INTENT):
+        state.pop(SUBNET_INTENT, None)
+        _save_state(state_path, state)
     wait_for_state(
         api,
         f"{PUBLIC_API}.Subnets/Get",
@@ -465,6 +519,17 @@ def delete_proof(api: Api, state: dict[str, str], state_path: Path | None = None
     to Get instead of Create. Ids whose delete failed stay in the file.
     """
     ok = True
+    if not state.get("subnet_id") and state.get(SUBNET_INTENT) == SUBNET_NAME:
+        try:
+            recovered = recover_subnet_id(api, state)
+        except RuntimeError as exc:
+            ok = False
+            print(f"ERROR: failed to reconcile the subnet intent: {exc}", file=sys.stderr)
+            recovered = ""
+        if recovered:
+            state["subnet_id"] = recovered
+            if state_path is not None:
+                _save_state(state_path, state)
     for service, key in (
         (f"{PUBLIC_API}.BareMetalInstances/Delete", "bmi_id"),
         (f"{PUBLIC_API}.BareMetalInstanceCatalogItems/Delete", "catalog_id"),
@@ -488,7 +553,13 @@ def delete_proof(api: Api, state: dict[str, str], state_path: Path | None = None
                 continue
         print(f"deleted {key} {resource_id}")
         state.pop(key, None)
+        if key == "subnet_id":
+            state.pop(SUBNET_INTENT, None)
         if state_path is not None:
+            _save_state(state_path, state)
+    if ok and not state.get("subnet_id"):
+        state.pop(SUBNET_INTENT, None)
+        if state_path is not None and state_path.is_file():
             _save_state(state_path, state)
     return ok
 
