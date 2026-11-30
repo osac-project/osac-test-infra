@@ -119,11 +119,22 @@ def _grpc_code(detail: str) -> str:
     return match.group(1) if match else ""
 
 
+_DIAL_TIMEOUT = re.compile(r"(?i)(context deadline exceeded|failed to dial|i/o timeout)")
+_PERMANENT_TRANSPORT = re.compile(r"(?i)(certificate|x509|tls:|unauth|permission denied|invalid credentials)")
+
+
 def _retryable_poll_error(exc: Exception) -> bool:
-    """Retry a timeout or UNAVAILABLE until the poll deadline. Other status codes are permanent."""
+    """Retry a timeout, UNAVAILABLE, or a dial timeout until the poll deadline."""
     if isinstance(exc, CallTimeout):
         return True
-    return isinstance(exc, GrpcError) and exc.code.lower() == "unavailable"
+    if not isinstance(exc, GrpcError):
+        return False
+    if exc.code.lower() == "unavailable":
+        return True
+    # A status code, a certificate failure, or an authorization failure is permanent.
+    if exc.code or _PERMANENT_TRANSPORT.search(str(exc)):
+        return False
+    return _DIAL_TIMEOUT.search(str(exc)) is not None
 
 
 def grpcurl_command(
@@ -156,7 +167,13 @@ class Api:
         self.ca_file = ca_file
         self.call_timeout = call_timeout
 
-    def call(self, service: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call(
+        self,
+        service: str,
+        data: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         command = grpcurl_command(
             address=self.address,
             token=self.token,
@@ -164,6 +181,9 @@ class Api:
             service=service,
             data=data,
         )
+        limit = self.call_timeout if timeout is None else timeout
+        if limit <= 0:
+            raise CallTimeout(f"{service} timed out after {limit}s")
         timed_out = False
         try:
             completed = subprocess.run(
@@ -171,13 +191,13 @@ class Api:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=self.call_timeout,
+                timeout=limit,
                 env={**os.environ, "OSAC_GRPC_TOKEN": self.token},
             )
         except subprocess.TimeoutExpired:
             timed_out = True
         if timed_out:
-            raise CallTimeout(f"{service} timed out after {self.call_timeout}s")
+            raise CallTimeout(f"{service} timed out after {limit}s")
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip()
             code = _grpc_code(detail)
@@ -380,25 +400,34 @@ def create_proof(
     return state
 
 
+def _poll_pause(deadline: float, interval_seconds: int) -> None:
+    pause = min(interval_seconds, deadline - time.monotonic())
+    if pause > 0:
+        time.sleep(pause)
+
+
 def wait_for_state(api: Api, service: str, resource_id: str, *, timeout_seconds: int, interval_seconds: int) -> None:
     deadline = time.monotonic() + timeout_seconds
     last = ""
     while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
         try:
-            response = api.call(service, {"id": resource_id})
+            response = api.call(service, {"id": resource_id}, timeout=remaining)
         except (CallTimeout, GrpcError) as exc:
             if not _retryable_poll_error(exc):
                 raise
             last = str(exc)
-            time.sleep(interval_seconds)
+            _poll_pause(deadline, interval_seconds)
             continue
+        if time.monotonic() >= deadline:
+            break
         resource = response.get("object") or response
         last = state_of(resource)
         if is_ready(resource):
             return
         if is_failed(resource):
             raise RuntimeError(f"{service} {resource_id} entered {last}")
-        time.sleep(interval_seconds)
+        _poll_pause(deadline, interval_seconds)
     raise TimeoutError(f"{service} {resource_id} did not become ready. Last state: {last}")
 
 
@@ -406,14 +435,17 @@ def wait_for_address(api: Api, bmi_id: str, *, timeout_seconds: int, interval_se
     deadline = time.monotonic() + timeout_seconds
     last = ""
     while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
         try:
-            response = api.call(f"{PUBLIC_API}.BareMetalInstances/Get", {"id": bmi_id})
+            response = api.call(f"{PUBLIC_API}.BareMetalInstances/Get", {"id": bmi_id}, timeout=remaining)
         except (CallTimeout, GrpcError) as exc:
             if not _retryable_poll_error(exc):
                 raise
             last = str(exc)
-            time.sleep(interval_seconds)
+            _poll_pause(deadline, interval_seconds)
             continue
+        if time.monotonic() >= deadline:
+            break
         resource = response.get("object") or response
         last = json.dumps(resource.get("status") or {})
         if is_failed(resource):
@@ -421,7 +453,7 @@ def wait_for_address(api: Api, bmi_id: str, *, timeout_seconds: int, interval_se
         address = discovered_address(resource)
         if address and is_bmi_running(resource):
             return address
-        time.sleep(interval_seconds)
+        _poll_pause(deadline, interval_seconds)
     raise TimeoutError(f"BMI {bmi_id} did not become running with an address. Last status: {last}")
 
 
@@ -533,8 +565,8 @@ def _api_address(namespace: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--namespace", default=os.environ.get("OSAC_NAMESPACE", "osac-e2e-ci"))
-    parser.add_argument("--tenant", default=os.environ.get("OSAC_TENANT", "osac-e2e-ci"))
+    parser.add_argument("--namespace", default=os.environ.get("OSAC_NAMESPACE") or "osac-e2e-ci")
+    parser.add_argument("--tenant", default=None)
     parser.add_argument("--disk-image-ref", default=os.environ.get("BMI_DISK_IMAGE_REF", DEFAULT_DISK_IMAGE))
     parser.add_argument("--template", default=os.environ.get("OSAC_BMI_TEMPLATE", DEFAULT_TEMPLATE))
     parser.add_argument("--state-file", required=True)
@@ -542,17 +574,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=int, default=2700)
     parser.add_argument("--interval-seconds", type=int, default=20)
     args = parser.parse_args(argv)
+    # prove-bmi.sh records the namespace when OSAC_TENANT is unset. destroy-bmaas.sh
+    # passes only --namespace, so the same default has to apply here.
+    if not args.tenant:
+        args.tenant = os.environ.get("OSAC_TENANT") or args.namespace
 
     state_path = Path(args.state_file)
+    if args.delete and not state_path.is_file():
+        print(f"no proof state at {state_path}; nothing to delete")
+        return 0
     api = Api(
         address=_api_address(args.namespace),
         token=_token(args.namespace),
         ca_file=ingress_ca_file(args.namespace),
     )
     if args.delete:
-        if not state_path.is_file():
-            print(f"no proof state at {state_path}; nothing to delete")
-            return 0
         state = _load_state(state_path)
         _bind_identity(state, state_path, tenant=args.tenant, api_address=api.address)
         if not delete_proof(api, state, state_path):

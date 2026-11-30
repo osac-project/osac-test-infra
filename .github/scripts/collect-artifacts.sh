@@ -22,21 +22,39 @@ COLLECT_TIMEOUT_SECONDS="${COLLECT_TIMEOUT_SECONDS:-900}"
 # not vouch for this one.
 rm -f "${ARTIFACT_DIR}/.redaction-complete"
 
-# Keep validated host files in the upload directory and collect cluster data
+# Keep a completed host bundle in the upload directory and collect cluster data
 # separately. A timeout or cancellation must not mix unredacted partial output
-# into the host bundle or cause the upload gate to discard that bundle.
+# into that bundle or cause the upload gate to discard it. compact-boot is the
+# helper-validated bundle. agentless-net is the staged BMaaS bundle, marked
+# only after its copy finishes.
+completed=()
 if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
-  find "${ARTIFACT_DIR}" -mindepth 1 -maxdepth 1 ! -name compact-boot -exec rm -rf -- {} +
-  # Only helper-validated host files are left here. They still require the
-  # existing gitleaks scan and release gate before upload.
+  completed+=(compact-boot)
+fi
+if [[ -f "${ARTIFACT_DIR}/agentless-net/.collection-complete" ]]; then
+  completed+=(agentless-net)
+fi
+if [[ ${#completed[@]} -gt 0 ]]; then
+  find_args=(find "${ARTIFACT_DIR}" -mindepth 1 -maxdepth 1)
+  for name in "${completed[@]}"; do
+    find_args+=(! -name "$name")
+  done
+  "${find_args[@]}" -exec rm -rf -- {} +
+  # The completed bundles still require the gitleaks scan and release gate.
   touch "${ARTIFACT_DIR}/.redaction-complete"
   if [[ ! -f "${KUBECONFIG:-}" ]]; then
-    echo "No kubeconfig is available; retaining selected compact-boot host diagnostics only."
+    if [[ ${#completed[@]} -eq 1 && "${completed[0]}" == "compact-boot" ]]; then
+      echo "No kubeconfig is available; retaining selected compact-boot host diagnostics only."
+    else
+      echo "No kubeconfig is available; retaining completed diagnostics only."
+    fi
     exit 0
   fi
   COLLECTION_DIR=$(mktemp -d "${RUNNER_TEMP}/osac-cluster-artifacts.XXXXXX")
   trap 'rm -rf -- "${COLLECTION_DIR}"' EXIT
-  cp -a "${ARTIFACT_DIR}/compact-boot" "${COLLECTION_DIR}/"
+  for name in "${completed[@]}"; do
+    cp -a "${ARTIFACT_DIR}/${name}" "${COLLECTION_DIR}/"
+  done
 fi
 
 NETRIS_ARTIFACT_LAYOUT=false
@@ -65,13 +83,21 @@ if [[ "${rc}" -eq 0 ]]; then
   if [[ "${COLLECTION_DIR}" != "${ARTIFACT_DIR}" ]]; then
     # Keep the original host bundle intact. The upload gate discards cluster
     # files if publication fails or is interrupted before the copy completes.
-    rm -rf -- "${COLLECTION_DIR}/compact-boot"
+    for name in "${completed[@]}"; do
+      [[ -n "$name" ]] || continue
+      rm -rf -- "${COLLECTION_DIR:?}/${name}"
+    done
     touch "${ARTIFACT_DIR}/.cluster-copy-in-progress"
     cp -a "${COLLECTION_DIR}/." "${ARTIFACT_DIR}/"
     rm -f "${ARTIFACT_DIR}/.cluster-copy-in-progress"
   fi
   touch "${ARTIFACT_DIR}/.redaction-complete"
 elif [[ "${rc}" -eq 124 ]]; then
-  echo "::warning::Log collection stopped after ${COLLECT_TIMEOUT_SECONDS}s" \
-    "- the artifacts are incomplete and will not be uploaded"
+  if [[ ${#completed[@]} -gt 0 ]]; then
+    echo "::warning::Log collection stopped after ${COLLECT_TIMEOUT_SECONDS}s;" \
+      "uploading the completed diagnostics only"
+  else
+    echo "::warning::Log collection stopped after ${COLLECT_TIMEOUT_SECONDS}s" \
+      "- the artifacts are incomplete and will not be uploaded"
+  fi
 fi

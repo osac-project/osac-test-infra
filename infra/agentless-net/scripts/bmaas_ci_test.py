@@ -134,7 +134,7 @@ class ProofPayloadTest(unittest.TestCase):
                 self.code = code
                 self.calls = 0
 
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 self.calls += 1
                 if self.code == "Unavailable" and self.calls >= 3:
                     return {"object": {"status": {"state": "VIRTUAL_NETWORK_STATE_READY"}}}
@@ -150,6 +150,21 @@ class ProofPayloadTest(unittest.TestCase):
             with self.assertRaises(prove_bmi.GrpcError):
                 prove_bmi.wait_for_state(missing, "svc", "id-1", timeout_seconds=30, interval_seconds=1)
         self.assertEqual(missing.calls, 1)
+        self.assertTrue(
+            prove_bmi._retryable_poll_error(
+                prove_bmi.GrpcError("svc", "Failed to dial target host: context deadline exceeded", "")
+            )
+        )
+        self.assertFalse(
+            prove_bmi._retryable_poll_error(
+                prove_bmi.GrpcError("svc", "x509: certificate signed by unknown authority", "")
+            )
+        )
+        self.assertFalse(
+            prove_bmi._retryable_poll_error(
+                prove_bmi.GrpcError("svc", "code = Unauthenticated", "Unauthenticated")
+            )
+        )
 
     def test_call_records_the_grpc_status_code(self) -> None:
         test_token = "super-secret-token"
@@ -181,7 +196,9 @@ class ProofPayloadTest(unittest.TestCase):
                 mock.patch.object(prove_bmi.Api, "call", return_value={}),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                code = prove_bmi.main(["--delete", "--state-file", str(state_path)])
+                code = prove_bmi.main(
+                    ["--delete", "--tenant", "osac-e2e-ci", "--state-file", str(state_path)]
+                )
             self.assertEqual(code, 0)
             self.assertFalse(state_path.exists())
 
@@ -199,7 +216,9 @@ class ProofPayloadTest(unittest.TestCase):
                 mock.patch.object(prove_bmi.Api, "call", side_effect=RuntimeError("api rejected the delete")),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                code = prove_bmi.main(["--delete", "--state-file", str(state_path)])
+                code = prove_bmi.main(
+                    ["--delete", "--tenant", "osac-e2e-ci", "--state-file", str(state_path)]
+                )
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(state_path.read_text())["vnet_id"], "vnet-1")
 
@@ -213,8 +232,96 @@ class ProofPayloadTest(unittest.TestCase):
                 mock.patch("prove_bmi.ingress_ca_file", return_value="/tmp/ca.crt"),
             ):
                 with self.assertRaises(RuntimeError):
-                    prove_bmi.main(["--delete", "--state-file", str(state_path)])
+                    prove_bmi.main(
+                        ["--delete", "--tenant", "osac-e2e-ci", "--state-file", str(state_path)]
+                    )
             self.assertTrue(state_path.exists())
+
+    def test_delete_without_a_checkpoint_does_not_contact_the_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "missing.json"
+            with mock.patch("prove_bmi._api_address", side_effect=AssertionError("route lookup")):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    code = prove_bmi.main(["--delete", "--state-file", str(state_path)])
+            self.assertEqual(code, 0)
+            self.assertIn("nothing to delete", output.getvalue())
+
+    def test_omitted_tenant_follows_the_namespace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(
+                '{"tenant": "osac-bmaas-lab", "api": "api.example:443", "vnet_id": "vnet-1"}'
+            )
+            with (
+                mock.patch.dict(os.environ, {"OSAC_TENANT": "", "OSAC_NAMESPACE": "osac-bmaas-lab"}),
+                mock.patch("prove_bmi._api_address", return_value="api.example:443"),
+                mock.patch("prove_bmi._token", return_value="not-used"),
+                mock.patch("prove_bmi.ingress_ca_file", return_value="/tmp/ca.crt"),
+                mock.patch.object(prove_bmi.Api, "call", return_value={}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = prove_bmi.main(["--delete", "--namespace", "osac-bmaas-lab", "--state-file", str(state_path)])
+            self.assertEqual(code, 0)
+
+    def test_a_late_poll_reply_is_not_accepted(self) -> None:
+        clock = {"now": 0.0}
+
+        def monotonic() -> float:
+            return clock["now"]
+
+        class Ready:
+            def call(self, service: str, data: dict | None = None, *, timeout: float | None = None) -> dict:
+                self.timeout = timeout
+                clock["now"] = 10.0
+                return {"object": {"status": {"state": "VIRTUAL_NETWORK_STATE_READY"}}}
+
+        api = Ready()
+        with mock.patch("prove_bmi.time.monotonic", monotonic), mock.patch("prove_bmi.time.sleep"):
+            with self.assertRaises(TimeoutError):
+                prove_bmi.wait_for_state(api, "svc", "id-1", timeout_seconds=5, interval_seconds=30)
+        self.assertLessEqual(api.timeout, 5)
+
+    def test_staged_bmaas_diagnostics_survive_a_cluster_timeout(self) -> None:
+        script = ROOT / ".github" / "scripts" / "collect-artifacts.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "osac-artifacts" / "agentless-net" / "bmaas"
+            artifact.mkdir(parents=True)
+            (artifact / "bridge-sysctl.txt").write_text("kept\n")
+            (artifact.parent / ".collection-complete").write_text("")
+            (root / "kubeconfig").write_text("cluster\n")
+            workspace = root / "workspace"
+            (workspace / "scripts").mkdir(parents=True)
+            gather = workspace / "scripts" / "gather-osac-logs.sh"
+            gather.write_text("#!/bin/sh\nprintf partial > \"$1/partial-cluster.txt\"\nexit 0\n")
+            gather.chmod(0o755)
+            bindir = root / "bin"
+            bindir.mkdir()
+            timeout_bin = bindir / "timeout"
+            timeout_bin.write_text("#!/bin/sh\nshift\n\"$@\"\nexit 124\n")
+            timeout_bin.chmod(0o755)
+            oc_bin = bindir / "oc"
+            oc_bin.write_text("#!/bin/sh\nexit 1\n")
+            oc_bin.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{bindir}:{env['PATH']}"
+            env["RUNNER_TEMP"] = str(root)
+            env["GITHUB_WORKSPACE"] = str(workspace)
+            env["KUBECONFIG"] = str(root / "kubeconfig")
+            env["ARTIFACT_DIR"] = str(root / "osac-artifacts")
+            completed = subprocess.run(
+                ["bash", str(script)],
+                cwd=root,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            staged = root / "osac-artifacts" / "agentless-net" / "bmaas" / "bridge-sysctl.txt"
+            self.assertEqual(staged.read_text(), "kept\n")
+            self.assertFalse((root / "osac-artifacts" / "partial-cluster.txt").exists())
+            self.assertTrue((root / "osac-artifacts" / ".redaction-complete").is_file())
 
     def test_interrupted_checkpoint_keeps_the_previous_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,7 +338,7 @@ class ProofPayloadTest(unittest.TestCase):
             def __init__(self) -> None:
                 self.services: list[str] = []
 
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 self.services.append(service)
                 if service.endswith("/Get"):
                     return {"object": {"metadata": {"name": "kept"}, "status": {"state": "VIRTUAL_NETWORK_STATE_READY"}}}
@@ -271,7 +378,7 @@ class ProofPayloadTest(unittest.TestCase):
 
     def test_delete_reports_a_failed_resource(self) -> None:
         class FailingApi:
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 raise RuntimeError("api rejected the delete")
 
         with contextlib.redirect_stderr(io.StringIO()):
@@ -279,7 +386,7 @@ class ProofPayloadTest(unittest.TestCase):
 
     def test_partial_delete_forgets_only_removed_ids(self) -> None:
         class Selective:
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 if "Catalog" in service:
                     raise RuntimeError("catalog delete failed")
                 return {}
@@ -297,7 +404,7 @@ class ProofPayloadTest(unittest.TestCase):
 
     def test_not_found_delete_drops_the_recorded_id(self) -> None:
         class Missing:
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 raise prove_bmi.GrpcError(service, "Code: NotFound", "NotFound")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -309,7 +416,7 @@ class ProofPayloadTest(unittest.TestCase):
 
     def test_unavailable_delete_keeps_the_recorded_id(self) -> None:
         class Unavailable:
-            def call(self, service: str, data: dict | None = None) -> dict:
+            def call(self, service: str, data: dict | None = None, **_kwargs) -> dict:
                 raise prove_bmi.GrpcError(service, "Code: Unavailable", "Unavailable")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -437,6 +544,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("always()", stage["if"])
         self.assertIn("infra/agentless-net/logs/bmaas", stage["run"])
         self.assertIn("${RUNNER_TEMP}/osac-artifacts/agentless-net", stage["run"])
+        self.assertIn("${dest}/.collection-complete", stage["run"])
+        upload = (ROOT / ".github" / "actions" / "upload-artifacts" / "action.yml").read_text()
+        self.assertIn("agentless-net/.collection-complete", upload)
         self.assertNotIn("osac-ec2-runner-artifacts", stage["run"])
         self.assertLess(steps.index(stage), steps.index(gather))
         host_action = (ROOT / ".github" / "actions" / "gather-ec2-runner-artifacts" / "action.yml").read_text()
@@ -515,6 +625,12 @@ class WorkflowContractTest(unittest.TestCase):
         delete_bmh = destroy.split("delete_bmh()", 1)[1].split("cleanup_failed=0", 1)[0]
         self.assertLess(delete_bmh.index("wait --for=delete"), delete_bmh.index('strip_bmh_finalizers "$name"'))
         self.assertLess(destroy.index('delete_bmh "$name"'), destroy.index("manage-virtual-bmh-vms.py"))
+        inventory_cleanup = destroy.split("inventory_unreadable", 1)[1].split('if [[ -n "${BMH_NAME:-}" ]]', 1)[0]
+        self.assertLess(
+            inventory_cleanup.index("persist_failed_bmh_names"),
+            inventory_cleanup.index("manage-virtual-bmh-vms.py"),
+        )
+        self.assertIn("virtual-bmh-bmh-delete", destroy)
         bmh_fallback = destroy.split('if [[ -n "${BMH_NAME:-}" ]]', 1)[1]
         self.assertIn('delete_bmh "$BMH_NAME"', bmh_fallback)
         leak_script = (ROOT / ".github" / "scripts" / "comment-pr-leak-findings.sh").read_text()
@@ -569,7 +685,11 @@ class WorkflowContractTest(unittest.TestCase):
         removal = failed.index('sudo rm -f "$STATE_FILE"')
         self.assertLess(failed.index("ipt_restored"), removal)
         self.assertLess(failed.index("ip6_restored"), removal)
-        self.assertIn('"$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 && "$checkpoint_existed" -ne 1', failed)
+        self.assertIn(
+            '"$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 && "$persistent_restored" -eq 1 && "$checkpoint_existed" -ne 1',
+            failed,
+        )
+        self.assertLess(failed.index('sudo rm -f "$SYSCTL_FILE"'), removal)
         self.assertIn("sudo -n true", bridges)
         fabric_teardown = (INFRA / "scripts" / "destroy-fabric.sh").read_text()
         self.assertIn('prepare-host-bridges.sh" restore', fabric_teardown)

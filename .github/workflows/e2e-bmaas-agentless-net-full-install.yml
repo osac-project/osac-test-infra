@@ -344,13 +344,19 @@ jobs:
         run: |
           set -euo pipefail
           dest="${RUNNER_TEMP}/osac-artifacts/agentless-net"
+          staged=0
           if [[ -d infra/agentless-net/logs/bmaas ]]; then
             mkdir -p "${dest}/bmaas"
             cp -a infra/agentless-net/logs/bmaas/. "${dest}/bmaas/"
+            staged=1
           fi
           if [[ -d infra/agentless-net/logs ]]; then
             mkdir -p "$dest"
             find infra/agentless-net/logs -mindepth 1 -maxdepth 1 ! -name bmaas -exec cp -a {} "${dest}/" \;
+            staged=1
+          fi
+          if [[ "$staged" -eq 1 ]]; then
+            : > "${dest}/.collection-complete"
           fi
 
       - name: Gather and redact artifacts

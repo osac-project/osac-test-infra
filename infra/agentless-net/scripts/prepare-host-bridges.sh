@@ -129,38 +129,40 @@ sysctl_file_existed=0
 sysctl_backup=""
 prepare_failed() {
     local status=$?
+    local ipt_restored=0
+    local ip6_restored=0
+    local persistent_restored=1
     if [[ "$changed_sysctls" -eq 1 ]]; then
-        local ipt_restored=0
-        local ip6_restored=0
         if sudo sysctl -w "net.bridge.bridge-nf-call-iptables=${attempt_ipt}"; then
             ipt_restored=1
         fi
         if sudo sysctl -w "net.bridge.bridge-nf-call-ip6tables=${attempt_ip6}"; then
             ip6_restored=1
         fi
-        # A failed rollback must keep the new checkpoint so a later restore can retry.
-        if [[ "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 && "$checkpoint_existed" -ne 1 ]]; then
-            sudo rm -f "$STATE_FILE" || true
-        fi
     fi
     if [[ "$sysctl_file_written" -eq 1 ]]; then
-        restored=0
+        persistent_restored=0
         if [[ "$sysctl_file_existed" -eq 1 && -n "$sysctl_backup" ]]; then
             if sudo tee "$SYSCTL_FILE" <"$sysctl_backup" >/dev/null; then
-                restored=1
+                persistent_restored=1
             else
                 echo "ERROR: failed to restore ${SYSCTL_FILE}; keeping ${sysctl_backup}." >&2
             fi
         elif sudo rm -f "$SYSCTL_FILE"; then
-            restored=1
+            persistent_restored=1
         else
             echo "ERROR: failed to remove ${SYSCTL_FILE}." >&2
         fi
-        if [[ "$restored" -eq 1 && -n "$sysctl_backup" ]]; then
+        if [[ "$persistent_restored" -eq 1 && -n "$sysctl_backup" ]]; then
             rm -f "$sysctl_backup" || true
         fi
     elif [[ -n "$sysctl_backup" ]]; then
         rm -f "$sysctl_backup" || true
+    fi
+    # Keep the checkpoint unless both the runtime values and the persistent
+    # override were rolled back. A later restore can then finish the cleanup.
+    if [[ "$changed_sysctls" -eq 1 && "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 && "$persistent_restored" -eq 1 && "$checkpoint_existed" -ne 1 ]]; then
+        sudo rm -f "$STATE_FILE" || true
     fi
     exit "$status"
 }
