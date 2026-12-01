@@ -382,6 +382,7 @@ _STEP_PHASE = {
     "fetch konflux dev registry credential": "prepare",
     "ensure helm and yq are available": "prepare",
     "install grpcurl": "prepare",
+    "prepare installer": "prepare",
     "read approle credentials": "prepare",
     "retrieve secrets from vault": "prepare",
     "write secrets": "prepare",

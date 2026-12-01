@@ -15,30 +15,62 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install grpcurl
+    - name: Check grpcurl is available
+      id: grpcurl
+      shell: bash
+      run: |
+        if command -v grpcurl &>/dev/null; then
+          echo "grpcurl already present ($(command -v grpcurl)); skipping install"
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore grpcurl release
+      id: cache
+      if: steps.grpcurl.outputs.present != 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/grpcurl-${{ inputs.version }}
+        key: grpcurl-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Download grpcurl release
+      if: steps.grpcurl.outputs.present != 'true' && steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         GRPCURL_VERSION: ${{ inputs.version }}
+        CACHE_DIR: ${{ runner.temp }}/grpcurl-${{ inputs.version }}
+      run: |
+        mkdir -p "${CACHE_DIR}"
+        GRPCURL_TARBALL="grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
+        curl --retry 5 --retry-delay 2 -fsSL -o "${CACHE_DIR}/${GRPCURL_TARBALL}" \
+          "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/${GRPCURL_TARBALL}"
+        curl --retry 5 --retry-delay 2 -fsSL -o "${CACHE_DIR}/checksums.txt" \
+          "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_checksums.txt"
+
+    - name: Install grpcurl
+      if: steps.grpcurl.outputs.present != 'true'
+      shell: bash
+      env:
+        GRPCURL_VERSION: ${{ inputs.version }}
+        CACHE_DIR: ${{ runner.temp }}/grpcurl-${{ inputs.version }}
       run: |
         set -o pipefail
-        if command -v grpcurl &>/dev/null; then
-          echo "grpcurl already present ($(command -v grpcurl)); skipping install"
-          exit 0
-        fi
         TOOL_DIR="${RUNNER_TEMP}/bin"
         mkdir -p "${TOOL_DIR}"
         GRPCURL_TARBALL="grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
-        GRPCURL_ARCHIVE="${RUNNER_TEMP}/${GRPCURL_TARBALL}"
-        curl --retry 5 --retry-delay 2 -fsSL -o "${GRPCURL_ARCHIVE}" \
-          "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/${GRPCURL_TARBALL}"
+        GRPCURL_ARCHIVE="${CACHE_DIR}/${GRPCURL_TARBALL}"
         # grpcurl publishes one combined checksums.txt per release (no
-        # per-asset .sha256) -- fetch it and verify against the matching line,
+        # per-asset .sha256) -- verify against the matching line,
         # rewriting the filename to the archive's actual local path so
         # sha256sum -c can find it regardless of cwd.
-        curl --retry 5 --retry-delay 2 -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_checksums.txt" \
-          | grep " ${GRPCURL_TARBALL}\$" \
+        grep " ${GRPCURL_TARBALL}\$" "${CACHE_DIR}/checksums.txt" \
           | sed "s|${GRPCURL_TARBALL}|${GRPCURL_ARCHIVE}|" \
           | sha256sum -c -
         tar xz -C "${TOOL_DIR}" grpcurl -f "${GRPCURL_ARCHIVE}"
-        rm -f "${GRPCURL_ARCHIVE}"
         echo "${TOOL_DIR}" >> "$GITHUB_PATH"
+
+    - name: Save grpcurl release
+      if: steps.grpcurl.outputs.present != 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/grpcurl-${{ inputs.version }}
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -853,9 +853,10 @@ class TestWorkflowWiring:
         assert picked["with"]["chart-version"] == "${{ steps.chart-version.outputs.version }}"
         assert ids.index("chart-version") < ids.index("line-refs")
         assert ids.index("line-refs") < names.index("Build test image")
+        assert ids.index("line-refs") < names.index("Prepare installer")
         assert ids.index("line-refs") < names.index("Install infrastructure operators")
         assert ids.index("line-refs") < ids.index("test-observed")
-        installer = steps[names.index("Install infrastructure operators")]
+        installer = steps[names.index("Prepare installer")]
         assert "steps.line-refs.outputs.installer-ref" in installer["env"]["INSTALLER_REF"]
         overlay = steps[ids.index("overlay-tests")]
         assert overlay["env"]["TEST_REF"] == "${{ inputs.test-ref == 'auto' && 'main' || inputs.test-ref }}"

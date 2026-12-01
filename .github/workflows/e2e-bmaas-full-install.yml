@@ -566,10 +566,8 @@ jobs:
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
-      - name: Install infrastructure operators
+      - name: Prepare installer
         env:
-          KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ inputs.installer-ref }}
           INSTALLER_REPO: ${{ inputs.installer-repo }}
         run: |
@@ -623,6 +621,17 @@ jobs:
           yq -i '.aapOperator.channel = "stable-2.6-cluster-scoped"' values/bmaas-ci/infra.yaml
           yq -i '.lvms.channel = "stable-4.22"' values/bmaas-ci/infra.yaml
 
+      - name: Prepare infrastructure Helm charts
+        uses: ./.github/actions/prepare-helm-infra
+        with:
+          installer-directory: ${{ env.INSTALLER_DIR }}
+
+      - name: Install infrastructure operators
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          cd "${INSTALLER_DIR}"
           make install-infra PLATFORM=openshift PROFILE="${BMAAS_PROFILE}" NS="${INSTALLER_NAMESPACE}"
 
       - name: Install OSAC

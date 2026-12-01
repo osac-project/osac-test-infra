@@ -292,7 +292,8 @@ INGRESS_FORWARD ?= $(if $(filter true,$(CI)),false,true)
 # reconcile the forwarded ingress when INGRESS_FORWARD is true (the installer
 # hardcodes the portless Keycloak hostname and UI issuer with its own --set
 # flags).
-install-osac: prep-osac run-osac-setup $(if $(filter true,$(INGRESS_FORWARD)),ingress-forward)
+# CI prepares the checkout before restoring cached Helm dependencies.
+install-osac: $(if $(filter true,$(OSAC_PREPARED)),,prep-osac) run-osac-setup $(if $(filter true,$(INGRESS_FORWARD)),ingress-forward)
 
 prep-osac:
 	ansible-playbook playbooks/prep-osac.yml $(OCP_ANSIBLE_EXTRA)

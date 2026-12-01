@@ -1036,10 +1036,9 @@ jobs:
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
-      - name: Install infrastructure operators
+      - name: Prepare installer
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ steps.line-refs.outputs.installer-ref || (inputs.installer-ref == 'auto' && 'main' || inputs.installer-ref) }}
           INSTALLER_REPO: ${{ inputs.installer-repo }}
         run: |
@@ -1080,7 +1079,6 @@ jobs:
             INSTALLER_DIR="${INSTALLER_CLONE_DIR}"
           fi
           echo "INSTALLER_DIR=${INSTALLER_DIR}" >> "$GITHUB_ENV"
-          cd "${INSTALLER_DIR}"
 
           # OLM Subscriptions need a working CatalogSource to resolve operators.
           # After snapshot boot the marketplace pods may still be reconnecting.
@@ -1100,6 +1098,17 @@ jobs:
           fi
           echo "CatalogSource is READY."
 
+      - name: Prepare infrastructure Helm charts
+        uses: ./.github/actions/prepare-helm-infra
+        with:
+          installer-directory: ${{ env.INSTALLER_DIR }}
+
+      - name: Install infrastructure operators
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          cd "${INSTALLER_DIR}"
           make install-infra PLATFORM=openshift PROFILE=vmaas-ci NS="${INSTALLER_NAMESPACE}"
 
       - name: Install OSAC

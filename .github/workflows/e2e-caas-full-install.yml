@@ -578,11 +578,8 @@ jobs:
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
-      - name: Install infrastructure operators
-        id: install-infra
+      - name: Prepare installer
         env:
-          KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ inputs.installer-ref }}
           INSTALLER_REPO: ${{ inputs.installer-repo }}
         run: |
@@ -633,8 +630,19 @@ jobs:
             INSTALLER_DIR="${INSTALLER_CLONE_DIR}"
           fi
           echo "INSTALLER_DIR=${INSTALLER_DIR}" >> "$GITHUB_ENV"
-          cd "${INSTALLER_DIR}"
 
+      - name: Prepare infrastructure Helm charts
+        uses: ./.github/actions/prepare-helm-infra
+        with:
+          installer-directory: ${{ env.INSTALLER_DIR }}
+
+      - name: Install infrastructure operators
+        id: install-infra
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          cd "${INSTALLER_DIR}"
           make install-infra PLATFORM=openshift PROFILE=caas-ci NS="${INSTALLER_NAMESPACE}"
 
           # The osac chart's pre-install validation requires a cluster-scoped

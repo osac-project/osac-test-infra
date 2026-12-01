@@ -401,6 +401,18 @@ jobs:
           NETRIS_DIR: infra/netris
         run: ./scripts/ec2-runner/stage-netris-secrets.sh
 
+      - name: Install grpcurl
+        uses: ./.github/actions/install-grpcurl
+
+      - name: Make grpcurl available to infrastructure prerequisites
+        shell: bash
+        run: |
+          grpcurl_path="$(command -v grpcurl)"
+          if [[ "$grpcurl_path" != /usr/local/bin/grpcurl ]]; then
+            sudo install --mode=0755 "$grpcurl_path" /usr/local/bin/grpcurl
+          fi
+          sudo /usr/local/bin/grpcurl --version
+
       - name: Install prerequisites and cache images
         shell: bash
         timeout-minutes: 30
@@ -469,7 +481,8 @@ jobs:
           COMPONENT_STATE_DIR: ${{ runner.temp }}/component-build
         run: ./scripts/ec2-runner/build-components.sh abort
 
-      - name: Deploy OSAC
+      - name: Prepare OSAC checkout
+        id: prepare-osac
         timeout-minutes: 90
         shell: bash
         env:
@@ -478,7 +491,22 @@ jobs:
           COMPONENT_OVERRIDES: ${{ steps.components.outputs.overrides || '{}' }}
         run: |
           MERGED=$(echo "${EXTRA_VARS}" | jq -c ". + ${COMPONENT_OVERRIDES}")
-          make deploy-osac INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${MERGED}"
+          echo "extra-vars=${MERGED}" >> "$GITHUB_OUTPUT"
+          make -C infra/netris prep-osac DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${MERGED}"
+
+      - name: Prepare infrastructure Helm charts
+        uses: ./.github/actions/prepare-helm-infra
+        with:
+          installer-directory: /opt/osac/osac-installer
+
+      - name: Deploy OSAC
+        timeout-minutes: 90
+        shell: bash
+        env:
+          DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          EXTRA_VARS: ${{ steps.prepare-osac.outputs.extra-vars }}
+        run: |
+          make deploy-osac INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}" OSAC_PREPARED=true
 
       - name: Set up Netris test prerequisites
         shell: bash

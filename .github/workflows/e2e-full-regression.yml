@@ -536,10 +536,8 @@ jobs:
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
-      - name: Install infrastructure operators
+      - name: Prepare installer
         env:
-          KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ inputs.installer-ref }}
           INSTALLER_REPO: ${{ inputs.installer-repo }}
         run: |
@@ -616,6 +614,17 @@ jobs:
           yq '.metering.echoAdapter' values/full-ci/instance.yaml
           echo "::endgroup::"
 
+      - name: Prepare infrastructure Helm charts
+        uses: ./.github/actions/prepare-helm-infra
+        with:
+          installer-directory: ${{ env.INSTALLER_DIR }}
+
+      - name: Install infrastructure operators
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          cd "${INSTALLER_DIR}"
           make install-infra PLATFORM=openshift PROFILE=full-ci NS="${INSTALLER_NAMESPACE}"
 
       - name: Create optional BMF resources
