@@ -1,0 +1,79 @@
+---
+name: Prepare Netris grpcurl
+description: Prepare the pinned grpcurl archive for the Netris prerequisites or cache warmer.
+
+inputs:
+  allow-save:
+    description: Allow the OSAC default-branch warmer to save the archive.
+    default: 'false'
+  cache-only:
+    description: Prepare the archive for the warmer, even if grpcurl is already available.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Check workspace and cache codec
+      id: tools
+      if: runner.os == 'Linux' && runner.arch == 'X64'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CACHE_ONLY: ${{ inputs.cache-only }}
+      run: |
+        if [[ "$CACHE_ONLY" != true ]] && grpcurl --version >/dev/null 2>&1; then
+          exit 0
+        fi
+        if [[ -L .cache || -L .cache/netris-grpcurl ]]; then
+          echo '::error::The grpcurl cache path must not use a symlink' >&2
+          exit 1
+        fi
+        echo "checkout=$(realpath "$GITHUB_ACTION_PATH/../../..")" >> "$GITHUB_OUTPUT"
+        # actions/cache includes the codec in the cache version. EC2 setup installs zstd later.
+        if [[ "$CACHE_ONLY" != true ]] && ! zstd --quiet --version >/dev/null 2>&1; then
+          dnf -y --setopt=timeout=10 --setopt=retries=2 install zstd || true
+        fi
+        if zstd --quiet --version >/dev/null 2>&1 && tar --version >/dev/null 2>&1; then
+          echo 'cache-supported=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore grpcurl archive
+      id: cache
+      if: steps.tools.outputs.cache-supported == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5
+      with:
+        path: .cache/netris-grpcurl/grpcurl_1.9.1_linux_x86_64.tar.gz
+        key: netris-grpcurl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/infra/netris/netris-lab/roles/prerequisites/files/grpcurl-release', steps.tools.outputs.checkout)) }}
+
+    - name: Verify or fetch grpcurl archive
+      id: prepare
+      if: steps.tools.outputs.checkout != ''
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CACHE_ONLY: ${{ inputs.cache-only }}
+        TEST_INFRA_CHECKOUT: ${{ steps.tools.outputs.checkout }}
+      run: |
+        archive="$GITHUB_WORKSPACE/.cache/netris-grpcurl/grpcurl_1.9.1_linux_x86_64.tar.gz"
+        NETRIS_GRPCURL_ARCHIVE="$archive" make -C "$TEST_INFRA_CHECKOUT/infra/netris" prepare-grpcurl
+        if [[ "$CACHE_ONLY" != true ]]; then
+          echo "NETRIS_GRPCURL_ARCHIVE=$archive" >> "$GITHUB_ENV"
+        elif [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]; then
+          echo 'default-checkout=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save verified grpcurl archive
+      if: >-
+        inputs.allow-save == 'true' && inputs.cache-only == 'true' &&
+        github.repository == 'osac-project/osac' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        github.workflow_ref == format('osac-project/osac/.github/workflows/warm-netris-grpcurl-cache.yml@{0}', github.ref) &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        steps.prepare.outputs.default-checkout == 'true' &&
+        steps.cache.outputs.cache-primary-key != '' && steps.cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5
+      with:
+        path: .cache/netris-grpcurl/grpcurl_1.9.1_linux_x86_64.tar.gz
+        key: ${{ steps.cache.outputs.cache-primary-key }}

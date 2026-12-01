@@ -151,24 +151,15 @@
   ansible.builtin.shell:
     cmd: |
       set -euo pipefail
-      grpcurl_version='1.9.1'
-      grpcurl_tarball="grpcurl_${grpcurl_version}_linux_x86_64.tar.gz"
-      grpcurl_url="https://github.com/fullstorydev/grpcurl/releases/download/v${grpcurl_version}"
       grpcurl_tmp="$(mktemp -d)"
       trap 'rm -rf "${grpcurl_tmp}"' EXIT
-      curl --fail --location --retry 5 --retry-delay 2 \
-        --output "${grpcurl_tmp}/${grpcurl_tarball}" \
-        "${grpcurl_url}/${grpcurl_tarball}"
-      curl --fail --location --retry 5 --retry-delay 2 \
-        --output "${grpcurl_tmp}/checksums.txt" \
-        "${grpcurl_url}/grpcurl_${grpcurl_version}_checksums.txt"
-      grep " ${grpcurl_tarball}$" "${grpcurl_tmp}/checksums.txt" \
-        | sed "s|${grpcurl_tarball}|${grpcurl_tmp}/${grpcurl_tarball}|" \
-        | sha256sum --check -
-      tar --extract --gzip --file="${grpcurl_tmp}/${grpcurl_tarball}" \
-        --directory="${grpcurl_tmp}" grpcurl
+      archive="${NETRIS_GRPCURL_ARCHIVE:-${grpcurl_tmp}/grpcurl.tar.gz}"
+      bash {{ (role_path ~ '/files/prepare-grpcurl.sh') | quote }} "$archive"
+      tar --extract --gzip --no-same-owner --file="$archive" --directory="${grpcurl_tmp}" grpcurl
       install --mode=0755 "${grpcurl_tmp}/grpcurl" /usr/local/bin/grpcurl
     executable: /bin/bash
+  environment:
+    NETRIS_GRPCURL_ARCHIVE: "{{ lookup('ansible.builtin.env', 'NETRIS_GRPCURL_ARCHIVE') }}"
   when: _grpcurl_check.rc != 0
 
 - name: Check Netris Python dependency imports

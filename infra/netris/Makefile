@@ -67,6 +67,10 @@ BARE_METAL_SERVICES ?= $(if $(filter caas maas bmaas full,$(DEPLOY_SUITE)),true,
 
 deploy: deploy-infra deploy-ocp deploy-osac
 
+.PHONY: prepare-grpcurl
+prepare-grpcurl:
+	bash netris-lab/roles/prerequisites/files/prepare-grpcurl.sh "$${NETRIS_GRPCURL_ARCHIVE:?Set the grpcurl archive path}"
+
 # Fresh VMaaS/EVPN installs must use images built from the branch under test
 # (operator, fulfillment-service, AAP bootstrap); see check_images.yml.
 # CI builds the images after deploy-ocp, so prep-osac checks them there.
