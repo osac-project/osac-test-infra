@@ -41,9 +41,13 @@ runs:
       run: |
         mkdir -p "${CACHE_DIR}"
         GRPCURL_TARBALL="grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
-        curl --retry 5 --retry-delay 2 -fsSL -o "${CACHE_DIR}/${GRPCURL_TARBALL}" \
+        # GitHub release downloads intermittently answer HTTP 618 (jwt:expired)
+        # from the redirect target. Plain --retry only retries 408/429/5xx;
+        # --retry-all-errors retries the 618 from the github.com URL, which
+        # gets a freshly signed redirect.
+        curl --retry 5 --retry-all-errors --retry-delay 10 -fsSL -o "${CACHE_DIR}/${GRPCURL_TARBALL}" \
           "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/${GRPCURL_TARBALL}"
-        curl --retry 5 --retry-delay 2 -fsSL -o "${CACHE_DIR}/checksums.txt" \
+        curl --retry 5 --retry-all-errors --retry-delay 10 -fsSL -o "${CACHE_DIR}/checksums.txt" \
           "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_checksums.txt"
 
     - name: Install grpcurl
