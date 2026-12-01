@@ -342,6 +342,31 @@ def test_a_flow_run_whose_jobs_cannot_be_read_makes_the_fetch_incomplete(exporte
     assert [r["category"] for r in runs] == ["automation"]
 
 
+def ci_world(github, R, name, jobs_response):
+    github.add(R("osac/actions/runs?status=queued&per_page=100"),
+               FakeResponse(payload={"workflow_runs": [], "total_count": 0}))
+    run = make_run(id=1, name=name, event="pull_request", status="in_progress", conclusion=None)
+    github.add(R("osac/actions/runs?status=in_progress&per_page=100"),
+               FakeResponse(payload={"workflow_runs": [run], "total_count": 1}))
+    github.add(R("osac/actions/runs/1/jobs?filter=latest&per_page=30"), jobs_response)
+
+
+def test_an_integration_run_whose_jobs_cannot_be_read_makes_the_fetch_incomplete(exporter, github, R):
+    # Its legs are e2e rows that only the jobs can produce: unread, they would be missing from
+    # the e2e count and from the in-progress total derived from the categories.
+    ci_world(github, R, "CI", FakeResponse(502))
+    runs, complete = exporter._fetch_active_runs("osac")
+    assert not complete
+    assert [r["workflow"] for r in runs] == ["CI"]
+
+
+def test_an_ordinary_run_whose_jobs_cannot_be_read_is_still_counted_as_complete(exporter, github, R):
+    ci_world(github, R, "pre-commit", FakeResponse(502))
+    runs, complete = exporter._fetch_active_runs("osac")
+    assert complete
+    assert [r["workflow"] for r in runs] == ["pre-commit"]
+
+
 def test_the_suites_of_an_active_flow_run_are_active_e2e_rows(exporter, github, R):
     running = job("vmaas / e2e-vmaas-full-install / e2e", None, status="in_progress")
     active_world(github, R, FakeResponse(payload={"jobs": [job("decide / Decide"), running]}))

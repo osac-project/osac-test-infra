@@ -3202,11 +3202,17 @@ class WorkflowExporter:
                             record["runner_name"] = self._extract_runner_names(jobs)
                             self._refine_run_record(record, jobs, active=True)
                             suites = self._suite_records(record, jobs, active=True)
-                        elif jobs is None and record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES:
-                            # The category of a pull-request-flow run comes from
-                            # its jobs: without them the record stays
-                            # "automation" and the by-category gauges would
-                            # undercount e2e, so keep the previous values.
+                        elif jobs is None and (
+                            record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES
+                            or WorkflowExporter._is_integration_leg_run(record)
+                        ):
+                            # The category of a pull-request-flow run, and the
+                            # integration legs of a CI / Integration Tests /
+                            # Flake detection run, come from the run's jobs:
+                            # without them the record stays "automation" (or
+                            # holds its legs unseen), so the by-category gauges
+                            # and the in-progress total derived from them would
+                            # undercount e2e. Keep the previous values.
                             complete = False
                     runs.append(record)
                     runs.extend(suites)
