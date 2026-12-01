@@ -89,7 +89,25 @@ runs:
         trap 'rm -rf -- "$temp"' EXIT
         if ! verify_archive "$ARCHIVE"; then
           rm -rf -- "$ARCHIVE"
-          curl --fail --location --retry 5 --retry-delay 2 --output "$temp/archive" "$URL"
+          # Use one retry budget for curl's transient failures and HTTP 618.
+          for attempt in 1 2 3 4 5 6; do
+            rm -f -- "$temp/archive"
+            curl_status=0
+            http_status=$(curl --disable --fail --location --silent --connect-timeout 10 --max-time 30 \
+              --output "$temp/archive" --write-out '%{http_code}' "$URL") || curl_status=$?
+            if (( curl_status == 0 )); then
+              break
+            fi
+            # Report only status codes because redirects can contain signed URLs.
+            echo "::warning::grpcurl download attempt $attempt/6 failed (curl $curl_status, HTTP $http_status)"
+            if (( attempt == 6 )); then
+              exit "$curl_status"
+            fi
+            case "$curl_status:$http_status" in
+              28:*|22:408|22:429|22:500|22:502|22:503|22:504|22:522|22:524|22:618) sleep 2 ;;
+              *) exit "$curl_status" ;;
+            esac
+          done
           if ! verify_archive "$temp/archive"; then
             echo '::error::Downloaded grpcurl release archive failed SHA-256 verification' >&2
             exit 1
