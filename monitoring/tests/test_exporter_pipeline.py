@@ -351,13 +351,15 @@ def ci_world(github, R, name, jobs_response):
     github.add(R("osac/actions/runs/1/jobs?filter=latest&per_page=30"), jobs_response)
 
 
-def test_an_integration_run_whose_jobs_cannot_be_read_makes_the_fetch_incomplete(exporter, github, R):
-    # Its legs are e2e rows that only the jobs can produce: unread, they would be missing from
-    # the e2e count and from the in-progress total derived from the categories.
+def test_an_integration_run_whose_jobs_cannot_be_read_is_flagged_but_the_listing_stays_complete(exporter, github, R):
+    # Its legs are e2e rows that only the jobs can produce: unread, they would be missing from the
+    # e2e count and the in-progress total. The run list itself is fine, so `complete` stays true
+    # (zombie counting and the dropped-run catch-up depend on it); the run is flagged instead.
     ci_world(github, R, "CI", FakeResponse(502))
     runs, complete = exporter._fetch_active_runs("osac")
-    assert not complete
+    assert complete
     assert [r["workflow"] for r in runs] == ["CI"]
+    assert exporter._active_jobs_unread == {1}
 
 
 def test_an_ordinary_run_whose_jobs_cannot_be_read_is_still_counted_as_complete(exporter, github, R):
@@ -365,6 +367,7 @@ def test_an_ordinary_run_whose_jobs_cannot_be_read_is_still_counted_as_complete(
     runs, complete = exporter._fetch_active_runs("osac")
     assert complete
     assert [r["workflow"] for r in runs] == ["pre-commit"]
+    assert exporter._active_jobs_unread == set()
 
 
 def test_the_suites_of_an_active_flow_run_are_active_e2e_rows(exporter, github, R):

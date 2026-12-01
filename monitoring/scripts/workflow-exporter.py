@@ -1578,6 +1578,13 @@ class WorkflowExporter:
         # Current in-flight runs (queued + in_progress) — pure in-memory,
         # unrelated to the persisted job history below.
         self.active_runs = []
+        # Ids of active integration-leg runs (CI, Integration Tests, Flake
+        # detection) whose jobs could not be read this cycle. The run list
+        # itself is complete, but the legs -- e2e rows only the jobs can
+        # produce -- are missing, so only the by-category gauges and the
+        # in-progress total are held back (see collect()); zombie counting
+        # and the dropped-run catch-up depend on the run list alone.
+        self._active_jobs_unread = set()
         # Zombie detection caches, keyed by (run id, run_attempt) -- see
         # _is_zombie_run. _runs_with_jobs: seen with >=1 job.
         # _zombie_recheck_at: confirmed jobless -> time.monotonic() of the
@@ -3202,18 +3209,22 @@ class WorkflowExporter:
                             record["runner_name"] = self._extract_runner_names(jobs)
                             self._refine_run_record(record, jobs, active=True)
                             suites = self._suite_records(record, jobs, active=True)
-                        elif jobs is None and (
-                            record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES
-                            or WorkflowExporter._is_integration_leg_run(record)
-                        ):
-                            # The category of a pull-request-flow run, and the
-                            # integration legs of a CI / Integration Tests /
-                            # Flake detection run, come from the run's jobs:
-                            # without them the record stays "automation" (or
-                            # holds its legs unseen), so the by-category gauges
-                            # and the in-progress total derived from them would
-                            # undercount e2e. Keep the previous values.
+                        elif jobs is None and record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES:
+                            # The category of a pull-request-flow run comes from
+                            # its jobs: without them the record stays
+                            # "automation" and the by-category gauges would
+                            # undercount e2e, so keep the previous values.
                             complete = False
+                        elif jobs is None and WorkflowExporter._is_integration_leg_run(record):
+                            # The integration legs of a CI / Integration Tests /
+                            # Flake detection run are e2e rows that only its jobs
+                            # can produce: unread, the e2e count and the in-progress
+                            # total derived from the categories would undercount.
+                            # The run LIST is still complete, so this is recorded
+                            # apart from `complete`: it holds back only those
+                            # gauges, not zombie counting or the dropped-run
+                            # catch-up.
+                            self._active_jobs_unread.add(run["id"])
                     runs.append(record)
                     runs.extend(suites)
                 url = resp.links.get("next", {}).get("url")
@@ -4190,6 +4201,7 @@ class WorkflowExporter:
         # an incomplete current_active would look like a real drop in
         # queued/in-progress e2e work rather than "we couldn't fetch it".
         active_runs_complete = True
+        self._active_jobs_unread = set()
 
         # Snapshot before this cycle's active-runs fetch overwrites it --
         # see the dropped-from-active-list catch-up after the main loop
@@ -4292,7 +4304,7 @@ class WorkflowExporter:
         # fetch it this cycle" -- leaving the previous values in place
         # (Gauges hold their last value until explicitly set) is more
         # honest than overwriting them with a known-wrong number.
-        if active_runs_complete:
+        if active_runs_complete and not self._active_jobs_unread:
             category_queued = {}
             category_in_progress = {}
             for run in current_active:
@@ -4319,9 +4331,10 @@ class WorkflowExporter:
             in_progress_total.labels(org=ORG).set(sum(category_in_progress.values()))
         else:
             logger.warning(
-                "Active-runs fetch incomplete this cycle -- skipping "
-                "by-category queued/in-progress gauge update and the "
-                "in-progress org total, keeping previous values"
+                "Active-runs fetch incomplete (or an integration run's jobs "
+                "unreadable) this cycle -- skipping by-category "
+                "queued/in-progress gauge update and the in-progress org "
+                "total, keeping previous values"
             )
 
         # Catch-up for runs that dropped out of the active list since last

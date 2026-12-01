@@ -214,6 +214,40 @@ class TestCollect:
         # A partial fetch would undercount, so the total keeps its last value like the categories do.
         assert gauge(wfe.in_progress_total, org=org) == 9
 
+    def test_unreadable_integration_jobs_hold_back_only_the_totals(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        wfe.in_progress_total.labels(org=org).set(9)
+        wfe.in_progress_by_category.labels(org=org, category="e2e").set(4)
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 1}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 1}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        # Run 20 was active last cycle and is gone now: its completion must still be caught up.
+        exporter.active_runs = [{"id": 20, "repo": "osac"}]
+        github.add(R("osac/actions/runs/20"), FakeResponse(payload=make_run(id=20, name="CI")))
+        github.add(R("osac/actions/runs/20/attempts/1/jobs?per_page=30"), FakeResponse(payload={"jobs": []}))
+
+        def fetch(repo):
+            # What the real fetch does when a CI run's jobs cannot be read: the listing is complete,
+            # the run is flagged.
+            exporter._active_jobs_unread.add(1)
+            queued = dict(exporter._make_job_record(make_run(id=2, name="pre-commit", status="queued",
+                                                             conclusion=None), repo), zombie=True)
+            running = exporter._make_job_record(make_run(id=1, name="CI", status="in_progress", conclusion=None),
+                                                repo)
+            return [queued, running], True
+
+        monkeypatch.setattr(exporter, "_fetch_active_runs", fetch)
+        exporter.collect()
+        # The total and the categories keep their last values ...
+        assert gauge(wfe.in_progress_total, org=org) == 9
+        assert gauge(wfe.in_progress_by_category, org=org, category="e2e") == 4
+        # ... but the queued listing was fine: the zombie is still counted as one ...
+        assert gauge(wfe.zombie_runs, org=org, repo="osac") == 1
+        # ... and the run that dropped out of the list is still caught up.
+        assert 20 in {r["id"] for r in rows(exporter, "SELECT id FROM jobs")}
+
 
 class TestMain:
     class Stop(BaseException):
