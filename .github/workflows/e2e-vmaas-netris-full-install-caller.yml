@@ -106,3 +106,4 @@ jobs:
       fork-pr-author-association: ${{ inputs.fork-pr-author-association || (github.event.pull_request.head.repo.full_name != github.repository && github.event.pull_request.author_association) || '' }}
       fork-pr-author: ${{ inputs.fork-pr-author || (github.event.pull_request.head.repo.full_name != github.repository && github.event.pull_request.user.login) || '' }}
       pr-number: ${{ inputs.pr-number || github.event.pull_request.number || '' }}
+      notify-on-failure: ${{ github.event_name == 'schedule' }}

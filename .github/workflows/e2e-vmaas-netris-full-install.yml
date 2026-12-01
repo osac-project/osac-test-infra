@@ -114,6 +114,11 @@ on:
         required: false
         type: string
         default: ""
+      notify-on-failure:
+        description: "Send Slack notification on failure (typically set for scheduled runs)"
+        required: false
+        type: boolean
+        default: false
     outputs:
       result:
         description: "Overall result: PASSED or FAILED"
@@ -555,6 +560,80 @@ jobs:
         uses: ./.github/actions/gather-ec2-runner-artifacts
         with:
           artifact-name: vmaas-netris-ec2-runner-logs  # one per suite: the merge queue runs both in one run
+
+  # The e2e job runs on the ephemeral EC2 box, which has no Vault access, and a
+  # failure of provision or push-secrets never reaches that box at all. So the
+  # alert is a job of its own on the orchestrator, which reads the Slack
+  # credentials from Vault and reports the failure of any job before it.
+  notify:
+    needs: [authorize, provision, push-secrets, e2e]
+    if: always() && inputs.notify-on-failure && contains(needs.*.result, 'failure')
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ inputs.test-infra-repository || job.workflow_repository }}
+          ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch Slack credentials from Vault
+        id: slack-secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
+      - name: Name the failed job
+        id: failed
+        shell: bash
+        env:
+          AUTHORIZE: ${{ needs.authorize.result }}
+          PROVISION: ${{ needs.provision.result }}
+          PUSH_SECRETS: ${{ needs.push-secrets.result }}
+          E2E: ${{ needs.e2e.result }}
+        run: |
+          set -euo pipefail
+          failed=()
+          [[ "${AUTHORIZE}" == failure ]] && failed+=("authorize")
+          [[ "${PROVISION}" == failure ]] && failed+=("provision")
+          [[ "${PUSH_SECRETS}" == failure ]] && failed+=("push-secrets")
+          [[ "${E2E}" == failure ]] && failed+=("e2e")
+          joined=$(IFS=,; echo "${failed[*]}")
+          echo "jobs=job ${joined//,/, }" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Slack on failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: ${{ github.workflow }}
+          # Bot token first, as in the other E2E workflows; the webhook is
+          # the fallback when chat.postMessage fails.
+          slack-bot-token: ${{ steps.slack-secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.slack-secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.slack-secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          failed-step: ${{ steps.failed.outputs.jobs }}
+          artifact-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
 
   teardown:
     needs: [provision, push-secrets, e2e]
