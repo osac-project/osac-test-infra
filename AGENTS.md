@@ -230,7 +230,7 @@ assert_grpc_rejected(exc_info, "FailedPrecondition")
 2. **uv**: Install with `pip install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`
 3. **Cluster access**: Running OSAC deployment with cluster-admin kubeconfig
 4. **osac CLI**: Download from GitHub releases (match deployed version)
-5. **grpcurl**: Download from GitHub releases (version 1.9.1 recommended)
+5. **grpcurl**: Download from GitHub releases (version 1.9.4 recommended)
 
 ### Environment Variables
 
@@ -437,7 +437,7 @@ Tests run in UBI9 container with pre-installed binaries:
 
 **Containerfile**:
 - Base: registry.access.redhat.com/ubi9/ubi:latest
-- Binaries: oc, kubectl, grpcurl (1.9.1 by default, override via `GRPCURL_VERSION` build arg)
+- Binaries: oc, kubectl, grpcurl (1.9.4 by default, override via `GRPCURL_VERSION` build arg)
 - osac CLI: resolved from the latest `fulfillment-service` GitHub release at build time (or pinned via `OSAC_VERSION`/`OSAC_CLI_BIN` build args for a pre-built binary), with checksum verification
 - Python: 3.11+, uv package manager
 - Dependency lock: `uv.lock` file ensures reproducible builds
