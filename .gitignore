@@ -27,6 +27,7 @@ infra/*/.env.infra
 infra/netris/.evpn-values.yaml
 
 # Workflow artifacts
+/.cache/netris-grpcurl/
 # AI workflow artifacts
 .artifacts/
 .superpowers/
