@@ -1,0 +1,340 @@
+---
+name: E2E BMaaS Agentless-Net Full Install
+
+permissions:
+  contents: read
+
+# Phase 1 of the BMaaS Agentless-Net suite: the job wiring only.
+# It provisions the ephemeral EC2 runner, pushes the lab secrets and runs a
+# short smoke check on the box, then tears the runner down. No SNO, no OSAC,
+# no fabric and no BMI are deployed yet -- that arrives in a later change.
+# The point of this change is to show that the job starts, finishes in a
+# minute or two, and can be triggered from a pull request.
+on:
+  workflow_call:
+    inputs:
+      deploy-suite:
+        description: "Deployment scenario recorded on the diagnostics artifact"
+        required: false
+        type: string
+        default: "bmaas"
+      instance-type:
+        description: "EC2 instance type"
+        required: false
+        type: string
+        default: "c5n.metal"
+      aws-region:
+        description: "AWS region to launch into"
+        required: false
+        type: string
+        default: "us-east-1"
+      orchestrator-runner-label:
+        description: "Self-hosted runner label for the orchestrator"
+        required: false
+        type: string
+        default: "osac-ci-orchestrator"
+      tooling-check-cmds:
+        description: "Commands to verify on the box before the install"
+        required: false
+        type: string
+        default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
+      test-infra-repository:
+        description: "Repository to checkout for actions and scripts"
+        required: false
+        type: string
+        default: ""
+      test-infra-ref:
+        description: "Branch, tag, or commit of the test-infra repository to checkout"
+        required: false
+        type: string
+        default: ""
+      test-infra-sha:
+        description: "Exact commit SHA of the test-infra repository to checkout"
+        required: false
+        type: string
+        default: ""
+      pr-repository:
+        description: "Repository containing the expected PR head"
+        required: false
+        type: string
+        default: ""
+      pr-ref:
+        description: "Expected PR head branch/ref"
+        required: false
+        type: string
+        default: ""
+      pr-sha:
+        description: "Expected immutable PR head SHA"
+        required: false
+        type: string
+        default: ""
+      fork-pr-author-association:
+        description: "PR author_association from the caller"
+        required: false
+        type: string
+        default: ""
+      fork-pr-author:
+        description: "GitHub login of the PR author"
+        required: false
+        type: string
+        default: ""
+      pr-number:
+        description: "PR number"
+        required: false
+        type: string
+        default: ""
+      notify-on-failure:
+        description: "Send a Slack message when a nightly run fails"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  authorize:
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Validate pull request metadata
+        if: (inputs.pr-number == '' && inputs.pr-sha != '') || (inputs.pr-number != '' && inputs.pr-sha == '') || (inputs.pr-repository != '' && (inputs.pr-number == '' || inputs.pr-sha == ''))
+        shell: bash
+        run: |
+          echo "::error::pr-number and pr-sha must be supplied together, and pr-repository requires both."
+          exit 1
+
+      - name: Authorize fork PR
+        if: inputs.fork-pr-author-association != ''
+        uses: ./.github/actions/authorize-fork-pr
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+          fork-pr-author: ${{ inputs.fork-pr-author }}
+          pr-number: ${{ inputs.pr-number }}
+
+      - name: Validate pull request revision
+        if: inputs.pr-number != '' && inputs.pr-sha != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          EXPECTED_SHA: ${{ inputs.pr-sha }}
+          EXPECTED_REF: ${{ inputs.pr-ref }}
+          EXPECTED_REPOSITORY: ${{ inputs.pr-repository }}
+        run: |
+          set -euo pipefail
+          pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          actual_sha=$(jq -r '.head.sha' <<<"${pr_json}")
+          actual_ref=$(jq -r '.head.ref' <<<"${pr_json}")
+          actual_repository=$(jq -r '.head.repo.full_name' <<<"${pr_json}")
+          [[ "${actual_sha}" == "${EXPECTED_SHA}" ]] || {
+            echo "::error::PR head SHA changed; refusing to provision."
+            exit 1
+          }
+          [[ -z "${EXPECTED_REPOSITORY}" || "${actual_repository}" == "${EXPECTED_REPOSITORY}" ]] || {
+            echo "::error::PR head repository changed; refusing to provision."
+            exit 1
+          }
+          [[ -z "${EXPECTED_REF}" || "${actual_ref}" == "${EXPECTED_REF}" ]] || {
+            echo "::error::PR head ref changed; refusing to provision."
+            exit 1
+          }
+
+  provision:
+    needs: authorize
+    uses: ./.github/workflows/ec2-runner-provision.yml
+    permissions:
+      contents: read
+    with:
+      instance-type: ${{ inputs.instance-type }}
+      aws-region: ${{ inputs.aws-region }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
+      tooling-check-cmds: ${{ inputs.tooling-check-cmds }}
+
+  # Vault stays on the orchestrator. The box only receives the staged files.
+  #
+  # Shared fetcher by design: this job runs the existing agentless-net secrets
+  # script unchanged. Its filename says "caas", but its content is
+  # backend-neutral -- it only scp's the pull secret, AAP license and DNS config
+  # to the staging directory. Copying it or renaming it would duplicate the
+  # script (or touch the CaaS workflow) for a name-only difference, so BMaaS and
+  # CaaS share it. A later change can rename it once nothing is CaaS-only.
+  push-secrets:
+    needs: provision
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout trusted scripts
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch pull secret and AAP license from Vault
+        id: vault-secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
+            secret/data/osac/e2e/aap-license license | AAP_LICENSE ;
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account user | QUAY_USER ;
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account password | QUAY_PASSWORD
+
+      - name: Write pull secret and AAP license to temp files
+        shell: bash
+        env:
+          PULL_SECRET: ${{ steps.vault-secrets.outputs.PULL_SECRET }}
+          AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
+          QUAY_USER: ${{ steps.vault-secrets.outputs.QUAY_USER }}
+          QUAY_PASSWORD: ${{ steps.vault-secrets.outputs.QUAY_PASSWORD }}
+        run: |
+          jq -s \
+            '.[0].auths * {"quay.io/osac-project": {"auth": ((env.QUAY_USER + ":" + env.QUAY_PASSWORD) | @base64)}} | {auths: .}' \
+            <(printf '%s' "${PULL_SECRET}") \
+            > "$RUNNER_TEMP/pull-secret.json"
+          chmod 600 "$RUNNER_TEMP/pull-secret.json"
+          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
+          chmod 600 "$RUNNER_TEMP/aap-license.zip"
+
+      - name: Fetch Route 53 credentials
+        id: route53-creds
+        uses: ./.github/actions/fetch-route53-creds
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+
+      # Reuses the shared agentless-net fetcher (see the job comment above):
+      # the CaaS and BMaaS labs stage the same three files, so one script
+      # serves both. Nothing in this change edits that script or the CaaS suite.
+      - name: Push secrets to ephemeral host
+        shell: bash
+        env:
+          SSH_USER: ${{ needs.provision.outputs.ssh-user }}
+          PUBLIC_IP: ${{ needs.provision.outputs.public-ip }}
+          ROUTE53_AWS_ACCESS_KEY_ID: ${{ steps.route53-creds.outputs.ROUTE53_AWS_ACCESS_KEY_ID }}
+          ROUTE53_AWS_SECRET_ACCESS_KEY: ${{ steps.route53-creds.outputs.ROUTE53_AWS_SECRET_ACCESS_KEY }}
+          AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license.zip
+          PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret.json
+          LAB_NAME: ci-${{ github.run_id }}
+          AWS_REGION: ${{ inputs.aws-region || 'us-east-1' }}
+        run: |
+          export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
+          ./scripts/ec2-runner/push-caas-agentless-net-secrets.sh
+
+  # Phase 1: prove the job runs on the provisioned box and can reach the
+  # staged secrets. No SNO, OSAC, fabric or BMI yet.
+  e2e:
+    needs: [provision, push-secrets]
+    runs-on: ${{ needs.provision.outputs.runner-label }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the revision under test
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ inputs.test-infra-repository || job.workflow_repository }}
+          ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
+          persist-credentials: false
+
+      - name: Smoke check on the provisioned runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: $(hostname) ($(uname -m))"
+          echo "Runner under test: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}"
+          command -v ansible-playbook make podman
+          test -f /root/agentless-net-secrets/pull-secret
+          test -f /root/agentless-net-secrets/license.zip
+          test -f /root/agentless-net-secrets/config
+          echo "Staged lab secrets are present; job wiring is OK."
+
+      - name: Gather EC2 runner artifacts
+        if: always()
+        uses: ./.github/actions/gather-ec2-runner-artifacts
+
+  teardown:
+    needs: [provision, push-secrets, e2e]
+    if: always()
+    uses: ./.github/workflows/ec2-runner-teardown.yml
+    permissions:
+      contents: read
+    with:
+      instance-id: ${{ needs.provision.outputs.instance-id }}
+      runner-id: ${{ needs.provision.outputs.runner-id }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
+      aws-region: ${{ inputs.aws-region }}
+
+  # Nightly failures only. The caller sets notify-on-failure from schedule.
+  notify:
+    needs: [authorize, provision, push-secrets, e2e, teardown]
+    if: always() && inputs.notify-on-failure && contains(needs.*.result, 'failure')
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch and write secrets
+        id: secrets
+        uses: ./.github/actions/fetch-and-write-secrets
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+
+      - name: Notify Slack on failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: "E2E BMaaS Agentless-Net Full Install"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          artifact-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
