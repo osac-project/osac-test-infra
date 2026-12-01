@@ -31,7 +31,7 @@
       print(t[0]["id"] if t else 0)')
       if [ "$TENANT_ID" = 0 ]; then
         api -X POST "$V/api/latest/tenants/" -H 'Content-Type: application/json' \
-          -d '{"name":"lab","client_ip_ranges":[["198.51.100.24","198.51.100.31"],["{{ lab_vast_data_subnet_start }}","{{ lab_vast_data_subnet_end }}"]]}' \
+          -d '{"name":"lab","client_ip_ranges":[["{{ lab_vast_nat_slice_start }}","{{ lab_vast_nat_slice_end }}"],["{{ lab_vast_data_subnet_start }}","{{ lab_vast_data_subnet_end }}"]]}' \
           -o /dev/null -w 'tenant create %{http_code}\n'
         TENANT_ID=$(api "$V/api/latest/tenants/" | python3 -c '
       import json,sys
@@ -81,7 +81,7 @@
       # It reaches the VIP from the data subnet, so that subnet is a lab-tenant
       # client too, read-only; the SNAT range above keeps the write access.
       write -X PATCH "$V/api/latest/tenants/$TENANT_ID/" -H 'Content-Type: application/json' \
-        -d "{\"client_ip_ranges\":[[\"198.51.100.24\",\"198.51.100.31\"],[\"{{ lab_vast_data_subnet_start }}\",\"{{ lab_vast_data_subnet_end }}\"]]}"
+        -d "{\"client_ip_ranges\":[[\"{{ lab_vast_nat_slice_start }}\",\"{{ lab_vast_nat_slice_end }}\"],[\"{{ lab_vast_data_subnet_start }}\",\"{{ lab_vast_data_subnet_end }}\"]]}"
       echo "tenant access ok"
 
       # "NFS" in a view's protocols is NFSv3 only; NFSv4.1/4.2 is "NFS4". An
