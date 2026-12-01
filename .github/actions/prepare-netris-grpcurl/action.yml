@@ -1,0 +1,136 @@
+---
+name: Prepare Netris grpcurl
+description: Cache the verified Linux x86_64 release and optionally install it for the Netris host prerequisites.
+
+inputs:
+  allow-save:
+    description: Whether the caller permits saving from its own default-branch checkout.
+    default: 'false'
+  cache-only:
+    description: Prepare the archive without installing grpcurl, even if grpcurl is already available.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Identify the release archive
+      id: release
+      if: runner.os == 'Linux' && runner.arch == 'X64'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CACHE_ONLY: ${{ inputs.cache-only }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        if [[ "$CACHE_ONLY" != true ]] && grpcurl --version >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        # Match the netris-lab prerequisites role. The hash comes from the v1.9.1 release checksums.
+        version=1.9.1
+        platform=linux_x86_64
+        checksum=588c9c429476d9ed66cd3b2ae32283a6da36e0cfbb7e446f5d6a1b68dc770214
+        tarball="grpcurl_${version}_${platform}.tar.gz"
+        # actions/cache hashes the literal path and compression method into the cache version.
+        # Keep this path relative to the workspace on both hosted and EC2 runners.
+        cache_dir=.cache/netris-grpcurl
+        if [[ -L .cache || -L "$cache_dir" ]]; then
+          echo '::error::The grpcurl cache path must not use a symlink' >&2
+          exit 1
+        fi
+        mkdir -p -- "$cache_dir"
+        {
+          echo "archive=$cache_dir/$tarball"
+          echo "key=netris-grpcurl-${platform}-${version}-${checksum}"
+          echo "checksum=$checksum"
+          echo "url=https://github.com/fullstorydev/grpcurl/releases/download/v${version}/${tarball}"
+        } >> "$GITHUB_OUTPUT"
+
+        # The Rocky Linux setup installs zstd later. Try to make it available
+        # before restore so this runner can read the GitHub-hosted zstd cache.
+        if [[ "$CACHE_ONLY" != true ]] && ! zstd --quiet --version >/dev/null 2>&1; then
+          dnf -y --setopt=timeout=10 --setopt=retries=2 install zstd || true
+        fi
+        if [[ -n "$(zstd --quiet --version 2>/dev/null)" ]] && tar --version >/dev/null 2>&1; then
+          echo 'cache-supported=true' >> "$GITHUB_OUTPUT"
+        else
+          echo '::warning::grpcurl cache requires zstd and tar. Using the verified release download as needed.'
+        fi
+
+        if [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" &&
+              "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]; then
+          echo 'default-checkout=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore grpcurl archive
+      id: cache
+      if: steps.release.outputs.cache-supported == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5
+      with:
+        path: ${{ steps.release.outputs.archive }}
+        key: ${{ steps.release.outputs.key }}
+
+    - name: Verify the release and install grpcurl when needed
+      if: steps.release.outputs.archive != ''
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ARCHIVE: ${{ steps.release.outputs.archive }}
+        CACHE_ONLY: ${{ inputs.cache-only }}
+        CHECKSUM: ${{ steps.release.outputs.checksum }}
+        URL: ${{ steps.release.outputs.url }}
+      run: |
+        verify_archive() {
+          [[ -f "$1" && ! -L "$1" ]] && printf '%s  %s\n' "$CHECKSUM" "$1" | sha256sum --check --status
+        }
+
+        temp=$(mktemp -d "${ARCHIVE%/*}/stage.XXXXXX")
+        trap 'rm -rf -- "$temp"' EXIT
+        if ! verify_archive "$ARCHIVE"; then
+          rm -rf -- "$ARCHIVE"
+          # Use one retry budget for curl's transient failures and HTTP 618.
+          for attempt in 1 2 3 4 5 6; do
+            rm -f -- "$temp/archive"
+            curl_status=0
+            http_status=$(curl --disable --fail --location --silent --connect-timeout 10 --max-time 30 \
+              --output "$temp/archive" --write-out '%{http_code}' "$URL") || curl_status=$?
+            if (( curl_status == 0 )); then
+              break
+            fi
+            # Report only status codes because redirects can contain signed URLs.
+            echo "::warning::grpcurl download attempt $attempt/6 failed (curl $curl_status, HTTP $http_status)"
+            if (( attempt == 6 )); then
+              exit "$curl_status"
+            fi
+            case "$curl_status:$http_status" in
+              28:*|22:408|22:429|22:500|22:502|22:503|22:504|22:522|22:524|22:618) sleep 2 ;;
+              *) exit "$curl_status" ;;
+            esac
+          done
+          if ! verify_archive "$temp/archive"; then
+            echo '::error::Downloaded grpcurl release archive failed SHA-256 verification' >&2
+            exit 1
+          fi
+          mv -- "$temp/archive" "$ARCHIVE"
+        fi
+
+        if [[ "$CACHE_ONLY" == true ]]; then
+          exit 0
+        fi
+
+        # The EC2 runner and the local Ansible play run as root. Use the same
+        # installed location as the vendored role so its version check can pass.
+        tar --extract --gzip --no-same-owner --file="$ARCHIVE" --directory="$temp" grpcurl
+        install --mode=0755 "$temp/grpcurl" /usr/local/bin/grpcurl
+
+    - name: Save verified grpcurl archive
+      if: >-
+        inputs.allow-save == 'true' && steps.release.outputs.default-checkout == 'true' &&
+        steps.release.outputs.cache-supported == 'true' && steps.cache.outputs.cache-hit != 'true' &&
+        (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5
+      with:
+        path: ${{ steps.release.outputs.archive }}
+        key: ${{ steps.release.outputs.key }}

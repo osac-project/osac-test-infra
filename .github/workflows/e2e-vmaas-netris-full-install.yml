@@ -401,6 +401,13 @@ jobs:
           NETRIS_DIR: infra/netris
         run: ./scripts/ec2-runner/stage-netris-secrets.sh
 
+      # The selected test-infra revision may predate this action.
+      - name: Prepare Netris grpcurl
+        if: hashFiles('.github/actions/prepare-netris-grpcurl/action.yml') != ''
+        uses: ./.github/actions/prepare-netris-grpcurl
+        with:
+          allow-save: ${{ inputs.test-infra-repository == github.repository && inputs.pr-number == '' }}
+
       - name: Install prerequisites and cache images
         shell: bash
         timeout-minutes: 30
