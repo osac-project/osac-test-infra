@@ -301,10 +301,29 @@ prep-osac:
 ingress-forward:
 	ansible-playbook playbooks/ingress-forward.yml $(OCP_ANSIBLE_EXTRA)
 
+# install-infra vendors the osac-infra chart dependencies with one `helm
+# dependency build`, which downloads the topolvm chart from a GitHub release and
+# does not retry. Since 2026-11-30 GitHub intermittently redirects release
+# downloads to an already expired signed URL, answered with HTTP 618
+# (jwt:expired), which failed the whole Netris deploy. Vendor them first with
+# retries: each attempt starts from the github.com URL and gets a fresh
+# signature, and install-infra then finds the archives in place and skips its
+# own download. An osac-installer without the target is left as it was.
 run-osac-setup:
 	@if [ -n "$(VMAAS_EVPN_VALUES_EXTRA)" ] && [ ! -s "$(EVPN_VALUES_FILE)" ]; then \
 		echo "Missing $(EVPN_VALUES_FILE); run make deploy-ocp DEPLOY_SUITE=$(DEPLOY_SUITE) first." >&2; \
 		exit 1; \
+	fi
+	@echo "=== Vendoring osac-infra chart dependencies (retried) ==="
+	@cd /opt/osac/osac-installer && if ! $(MAKE) -n helm-infra-deps >/dev/null 2>&1; then \
+		echo "osac-installer has no helm-infra-deps target; install-infra vendors the charts itself"; \
+	else \
+		for attempt in 1 2 3 4 5; do \
+			$(MAKE) helm-infra-deps && break; \
+			if [ "$$attempt" -eq 5 ]; then echo "helm-infra-deps failed $$attempt times" >&2; exit 1; fi; \
+			echo "helm-infra-deps failed (attempt $$attempt of 5); retrying in 15s" >&2; \
+			sleep 15; \
+		done; \
 	fi
 	@echo "=== Installing OSAC infrastructure via Helm (make install-infra) ==="
 	cd /opt/osac/osac-installer && KUBECONFIG=$(KUBECONFIG_ABS) make install-infra \
