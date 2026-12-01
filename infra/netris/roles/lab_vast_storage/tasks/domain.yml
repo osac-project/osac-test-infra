@@ -109,18 +109,6 @@
     immediate: true
     state: enabled
 
-# libvirt can leave the tap without its bridge membership after a cold boot or
-# a bridge re-apply, which makes the data NIC (and every VIP) unreachable.
-- name: Ensure the VAST taps are attached to their bridges
-  ansible.builtin.shell: |
-    set -e
-    virsh domiflist {{ lab_vast_domain }} | awk '$2 == "bridge" {print $1" "$3}' |
-    while read -r tap bridge; do
-      ip link show "$tap" | grep -q "master $bridge" || ip link set "$tap" master "$bridge"
-    done
-    ip link set {{ lab_vast_bridge }} up
-  changed_when: false
-
 - name: Render the VAST domain definition
   ansible.builtin.template:
     src: domain.xml.j2
@@ -157,3 +145,50 @@
   retries: 30
   delay: 2
   changed_when: false
+
+# libvirt can leave the tap without its bridge membership after a cold boot or
+# a bridge re-apply, which makes the data NIC (and every VIP) unreachable. Runs
+# after the domain start: a defined-but-off domain has no taps, and domiflist
+# then prints a separator line that would be read as one.
+- name: Ensure the VAST taps are attached to their bridges
+  ansible.builtin.shell: |
+    set -e
+    virsh domiflist {{ lab_vast_domain }} \
+      | awk '$1 != "-" && $2 == "bridge" {print $1" "$3}' \
+      | while read -r tap bridge; do
+          ip link show "$tap" | grep -q "master $bridge" || ip link set "$tap" master "$bridge"
+        done
+    ip link set {{ lab_vast_bridge }} up
+  changed_when: false
+
+# A domain that was defined but off (host reboot, maintenance) boots in ~2
+# minutes; the install probe below would otherwise run against a closed port.
+- name: Wait for the VAST guest SSH
+  ansible.builtin.command:
+    argv:
+      - sshpass
+      - -p
+      - "{{ lab_vast_guest_password }}"
+      - ssh
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+      - -o
+      - ConnectTimeout=10
+      - "centos@{{ lab_vast_mgmt_ip }}"
+      - "true"
+  register: _lab_vast_guest_ssh
+  until: _lab_vast_guest_ssh.rc == 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Require the VAST guest to answer SSH
+  ansible.builtin.assert:
+    that:
+      - _lab_vast_guest_ssh.rc == 0
+    fail_msg: >-
+      centos@{{ lab_vast_mgmt_ip }} did not answer SSH after the domain start:
+      {{ _lab_vast_guest_ssh.stderr | default('') }}
