@@ -27,6 +27,10 @@
         ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }} table "$t"
       done
       ip route get {{ lab_vast_nat_pool_cidr.split('/')[0] | regex_replace('\.0$', '.26') }} from {{ lab_vast_vip_start }} | grep -q 'dev {{ lab_vast_data_iface }}'
+      # The appliance's own traffic (not a VIP reply) needs a route to the lab
+      # NAT pool too: NFR-2 proves the storage server can reach an exposed
+      # workload, and the VIP tables above do not cover it.
+      ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }}
   register: _lab_vast_vip_routes
   until: _lab_vast_vip_routes.rc == 0
   retries: 30

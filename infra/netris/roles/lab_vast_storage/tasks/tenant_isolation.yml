@@ -18,6 +18,9 @@
     set -e
     accept="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ lab_vast_nat_slice_cidr }} -j ACCEPT"
     drop="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -j DROP"
+    # The appliance's own traffic leaves br-vast for the fabric (NFR-2 probes an
+    # exposed workload): the fabric only knows the host's address, so SNAT it.
+    masq="-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} -j MASQUERADE"
     for mode in runtime permanent; do
       [ "$mode" = permanent ] && extra=--permanent || extra=
       current=$(firewall-cmd $extra --direct --get-all-rules)
@@ -25,8 +28,11 @@
         || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 0 $accept >/dev/null
       echo "$current" | grep -qF -- "$drop" \
         || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 1 $drop >/dev/null
+      echo "$current" | grep -qF -- "$masq" \
+        || firewall-cmd $extra --direct --add-rule ipv4 nat POSTROUTING 0 $masq >/dev/null
     done
     firewall-cmd --direct --get-all-rules | grep -F -- "$drop" >/dev/null
+    firewall-cmd --direct --get-all-rules | grep -F -- "$masq" >/dev/null
   changed_when: false
 
 - name: Require the data-bridge isolation rules

@@ -82,7 +82,7 @@
           [ "$mode" = permanent ] && extra=--permanent || extra=
           firewall-cmd $extra --direct --get-all-rules \
             | awk '$1=="ipv4" && $4 ~ /^[0-9]+$/ {print $1, $2, $3, $4, substr($0, index($0,$5))}' \
-            | grep -F -- "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} " \
+            | grep -E -- "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} |-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} " \
             | while read -r family table chain priority rule; do
                 firewall-cmd $extra --direct --remove-rule "$family" "$table" "$chain" "$priority" $rule || true
               done
