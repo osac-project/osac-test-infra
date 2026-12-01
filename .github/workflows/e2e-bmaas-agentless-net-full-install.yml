@@ -275,7 +275,11 @@ jobs:
           set -euo pipefail
           echo "Runner: $(hostname) ($(uname -m))"
           echo "Runner under test: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}"
-          command -v ansible-playbook make podman
+          # One per tool: `command -v a b c` exits 0 when any one exists,
+          # so a combined check would pass with a required tool missing.
+          command -v ansible-playbook
+          command -v make
+          command -v podman
           test -f /root/agentless-net-secrets/pull-secret
           test -f /root/agentless-net-secrets/license.zip
           test -f /root/agentless-net-secrets/config
