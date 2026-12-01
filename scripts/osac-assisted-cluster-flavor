@@ -653,7 +653,9 @@ new_vip_wait = '''            short_name = shlex.quote(node["role"])
                             for release_attempt in range(30):
                                 released = _vm(
                                     node["ip"],
-                                    f"if {vip_present}; then echo PRESENT; else echo ABSENT; fi",
+                                    f"addresses=$(ip -o -4 addr show) || exit 1; "
+                                    f"if printf '%s' \\"$addresses\\" | grep -Fq {vip_address}; "
+                                    "then echo PRESENT; else echo ABSENT; fi",
                                     identity, check=False)
                                 if released.returncode == 0 and released.stdout.strip() == "ABSENT":
                                     break

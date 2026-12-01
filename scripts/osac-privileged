@@ -40,6 +40,21 @@ auth_for_flavor() {
   [[ -s "${REGISTRY_AUTH_FILE}" ]] || fail "Job-scoped registry auth is missing."
 }
 
+sweep_stale_auth() {
+  local candidate cutoff modified
+  cutoff=$(date -d '1 day ago' +%s)
+  shopt -s nullglob
+  for candidate in /root/.config/containers/osac-assisted-*; do
+    [[ "${candidate##*/}" =~ ^osac-assisted-[1-9][0-9]{0,19}-[1-9][0-9]{0,3}$ &&
+       -d "${candidate}" && ! -L "${candidate}" &&
+       "$(stat -c '%u:%a' -- "${candidate}")" == '0:700' ]] || continue
+    modified=$(stat -c '%Y' -- "${candidate}")
+    if (( modified < cutoff )); then
+      rm -rf -- "${candidate}"
+    fi
+  done
+}
+
 case "${1:-}" in
   flavor)
     shift
@@ -74,8 +89,9 @@ case "${1:-}" in
     [[ $# -eq 4 && "$2" =~ ^[1-9][0-9]{0,19}$ && "$3" =~ ^[1-9][0-9]{0,3}$ ]] ||
       fail "Usage: osac-privileged auth-stage RUN_ID ATTEMPT PULL_SECRET"
     auth_dir="/root/.config/containers/osac-assisted-${2}-${3}"
-    [[ ! -e "${auth_dir}" ]] || fail "Registry auth directory already exists."
     install -d -o root -g root -m 0700 /root/.config/containers
+    sweep_stale_auth
+    [[ ! -e "${auth_dir}" ]] || fail "Registry auth directory already exists."
     install -d -o root -g root -m 0700 "${auth_dir}"
     /usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret "$4" "${auth_dir}/pull-secret.json"
     ;;

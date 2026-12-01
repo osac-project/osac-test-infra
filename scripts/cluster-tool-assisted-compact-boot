@@ -122,7 +122,8 @@ if [[ ${#resume_args[@]} -eq 0 ]]; then
       watchdog_pid=$!
       break
     fi
-    [[ "$(ps -o stat= -p "${boot_pid}" 2>/dev/null)" != Z* ]] || break
+    boot_state=$(ps -o stat= -p "${boot_pid}" 2>/dev/null || true)
+    [[ -n "${boot_state}" && "${boot_state}" != Z* ]] || break
     sleep 2
   done
 else

@@ -216,7 +216,7 @@ jobs:
           if [[ "${clone_destroyed}" == true && "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
             /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
           fi
-          if [[ "${CLUSTER_TOPOLOGY}" != "mno" || "${clone_destroyed}" == true ]]; then
+          if [[ "${clone_destroyed}" == true ]]; then
             SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
             COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
             while IFS= read -r bridge; do
@@ -227,7 +227,7 @@ jobs:
               fi
             done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
           else
-            echo "Preserving compact bridges because stale clone destruction failed."
+            echo "Preserving clone bridges because stale clone destruction failed."
           fi
 
       - name: Boot cluster clone

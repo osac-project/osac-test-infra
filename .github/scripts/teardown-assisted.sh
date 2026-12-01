@@ -21,7 +21,7 @@ if [[ -n "${CLONE_NAME:-}" ]]; then
   fi
 
   # Remove orphaned bridges left behind by either SNO or compact teardown.
-  if [[ "${CLUSTER_TOPOLOGY:-sno}" != "mno" || "${clone_destroyed}" == true ]]; then
+  if [[ "${clone_destroyed}" == true ]]; then
     SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
     COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
     while IFS= read -r bridge; do
@@ -32,14 +32,22 @@ if [[ -n "${CLONE_NAME:-}" ]]; then
       fi
     done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
   else
-    echo "Preserving compact bridges because clone destruction failed."
+    echo "Preserving clone bridges because clone destruction failed."
   fi
 fi
 
 # --- Clean up temporary files ---
 rm -f "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip" "$RUNNER_TEMP/kubeconfig"
-/usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-clean \
-  "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" || true
+auth_cleaned=false
+for attempt in 1 2 3; do
+  if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-clean \
+      "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"; then
+    auth_cleaned=true
+    break
+  fi
+  echo "Registry auth cleanup failed (attempt ${attempt}/3)." >&2
+  sleep 2
+done
 rm -rf "$RUNNER_TEMP/osac-installer" "$RUNNER_TEMP/osac-installer-clone" "$RUNNER_TEMP/osac-test-source"
 podman rmi "${E2E_IMAGE}" 2>/dev/null || true
 
@@ -59,4 +67,9 @@ fi
 # Node-side cleanup is unnecessary: the clone is destroyed above.
 if [[ -n "${COMPONENT_IMAGE:-}" ]]; then
   podman rmi "${COMPONENT_IMAGE}" 2>/dev/null || true
+fi
+
+if [[ "${auth_cleaned}" != true ]]; then
+  echo "ERROR: Job-scoped registry auth was not removed from the runner." >&2
+  exit 1
 fi

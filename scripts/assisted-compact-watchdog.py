@@ -47,6 +47,7 @@ restarted_ovn = set()
 cleared_mcd = set()
 removed_source_controller = set()
 etcd_operator_restart_pending = False
+etcd_endpoint_target = None
 
 
 def stop(_signum, _frame):
@@ -202,8 +203,11 @@ def repair_ovn_and_controller():
 
     # Snapshot pods can report Ready from their old status. Count only pods
     # created during this boot when deciding whether a controller can move.
-    ready_ovn = sum(1 for pod in ovn_pods if ready_containers(pod) and
-                    created_during_boot((pod.get("metadata") or {}).get("creationTimestamp")))
+    ready_ovn = sum(
+        1 for pod in ovn_pods
+        if not (pod.get("metadata") or {}).get("deletionTimestamp") and ready_containers(pod)
+        and created_during_boot((pod.get("metadata") or {}).get("creationTimestamp"))
+    )
     for pod in mco.get("items", []):
         metadata, spec = pod.get("metadata") or {}, pod.get("spec") or {}
         name, node = metadata.get("name", ""), spec.get("nodeName", "")
@@ -289,9 +293,34 @@ def clear_transient_mcd_errors():
                 break
 
 
+def restart_etcd_operator_if_confirmed():
+    """Restart only after the expected endpoint map is visible to the API."""
+    global etcd_operator_restart_pending, etcd_endpoint_target
+    if etcd_endpoint_target is None:
+        return False
+    current = get_json("cm", "etcd-endpoints", "-n", "openshift-etcd")
+    if current is None:
+        return True
+    if (current.get("data") or {}) != etcd_endpoint_target:
+        etcd_operator_restart_pending = False
+        return False
+    etcd_operator_restart_pending = True
+    result = oc("rollout", "restart", "deployment/etcd-operator", "-n",
+                "openshift-etcd-operator")
+    if result is not None and result.returncode == 0:
+        etcd_operator_restart_pending = False
+        etcd_endpoint_target = None
+        print("Restarted etcd operator to load clone member IPs", flush=True)
+    return True
+
+
 def repair_etcd_endpoints():
-    """Replace the captured member IPs once all three clone nodes are Ready."""
-    global etcd_operator_restart_pending
+    """Replace captured member IPs once the clone nodes are Ready."""
+    global etcd_endpoint_target
+    # A patch whose response was lost can commit on a later tick. This gate
+    # also retries a failed restart without requiring the nodes to be Ready.
+    if restart_etcd_operator_if_confirmed():
+        return
     nodes = get_json("nodes")
     if nodes is None:
         return
@@ -334,17 +363,12 @@ def repair_etcd_endpoints():
         updated = {key: old_to_new[value] for key, value in data.items()}
         result = oc("patch", "cm", "etcd-endpoints", "-n", "openshift-etcd",
                     "--type=merge", "-p", json.dumps({"data": updated}))
-        if result is not None and result.returncode != 0:
-            return
-        etcd_operator_restart_pending = True
-        if result is not None:
-            print("Replaced captured etcd member IPs with clone node IPs", flush=True)
-    if etcd_operator_restart_pending:
-        result = oc("rollout", "restart", "deployment/etcd-operator", "-n",
-                    "openshift-etcd-operator")
+        etcd_endpoint_target = updated
         if result is not None and result.returncode == 0:
-            etcd_operator_restart_pending = False
-            print("Restarted etcd operator to load clone member IPs", flush=True)
+            print("Replaced captured etcd member IPs with clone node IPs", flush=True)
+        # Successful and ambiguous results use the same read-back gate.
+        # Keep the target for later ticks if the API has not committed yet.
+        restart_etcd_operator_if_confirmed()
 
 
 deadline = time.monotonic() + 50 * 60
