@@ -351,3 +351,6 @@ netris_storage_endpoint_cidr: "192.168.124.0/24"
 # osac-csi-backends chart deploys it to this service on the first
 # StorageBackend, so the operator must know the name from install time.
 netris_storage_vast_controller_endpoint: "vast-csi-controller.osac-csi-backends.svc:50051"
+# Gateway handed to the per-tenant VAST VIP pools OSAC self-creates from the
+# storage CIDR (the data bridge's address).
+netris_storage_vast_gateway: "192.168.124.1"

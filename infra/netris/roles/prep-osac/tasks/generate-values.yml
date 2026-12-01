@@ -66,6 +66,15 @@
                                      'secret': {'NETRIS_PASSWORD': netris_password}}
           }}
          }
+         | combine(({'aap': {'instanceGroups': {'storageFulfillment': {
+               'enabled': true,
+               'config': {
+                 'VAST_VALIDATE_CERTS': 'false',
+                 'VAST_VIP_POOL_SUPERNET': netris_storage_endpoint_cidr,
+                 'VAST_VIP_POOL_SLICE_SIZE': '4',
+                 'VAST_VIP_POOL_GW_IP': netris_storage_vast_gateway
+               }}}}}
+             if netris_storage_endpoint_enabled | default(false) | bool else {}), recursive=true)
          | combine(({'operator': {'image': {
                'repository': osac_operator_image | regex_replace(':([^/]+)$', ''),
                'tag': (osac_operator_image | regex_search(':([^/]+)$', '\1') | first | default('latest')),
