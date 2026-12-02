@@ -242,16 +242,63 @@ Two limits apply today:
 
 | Service | File (NFS) tier | Block tier |
 |---|---|---|
-| **VMaaS: VM disk** (boot and additional disks) | ✅ **Works, proven.** Path A. | ⚠️ **Wired, not proven.** Path A with the block StorageClass. It needs the NVMe path on the node; no VM has booted this way yet. |
+| **VMaaS: VM disk** (boot and additional disks) | ✅ **Works, proven.** Path A. | ⚠️ **Works only with `volumeMode: Block`; the current role would fail.** See [the block tier notes](#the-block-tier-and-volume-mode). |
 | **Standalone `Volume`** | ❌ **Not implemented.** The operator rejects non-block volumes. | ⚠️ **Works with a manual step.** Path B, with the vendor controller installed by hand (OSAC-4252). |
 | **CaaS: tenant cluster** | 🟡 **Partly built.** When a ClusterOrder is Ready, the storage controller runs the setup step on the new cluster (`ClusterStorageReady`), and the tenant's own pods use the tier StorageClass as plain Kubernetes. The OSAC docs mark CaaS tenant-cluster storage tiers as Planned, and it is untested with VAST. | 🟡 Same as File. |
 | **BMaaS: bare metal** | ⛔ **No integration.** Bare-metal hosts use their local disks; the BMaaS API has no tier field. Planned in the OSAC docs. | ⛔ Same. |
+
+### The block tier and volumeMode
+
+A `DataVolume` on the block StorageClass fails today with:
+
+```
+[CreateVolume]. HTTP 400: {"detail":"Volume size must be multiple of 512 bytes."}
+```
+
+CDI inflates a **filesystem-mode** DataVolume by 6% for filesystem overhead
+(`1Gi` → `1138166334`, `2Gi` → `2276332667`), and VAST's block driver rejects a
+size that is not a multiple of 512. With `volumeMode: Block` there is no
+overhead, the request is exactly `1073741824`, and the whole path works: the
+DataVolume reaches `Succeeded`, the PVC binds, and a pod wrote 8 MiB to the raw
+device.
+
+So a block-tier VM disk needs the VMaaS role to set `volumeMode: Block` on the
+DataVolume for block-protocol tiers; today it sets no volume mode, so the
+block tier is unusable for VMs even though the driver and node plugin are
+installed. A plain filesystem PVC on the block class does work (it bound,
+attached, and a pod wrote to it), which is why this only shows up through CDI.
+
+### Deleting an NFS PVC leaks its view
+
+Deleting a bound NFS PVC does not remove its view. The PV stays `Released` and
+the driver logs:
+
+```
+[DeleteVolume]: Ensure that deletionViewPolicy is properly configured in your
+Helm configuration to perform local volume deletion.
+```
+
+`deletionViewPolicy` is a field on the `VastCSIDriver` CR (`oc get crd
+vastcsidrivers…`) and is unset. The leaked view keeps its directory and quota,
+which is how the appliance accumulated views from earlier installs. Block
+volumes are not affected: their LUN was deleted on PVC deletion.
+
+Fixing this needs a per-tenant policy the driver may use for deletion (one
+driver-level value cannot serve several tenants whose policies differ), or an
+accepted leak that `clean-vast` reaps.
 
 What was proven in this lab:
 
 - **NFS VM disk**: a ComputeInstance (`vm-9ghnk`) booted from a 20 GiB VAST
   NFS volume. The appliance showed a `20GiB` quota, view `107`, and about
   628 MiB used.
+- **NFS PVC**: a 1 Gi PVC on `vast-nfs-tenant1-vast-nfs` bound, a pod wrote to
+  it, the appliance showed the view and a `1 GiB` quota, and the client log
+  showed the node (`198.51.100.2`) talking to the tenant's VIP.
+- **Block PVC (filesystem mode)**: bound through `block.csi.vastdata.com`,
+  attached, and a pod wrote; the LUN appeared on the appliance.
+- **Block DataVolume**: filesystem mode fails (above); `volumeMode: Block`
+  succeeds end to end.
 - **Standalone block Volume**: a Volume reached `AVAILABLE` with
   `vendorVolumeId=vol-6lh4d` (10 GiB) in subsystem
   `view-tenant1-7441de20-vast-block`, using the hand-installed vendor
