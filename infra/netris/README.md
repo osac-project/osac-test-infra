@@ -717,7 +717,7 @@ OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
 OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
 ```
 
-`setup-storage` then appends the two tier names the suite selects:
+`setup-storage` then appends the two tier names a consumer selects:
 
 ```
 OSAC_STORAGE_TIER=vast-nfs
