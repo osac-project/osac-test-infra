@@ -31,7 +31,9 @@ PROTECTED_NAMES = {"Default", "ocp-sno", "bm-provisioning"}
 def netris_controller_url() -> str:
     """Return the Netris controller URL from the host's K3s service."""
     env = dict(os.environ)
-    env.setdefault("KUBECONFIG", os.environ.get("NETRIS_K3S_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml"))
+    # The playbook exports the OCP kubeconfig, which no longer exists after
+    # destroy-ocp reset the cluster. The Netris controller is the host's K3s.
+    env["KUBECONFIG"] = os.environ.get("NETRIS_K3S_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml")
     port = subprocess.check_output(
         [
             "kubectl",
@@ -87,6 +89,11 @@ def main() -> int:
     parser.add_argument("--config", default="config", help="netris backend config (INI) with netris_password")
     parser.add_argument("--controller-url", default="", help="override the discovered Netris controller URL")
     parser.add_argument("--dry-run", action="store_true", help="list what would be deleted")
+    parser.add_argument(
+        "--preserve-external-ip-pool",
+        action="store_true",
+        help="keep osac-pool-* (the lab ExternalIPPool) for a test reset",
+    )
     args = parser.parse_args()
 
     config = configparser.ConfigParser()
@@ -104,19 +111,39 @@ def main() -> int:
         ("/api/v2/vnet", "/api/v2/vnet/{id}"),
         ("/api/v2/ipam/subnets", "/api/v2/ipam/subnet/{id}"),
         ("/api/v2/ipam", "/api/v2/ipam/allocation/{id}"),
-        ("/api/v2/vpc", "/api/v2/vpc/{id}"),
     ]
     deleted = 0
+
+    def delete(delete_path: str, item: dict[str, Any]) -> None:
+        nonlocal deleted
+        name = str(item.get("name", ""))
+        identifier = item.get("id")
+        if identifier is None or not is_osac(name):
+            return
+        if args.preserve_external_ip_pool and name.startswith("osac-pool-"):
+            return
+        print(f"{'would delete' if args.dry_run else 'delete'} {delete_path.format(id=identifier)} ({name})")
+        if not args.dry_run:
+            client.request("DELETE", delete_path.format(id=identifier))
+        deleted += 1
+
     for list_path, delete_path in steps:
         for item in client.items(list_path):
-            name = str(item.get("name", ""))
-            identifier = item.get("id")
-            if identifier is None or not is_osac(name):
-                continue
-            print(f"{'would delete' if args.dry_run else 'delete'} {delete_path.format(id=identifier)} ({name})")
-            if not args.dry_run:
-                client.request("DELETE", delete_path.format(id=identifier))
-            deleted += 1
+            delete(delete_path, item)
+
+    # A VPC also owns an allocation that the global IPAM list does not show;
+    # it is visible only through filterByVpc. Remove it before the VPC, or the
+    # VPC delete fails with 400 (allocation still attached).
+    for vpc in client.items("/api/v2/vpc"):
+        if not is_osac(str(vpc.get("name", ""))):
+            continue
+        vpc_id = vpc.get("id")
+        if vpc_id is None:
+            continue
+        for allocation in client.items(f"/api/v2/ipam?filterByVpc={vpc_id}"):
+            delete("/api/v2/ipam/allocation/{id}", allocation)
+        delete("/api/v2/vpc/{id}", vpc)
+
     print(f"Netris OSAC orphan sweep: {deleted} object(s){' (dry run)' if args.dry_run else ''}")
     return 0
 

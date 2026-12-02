@@ -145,6 +145,13 @@ netris-orphan-sweep:
 setup-storage:
 	ansible-playbook playbooks/setup-storage.yml $(ANSIBLE_EXTRA)
 
+# Remove the Netris objects a test run created (tenant VPCs/VNets/Subnets/NAT/
+# ExternalIPs) while keeping the lab ExternalIPPool, so the cluster stays
+# installed and ready for another run. netris-orphan-sweep is the full reset
+# (everything, including the pool) used before a fresh install.
+clean-netris:
+	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config) --preserve-external-ip-pool
+
 deploy-ocp:
 	@rm -f .evpn-values.yaml
 	ansible-playbook playbooks/deploy-ocp.yml $(OCP_ANSIBLE_EXTRA)
@@ -436,7 +443,7 @@ health-check:
 
 .PHONY: deploy \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
-        vast-vip-routes netris-orphan-sweep setup-storage \
+        vast-vip-routes netris-orphan-sweep clean-netris setup-storage \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
