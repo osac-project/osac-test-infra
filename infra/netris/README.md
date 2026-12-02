@@ -696,9 +696,10 @@ tenants to the appliance. In short:
 - VM disks (VMaaS) go through the tier's StorageClass and the VAST CSI driver.
   A standalone `Volume` goes through the operator, which calls the vendor CSI
   controller over gRPC (block only).
-- Proven here: an NFS VM disk, and a standalone block Volume (with the vendor
-  controller installed by hand, OSAC-4252). Block VM disks and CaaS cluster
-  storage are not tested; BMaaS has no storage integration.
+- Proven here: VMs booted through OSAC on both tiers (NFS with a `Filesystem`
+  PVC, block with a `Block` PVC and a 10 GiB LUN), and a standalone block
+  Volume (with the vendor controller installed by hand, OSAC-4252). CaaS
+  cluster storage is not tested; BMaaS has no storage integration.
 
 ### Prerequisites
 
@@ -803,6 +804,10 @@ leaves them behind.
 
 - **NFS**: a `ComputeInstance` (`vm-9ghnk`) booted from a 20 GiB VAST NFS
   volume; the appliance showed the `20GiB` quota, view `107`, ~628 MiB used.
+- **VMs through OSAC (both tiers)**: `osac create computeinstance
+  --boot-disk-storage-tier vast-nfs` and `... vast-block` each produced a
+  Running VM with a Running VMI; the NFS VM's PVC was `Filesystem` with a view
+  on the appliance, the block VM's was `Block` with an exactly 10 GiB LUN.
 - **BLOCK**: a standalone Volume reached `AVAILABLE` with
   `vendorVolumeId=vol-6lh4d` (10 GiB) in subsystem
   `view-tenant1-7441de20-vast-block`.
