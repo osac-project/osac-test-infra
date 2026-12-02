@@ -74,6 +74,35 @@ capture_with_timeout() {
     }
 }
 
+# Clone jobs stage their own kubeconfig here and embed the last seven run ID digits in the name.
+if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
+      -n "${GITHUB_RUN_ID:-}" && ${CLONE_NAME:-} == ?"${GITHUB_RUN_ID: -7}"-* ]]; then
+    net="test-infra-net-${CLONE_NAME}"
+    net_dir="$MGMT_CLUSTER_DIR/clone-network"
+    install -d -m 700 "$net_dir"
+    virsh=(capture_with_timeout virsh 3s virsh --readonly -c qemu:///system)
+    "${virsh[@]}" net-dumpxml "$net" > "$net_dir/network.xml" 2>&1 || true
+    "${virsh[@]}" net-dhcp-leases "$net" > "$net_dir/dhcp-leases.txt" 2>&1 || true
+    "${virsh[@]}" net-port-list "$net" > "$net_dir/libvirt-ports.txt" 2>&1 || true
+    # An inactive clone can still name a bridge now used by another clone.
+    if bridge=$(LC_ALL=C "${virsh[@]}" net-info "$net" 2>/dev/null | awk '
+        $1 == "Active:" { active = $2 }
+        $1 == "Bridge:" { bridge = $2 }
+        END { if (active == "yes") print bridge }
+    ') && [[ -n "$bridge" ]]; then
+        capture_with_timeout ip 3s ip neighbor show dev "$bridge" > "$net_dir/neighbors.txt" 2>&1 || true
+        capture_with_timeout ip 3s ip link show master "$bridge" > "$net_dir/ports.txt" 2>&1 || true
+        capture_with_timeout bridge 3s bridge fdb show br "$bridge" > "$net_dir/fdb.txt" 2>&1 || true
+    fi
+    # BMaaS accepts a suite override but always installs its own profile.
+    if [[ -z "${BMAAS_PROFILE:-}" && ${CLONE_NAME#*-} =~ ^(caas|caassanity|caasregression|full)$ ]]; then
+        hub=(capture_with_timeout oc 3s oc)
+        "${hub[@]}" -n metallb-system get ipaddresspool.metallb.io/caas-address-pool -o yaml > "$net_dir/pool.yaml" 2>&1 || true
+        "${hub[@]}" -n metallb-system get l2advertisement.metallb.io/caas-l2-advertisement -o yaml > "$net_dir/l2.yaml" 2>&1 || true
+        "${hub[@]}" get services -A --field-selector=metadata.name=kube-apiserver -o wide > "$net_dir/api-services.txt" 2>&1 || true
+    fi
+fi
+
 if [[ -d "${BMH_CONSOLE_LOG_DIR:-}" ]]; then
     mkdir -p "$ARTIFACT_DIR/worker-console"
     printf 'Console log directory: %s\n' "${BMH_CONSOLE_LOG_DIR}" > "$ARTIFACT_DIR/worker-console/collection.txt"
