@@ -1,0 +1,302 @@
+# VAST storage and OSAC: how it fits together
+
+This page explains how OSAC uses a VAST array: the objects on each side, how
+they map to each other, what happens at setup time and at request time, and
+which OSAC service and storage tier combinations work today. The lab-specific
+deployment and targets are in the [README](README.md#lab-storage-endpoint-vast);
+the per-target inputs are in [targets.md](targets.md).
+
+The code references are to the OSAC mono-repo:
+
+- `osac-aap/collections/ansible_collections/osac/templates/roles/vast_storage/`:
+  the role that creates the VAST objects;
+- `osac-operator/internal/controller/vast_vendor_provisioner.go`: the
+  operator's standalone-volume path;
+- `osac-csi-driver/charts/csi-backends/`: the vendor CSI controller chart.
+
+## Three layers
+
+```
+ OSAC API (what users ask for)      StorageBackend, StorageTier, Tenant,
+                                    ComputeInstance disk, Volume, ClusterOrder
+            │
+            ▼
+ Kubernetes (what OSAC builds)      StorageClass, CSI Secret, DataVolume/PVC,
+                                    Volume CR, VAST CSI drivers
+            │
+            ▼
+ VAST (where the bytes live)        Tenant, VIP pool, View, View policy,
+                                    Quota, Subsystem, Volume
+```
+
+OSAC never writes data to VAST. It does two kinds of work:
+
+1. **Setup**: it creates objects on VAST and in Kubernetes so that storage is
+   ready to use.
+2. **Requests**: when someone asks for a disk, a CSI driver (VAST's own
+   software) creates the storage itself.
+
+## The VAST side
+
+VAST has two planes:
+
+- the **management plane (VMS)**, a REST API at `https://<mgmt-ip>/api/...`
+  where every object is created;
+- the **data plane**, which serves NFS and NVMe/TCP block from VIPs. The VIPs
+  live on CNodes (protocol front ends), and the data lives on DNodes
+  (capacity).
+
+The lab appliance is a loopback cluster with two simulated CNodes and two
+DNodes in one VM, but the object model is the same as on a real cluster.
+
+| VAST object | Plain meaning |
+|---|---|
+| **Tenant** | A customer's private area on the array. Every other object belongs to one tenant. |
+| **Local provider** | The tenant's identity domain. |
+| **Manager + role** | An API login. A `TENANT_ADMIN` manager is limited to one tenant and must send `X-Tenant-Name` when it logs in. |
+| **VIP pool** | The IP addresses where a tenant's storage can be reached (`role: PROTOCOLS`, `cnode_ids`, `gw_ip`). |
+| **View policy** | Who may access a view, and whether root is squashed. |
+| **View** | A folder that is shared over a protocol (NFS, NFSv4 or block). |
+| **Quota** | A size limit on a folder. |
+| **Subsystem** | The block (NVMe) form of a view: a container for LUNs. |
+| **Volume** | One LUN, that is, one block device. |
+
+VAST serves two kinds of storage:
+
+- **File (NFS)**: a client mounts a folder over the network.
+- **Block (NVMe/TCP)**: a client attaches a raw disk over the network.
+
+Two details that are easy to get wrong:
+
+- In a view's protocols, `NFS` means NFSv3 only; NFSv4.x is `NFS4`. An NFSv4
+  mount also needs `NFS4` on every view above it, including the default
+  tenant's `/`. Clients see that `/` only as an empty NFSv4 pseudo-root, not
+  the default tenant's data.
+- There is no "export" object. An export is the combination of a view, an
+  enabled protocol, and a VIP from a pool the tenant can use.
+
+## The OSAC side
+
+| OSAC object | Who creates it | What it becomes |
+|---|---|---|
+| `StorageBackend` (`provider: vast`) | Admin | Only the connection to the array (endpoint and admin login). Nothing is created on VAST. |
+| `StorageTier` (`NFS` or `BLOCK`) | Admin | A named offering: "this backend, this protocol". Nothing is created on VAST; the tier name appears in view paths and StorageClass names. |
+| `Tenant` | Admin / onboarding | **Setup step 1** (VAST tenant, VIP pool, tenant-only login) and step 2 for the VMaaS cluster (views, StorageClasses). See [Setup](#setup-two-steps). |
+| `ComputeInstance` disk (`bootDisk.storageTier`, additional disks) | Tenant user | A VM disk. Request path A. |
+| `Volume` (`storageTier`, `sizeGiB`) | Tenant user | A standalone block device. Request path B. |
+| `ClusterOrder` | Tenant user | A cluster. Setup step 2 runs again on the new cluster. |
+
+## Setup: two steps
+
+The `vast_storage` AAP role does the setup in two steps. Both log in to VAST
+with the admin login from the `StorageBackend`.
+
+### Step 1: tenant onboarding (`tasks/setup.yaml`)
+
+Runs once per tenant and backend.
+
+**On VAST**
+
+1. Check for the VIP pool `osac-<tenant>-vippool` first, and fail early when it
+   is missing and cannot be created (see [VIP pools](#vip-pools)).
+2. Create a local provider, `osac-<tenant>`, and the tenant, `<tenant>`.
+3. Create the VIP pool if it was missing. This needs the tenant's VAST ID,
+   which is why it comes after the tenant.
+4. Create a role, `osac-csi-<tenant>-<backend>`, with `create_logical`,
+   `view_logical`, `edit_logical` and `delete_logical`, and a `TENANT_ADMIN`
+   manager with the same name. This is the **tenant-only login**.
+
+**On the hub**
+
+5. Write the Secret `vast-tenant-config-<tenant>-<backend>` with the IDs, the VIP
+   pool, the endpoint and the tenant-only login, plus an alias without the
+   backend suffix, `vast-tenant-config-<tenant>`, which the operator reads.
+
+If any of this fails, the role rolls back the manager and the Secrets.
+
+### Step 2: cluster storage (`tasks/ensure_storage_class.yaml`)
+
+Runs for **each cluster that runs the tenant's workloads**: the VMaaS cluster,
+and each CaaS cluster when its ClusterOrder is Ready. It reads the hub Secret
+from step 1 and then:
+
+**On VAST** (created here, not in step 1, so a tier added later still gets its
+objects; the names are deterministic, so a second cluster reuses them)
+
+1. One view policy per protocol, `osac-<tenant>-<protocol>`, with root squash
+   turned off (`nfs_no_squash: ["*"]`): KubeVirt must `chown` a disk image
+   before the VM boots, and a squashed root cannot.
+2. **One view per tier**: `view-<tenant>-<uidhash>-<tier>` at
+   `/osac-<tenant>-<uidhash>/<tier>`. `<uidhash>` is the first 8 hex
+   characters of SHA-256 of the tenant UID, so a tenant that is deleted and
+   created again cannot collide with its old objects.
+3. A QoS policy per tier, when the tier sets one.
+
+**On the cluster**
+
+4. The VAST CSI drivers (`VastCSIDriver`; `verifySsl` follows
+   `VAST_VALIDATE_CERTS`).
+5. A CSI Secret, `vast-csi-<tenant>-<backend>`, in the tenant namespace, with
+   the **tenant-only login** and its `tenant` field (the driver sends it as
+   `X-Tenant-Name`).
+6. **One StorageClass per tier**, labeled with the tenant and the tier:
+   - NFS: `vast-nfs-<tenant>-<tier>`, provisioner `csi.vastdata.com`, with
+     `root_export` set to the tier's view path and the tier's `view_policy`;
+     binding `Immediate`;
+   - Block: `vast-block-<tenant>-<tier>`, provisioner `block.csi.vastdata.com`,
+     with `subsystem` set to the tier's view name, the tenant name, and
+     `volumeGroup=<cluster>/{namespace}`; binding `WaitForFirstConsumer`.
+7. A VolumeSnapshotClass per tier, when the snapshot CRDs are installed.
+
+After setup, each tier is a ready StorageClass that points at the tenant's own
+view and uses the tenant's own login. **The admin login is never placed on the
+cluster.**
+
+Every name is deterministic, which makes the role idempotent and lets teardown
+find each object by tenant. Teardown removes the StorageClasses and the CSI
+Secret first, then the views, quotas, policies, the manager and the tenant.
+
+## Requests: two different paths
+
+### Path A: ComputeInstance disks go through a StorageClass
+
+```
+ComputeInstance (bootDisk.storageTier = vast-nfs)
+  → the ocp_virt_vm role creates a DataVolume with
+    storageClassName = vast-nfs-<tenant>-vast-nfs
+  → the VAST CSI driver creates a folder inside the tenant's view
+    and sets a quota equal to the requested size
+  → KubeVirt mounts it and the VM boots
+```
+
+The OSAC operator does not call VAST on this path: Kubernetes and the VAST CSI
+driver do the work.
+
+OSAC also writes a `Volume` record for each VM disk. In this release that
+record is **bookkeeping only**: the fulfillment-service recognizes it as
+ComputeInstance disk inventory (`IsComputeInstanceVolumeInventory`, OSAC-7670)
+and never sends it to the operator.
+
+### Path B: a standalone `Volume` goes through the operator
+
+```
+Volume (storageTier = vast-block)
+  → the fulfillment-service creates a Volume CR on the hub
+  → the operator's VastVendorProvisioner reads vast-tenant-config-<tenant>
+  → it calls the VAST vendor CSI controller over gRPC (CreateVolume)
+    with the tenant-only login
+  → a LUN is created in the tier's subsystem; its ID is the
+    Volume's vendorVolumeId
+```
+
+This path exists because a standalone Volume has no pod and no PVC, so nothing
+would make Kubernetes call CSI. The operator calls the CSI controller itself.
+Two limits apply today:
+
+- It supports **block only**. An NFS `Volume` fails with "protocol not yet
+  implemented".
+- The vendor controller (`osac-csi-backends`, plugin `block`) is **not
+  deployed by the product** (OSAC-4252). In this lab it was installed by hand
+  with `helm install` of `osac-csi-driver/charts/csi-backends`,
+  `vast.config.plugin=block`, `vmsHost=<appliance>`, `verifySsl=false`. One
+  VAST CSI process serves one plugin, so block and NFS need separate
+  deployments (OSAC-4262).
+
+## Every combination
+
+| Service | File (NFS) tier | Block tier |
+|---|---|---|
+| **VMaaS: VM disk** (boot and additional disks) | ✅ **Works, proven.** Path A. | ⚠️ **Wired, not proven.** Path A with the block StorageClass. It needs the NVMe path on the node; no VM has booted this way yet. |
+| **Standalone `Volume`** | ❌ **Not implemented.** The operator rejects non-block volumes. | ⚠️ **Works with a manual step.** Path B, with the vendor controller installed by hand (OSAC-4252). |
+| **CaaS: tenant cluster** | 🟡 **Partly built.** When a ClusterOrder is Ready, the storage controller runs the setup step on the new cluster (`ClusterStorageReady`), and the tenant's own pods use the tier StorageClass as plain Kubernetes. The OSAC docs mark CaaS tenant-cluster storage tiers as Planned, and it is untested with VAST. | 🟡 Same as File. |
+| **BMaaS: bare metal** | ⛔ **No integration.** Bare-metal hosts use their local disks; the BMaaS API has no tier field. Planned in the OSAC docs. | ⛔ Same. |
+
+What was proven in this lab:
+
+- **NFS VM disk**: a ComputeInstance (`vm-9ghnk`) booted from a 20 GiB VAST
+  NFS volume. The appliance showed a `20GiB` quota, view `107`, and about
+  628 MiB used.
+- **Standalone block Volume**: a Volume reached `AVAILABLE` with
+  `vendorVolumeId=vol-6lh4d` (10 GiB) in subsystem
+  `view-tenant1-7441de20-vast-block`, using the hand-installed vendor
+  controller.
+
+## VIP pools
+
+OSAC gives **each tenant its own VIP pool**; tenants do not share one.
+
+- The role looks for the pool named `osac-<tenant>-vippool`.
+- If it exists, the role reuses it only when it is owned by that tenant or by
+  All-Tenants. A pool owned by another tenant is rejected: a block
+  `TENANT_ADMIN` could not resolve it (the OSAC-4260 failure).
+- If it does not exist and `VAST_VIP_POOL_SUPERNET` is set, the role creates it.
+  The addresses are chosen deterministically: the slice starts at
+  `tenant_id × VAST_VIP_POOL_SLICE_SIZE` inside the supernet, so two tenants
+  never overlap, and onboarding fails if the slice would leave the supernet.
+- If it does not exist and no supernet is set, onboarding fails with
+  instructions to pre-create the pool.
+
+How VAST knows which tenant a client belongs to:
+
+| Pool type | How the tenant is chosen |
+|---|---|
+| Owned by a tenant (the OSAC default) | By the **VIP** the client connects to: that VIP belongs to one tenant, so the client is served that tenant's views. |
+| Not tenant-scoped (All-Tenants, pre-created by an admin) | By the client's **source IP**, matched against each tenant's `client_ip_ranges`. Those ranges must then be unique per tenant. |
+
+So the isolation unit is the tenant. Two tenants that use the same tenant CIDR
+(as the E2E suites do) still stay apart: they reach storage from different SNAT
+addresses and through different VIPs.
+
+Known limitation: a pool that OSAC created is **not deleted** on teardown, so
+the pool and its address slice leak. A pre-created pool must never be deleted,
+so the fix needs the role to record that it created the pool.
+
+## Why VM disks use the file tier
+
+"Volume" does not mean "raw block". A Kubernetes PersistentVolume has
+`volumeMode: Filesystem` (the default) or `Block`, and a KubeVirt disk is a file
+(raw or qcow2) inside a filesystem volume: the file that CDI's DataVolume
+imports. A VM disk on NFS therefore still is a volume; NFS is its backing
+store.
+
+OSAC lets any tier back a VM disk. NFS is the only VM-disk path proven so far,
+and it suits VM disks well:
+
+- **Shared read-write access.** `ReadWriteMany` lets a VM live-migrate without
+  detaching and attaching a disk, which a `ReadWriteOnce` LUN would force.
+- **No block setup on the node.** Block needs an NVMe/TCP session on every node
+  and the vendor node plugin; NFS needs only a mount.
+- **The quota is the disk size.** The driver puts a quota on the folder equal to
+  the requested size.
+- **Snapshots are view snapshots**, not LUN operations.
+
+Block is the better choice for raw throughput, low latency or a raw device,
+such as a database: NFS adds per-operation protocol overhead and has a
+per-mount connection limit.
+
+## How this lab connects tenants to VAST
+
+On a real site, tenants reach the storage VIPs over a routed data network. In
+this lab, tenants sit behind the Netris NAT gateway, so the lab adds the
+network pieces that make the OSAC-created objects reachable:
+
+- **Tenants arrive from their SNAT address.** A tenant's traffic reaches the
+  host from the NAT slice (`198.51.100.24/29`), so that is the source address
+  VAST sees.
+- **The SNO node mounts VM disks.** virt-launcher pods mount the NFS volume
+  from the node, which has no NAT gateway. Its traffic arrives as
+  `ocp_snat_ip`/`ocp_dnat_ip`.
+- **Firewall rules on the host.** firewalld allows only the NAT slice and those
+  two node addresses from `br-public` into `br-vast` and drops everything else.
+  This is how "a VirtualNetwork without a NAT gateway has no storage path"
+  (FR5-02) is enforced: in the lab network, not in OSAC.
+- **VIP routes.** VAST puts every VIP in a policy-routing table whose default
+  route points at a dummy interface, so replies would never leave the guest.
+  OSAC creates tenant pools after `deploy-storage` has run, so a host timer
+  (`osac-vast-vip-routes.timer`, every 60 s) repoints each table at `eth1`.
+  `make vast-vip-routes` runs it once.
+- **A server-side check.** The appliance mounts its own export read-only, so a
+  test can prove that a write reached the server and not only the guest.
+
+In short: **OSAC owns the VAST objects and the Kubernetes storage objects; the
+lab owns the network that makes them reachable.**

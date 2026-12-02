@@ -678,85 +678,23 @@ Inside the guest: `registry` (local image cache), `vast_vms` and `mcvms`
 (management planes), and four platform containers
 `vast_platform_11.0.0.1-4100…4400` that simulate two CNodes and two DNodes.
 
-### How OSAC maps to VAST
+### How OSAC uses VAST
 
-VAST has two planes: the management service (VMS) at
-`https://<mgmt-ip>/api/...`, where every object is created, and the data plane
-(NFS/NFSv4/block served from VIPs hosted on CNodes over DNode capacity). The
-lab is a loopback cluster — two simulated CNodes and two DNodes in one VM — but
-the object model is the real one.
+[`vast-storage.md`](vast-storage.md) explains the whole model: the VAST and
+OSAC objects and how they map, the two setup steps (tenant onboarding and
+per-cluster storage), the two request paths, VIP pools, why VM disks use the
+file tier, every service and tier combination, and how this lab connects
+tenants to the appliance. In short:
 
-| VAST object | What it is | How OSAC names it |
-|---|---|---|
-| Tenant | Security boundary; owns pools, views, policies, users | `<tenant>` (the OSAC tenant name, validated as a DNS label) |
-| Local provider | The tenant's key/identity domain | `osac-<tenant>` |
-| Manager + role | API identity. `TENANT_ADMIN` must log in with `X-Tenant-Name` | `osac-<tenant>-<backend>`; role `osac-csi-<tenant>-<backend>` with `create_logical`/`view_logical`/`edit_logical`/`delete_logical` |
-| VIP pool | Addresses the exports appear on (`role: PROTOCOLS`, `cnode_ids`, `gw_ip`) | `osac-<tenant>-vippool` |
-| View policy | NFS access rules and root-squash behaviour | `osac-<tenant>-<protocol>` |
-| View | A path in the namespace with its policy and enabled protocols | `view-<tenant>-<uidhash>-<tier>` at `/osac-<tenant>-<uidhash>/<tier>` |
-| Quota | Logical limit on a provisioned directory | Set by the CSI driver to the PVC size |
-| Subsystem | The block target behind a BLOCK view | The BLOCK view's name |
-
-`<uidhash>` is the first 8 hex characters of SHA-256(tenant UID), so a deleted
-and re-created tenant cannot collide with the old objects.
-
-| OSAC object | What it becomes |
-|---|---|
-| `StorageBackend` (`provider: vast`) | Nothing on the array: it is the admin connection (endpoint + credentials) |
-| `StorageTier` (NFS or BLOCK) | Nothing on the array: the tier name appears in view paths and StorageClass names |
-| `Tenant` onboarding | VAST tenant, local provider, manager + role, VIP pool, view policies, one view per tier, and the hub Secret `vast-tenant-config-<tenant>` |
-| Per workload cluster | CSI Secret `vast-csi-<tenant>-<backend>` in the tenant namespace, the `VastCSIDriver` CR, one StorageClass per tier |
-| `ComputeInstance` `bootDisk.storageTier` | A CDI DataVolume on StorageClass `vast-NFS-<tenant>-<tier>`, backed by a directory + quota inside the tenant's view |
-| `Volume` (`storageTier`, `sizeGiB`) | A VMS volume in the tier's subsystem, provisioned by the operator over gRPC |
-
-#### VIP pools: one per tenant, attributed by the VIP
-
-OSAC does not share one pool between tenants. It looks for
-`osac-<tenant>-vippool` and either reuses it (only if it is owned by that tenant
-or by All-Tenants) or self-creates it from `VAST_VIP_POOL_SUPERNET`, with the
-slice chosen deterministically as `tenant_id × VAST_VIP_POOL_SLICE_SIZE`. Two
-tenants never land on the same addresses, and a pool owned by a different tenant
-is rejected: a block `TENANT_ADMIN` cannot resolve it (the OSAC-4260 failure).
-
-Attribution then works on two levels:
-
-- **Tenant-owned pool (the normal OSAC path).** A client that connects to one of
-  that tenant's VIPs is served that tenant's views; no source-IP matching is
-  involved. The tenant's workload mounts
-  `VIP:/osac-<tenant>-<uidhash>/<tier>`.
-- **Pool that is not tenant-scoped (All-Tenants).** VAST falls back to matching
-  the client's **source IP** against each tenant's `client_ip_ranges`, so those
-  ranges must be unique per tenant. The lab's hand-made `lab-pool` is the lab
-  tenant's and carries explicit `client_ip_ranges` plus read/write lists for the
-  SNAT slice and the data subnet.
-
-Either way the isolation unit is the tenant, not the address: two tenants that
-use the same tenant CIDR (which the E2E suites do) still get different SNAT
-addresses and different VIPs.
-
-#### Why VM disks are NFS and standalone volumes are BLOCK
-
-A Kubernetes volume is not raw block by default: a PV has `volumeMode:
-Filesystem` (the default) or `Block`, and a KubeVirt disk is a file (raw/qcow2)
-inside that filesystem — the file CDI's DataVolume imports. NFS is therefore the
-natural fit for VM disks:
-
-- the disk is `ReadWriteMany`, so live migration and multi-pod debugging need no
-  detach/attach cycle, which a `ReadWriteOnce` LUN forces;
-- no NVMe/TCP initiator or node-side session to manage: the node mounts the
-  export, and VAST enforces the per-directory quota (the `20GiB` quota in the
-  proof is exactly the 20 GiB PVC request);
-- a snapshot is a view snapshot rather than a LUN operation.
-
-BLOCK is the right tier when a workload wants raw throughput or a raw device — a
-standalone `Volume` for a database or a LUN handed to a guest — which is why
-OSAC models it separately and why the operator speaks CSI gRPC to the vendor
-controller for `Volume` CRs. `bootDisk.storageTier` *can* name a BLOCK tier, but
-that path is not proven here: it needs the block vendor controller (OSAC-4252)
-and the node plugin.
-
-The NFS choice has costs worth stating: per-IO protocol overhead and a
-per-mount connection limit, so a latency- or IOPS-bound guest belongs on BLOCK.
+- `StorageBackend` and `StorageTier` create nothing on VAST. Tenant onboarding
+  creates the VAST tenant, its own VIP pool and a tenant-only login; each
+  workload cluster then gets one view and one StorageClass per tier.
+- VM disks (VMaaS) go through the tier's StorageClass and the VAST CSI driver.
+  A standalone `Volume` goes through the operator, which calls the vendor CSI
+  controller over gRPC (block only).
+- Proven here: an NFS VM disk, and a standalone block Volume (with the vendor
+  controller installed by hand, OSAC-4252). Block VM disks and CaaS cluster
+  storage are not tested; BMaaS has no storage integration.
 
 ### Prerequisites
 
