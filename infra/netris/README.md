@@ -469,7 +469,7 @@ the selected deployment scenario has been prepared.
 | Root `make destroy-suite DEPLOY_SUITE=<scenario>` | Safely dispatch a deployment-scenario cleanup; rejects `DEPLOY_SUITE=full` because that would destroy the entire lab |
 | `make destroy-full` | Tear down everything: OSAC + OCP artifacts + netris-lab |
 | `make destroy-osac` | Tear down OSAC: helm releases, operators, CRDs, namespaces |
-| `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM |
+| `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM; then sweep the OSAC-owned Netris objects and, when the VAST appliance runs, the OSAC-owned VAST objects |
 | `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) |
 | `make destroy-caas` | Delete the named OSAC cluster and retain reusable BMaaS hosts |
 | `make force-destroy-caas` | Force-clean stuck orders, remove worker BMHs, wipe worker VMs, and sweep Netris orphans |
@@ -726,6 +726,7 @@ tenants to the appliance. In short:
 | `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
 | `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
 | `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
+| `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
 
 The backend is opt-in: `netris_storage_endpoint_enabled` defaults to `false`,
 so scheduled and PR CI never deploys it. `deploy-storage` writes the endpoint to

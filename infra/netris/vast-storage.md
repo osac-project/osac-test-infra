@@ -135,7 +135,7 @@ Runs once per tenant and backend.
 
 1. Check for the VIP pool `osac-<tenant>-vippool` first, and fail early when it
    is missing and cannot be created (see [VIP pools](#vip-pools)).
-2. Create a local provider, `osac-<tenant>`, and the tenant, `<tenant>`.
+2. Create a local provider, `lp-<tenant>`, and the tenant, `<tenant>`.
 3. Create the VIP pool if it was missing. This needs the tenant's VAST ID,
    which is why it comes after the tenant.
 4. Create a role, `osac-csi-<tenant>-<backend>`, with `create_logical`,
@@ -283,9 +283,11 @@ So the isolation unit is the tenant. Two tenants that use the same tenant CIDR
 (as the E2E suites do) still stay apart: they reach storage from different SNAT
 addresses and through different VIPs.
 
-Known limitation: a pool that OSAC created is **not deleted** on teardown, so
-the pool and its address slice leak. A pre-created pool must never be deleted,
-so the fix needs the role to record that it created the pool.
+The role never deletes a pool itself (a comment in `setup.yaml` calls this a
+leak). In practice a pool owned by the tenant goes away with it: teardown
+deletes the tenant with `force_remove`, and VAST removes the tenant's own pools
+with it. This was observed in this lab. A pre-created All-Tenants pool is not
+owned by the tenant, so it survives, as it should.
 
 ## Why VM disks use the file tier
 
@@ -309,6 +311,44 @@ and it suits VM disks well:
 Block is the better choice for raw throughput, low latency or a raw device,
 such as a database: NFS adds per-operation protocol overhead and has a
 per-mount connection limit.
+
+## Cleanup: what a reset leaves on the appliance
+
+OSAC deletes a tenant's VAST objects only when the tenant is deleted through
+OSAC: the `vast_storage` teardown removes its views, quotas, policies, login,
+tenant and local provider, by tenant ID, so it also catches views left by an
+earlier install. The tenant-owned VIP pool goes with the tenant. The tenant
+delete is an asynchronous VAST task (`force_delete_tenant`); the tenant stays
+visible until it completes, and its local provider can only be deleted after.
+
+A lab reset (`destroy-ocp` + `deploy-ocp`) deletes the cluster instead, so none
+of that runs and the appliance keeps everything. Worse, the next install adds
+more: it registers a new backend (the login and role names include the backend
+ID) and gives each tenant a new UID (the view names include its hash). After one
+reset the lab appliance held two managers, two roles and two sets of views per
+tenant, a block LUN from an earlier test, and about 628 MiB of old VM-disk data.
+
+`scripts/vast-orphan-sweep.py` removes those objects; `make clean-vast` runs it,
+and `destroy-ocp` runs it right after the Netris sweep:
+
+- It finds OSAC's tenants by their `lp-<tenant>` local provider,
+  `osac-<tenant>-vippool` pool or `/osac-<tenant>-` views.
+- It deletes, in the order VAST requires: block volumes in their views, quotas,
+  views (deepest first), view policies, QoS policies, `osac-*` managers,
+  `osac-csi-*` roles, `osac-*-vippool` pools, the tenants (`force_remove`),
+  then their local providers. It follows each tenant's delete task and
+  confirms the tenant is gone before deleting its local provider, and it also
+  removes an `lp-*` provider whose tenant no longer exists.
+- It never touches the `default` tenant or the lab's own objects (`lab`,
+  `lab-pool`, `lab-policy`, `/lab-storage`, `/`).
+- `make clean-vast DRY_RUN=1` lists what it would delete. It does nothing when
+  the appliance is shut off, and is safe to repeat.
+- It deletes tenant data, so it targets only the lab appliance
+  (`LAB_VAST_MGMT_IP`).
+
+For a running install, delete a tenant through OSAC rather than sweeping it:
+the sweep removes only the VAST side, and the tenant's hub Secrets and
+StorageClasses would then point at objects that no longer exist.
 
 ## How this lab connects tenants to VAST
 

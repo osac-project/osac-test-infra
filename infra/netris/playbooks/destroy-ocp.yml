@@ -89,6 +89,45 @@
           an overlapping CIDR: {{ _netris_orphan_sweep.stderr | default('') | trim }}
       when: _netris_orphan_sweep.rc | default(0) != 0
 
+    # The same applies to the lab VAST appliance: OSAC's tenants, logins,
+    # views, quotas and volumes stay on it, and each new install adds another
+    # set. Only runs when the appliance is up; it never touches the lab's own
+    # objects.
+    - name: Read the VAST appliance defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../roles/lab_vast_storage/defaults/main.yml"
+
+    - name: Read the VAST appliance state
+      ansible.builtin.command:
+        argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+      register: _vast_domain_state
+      changed_when: false
+      failed_when: false
+
+    - name: Remove OSAC-owned VAST objects left by the previous install
+      when: _vast_domain_state.stdout | default('') | trim == 'running'
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir }}/../scripts/vast-orphan-sweep.py"
+          - --host
+          - "{{ lab_vast_mgmt_ip }}"
+          - --user
+          - "{{ lab_vast_admin_user }}"
+          - --password
+          - "{{ lab_vast_admin_password }}"
+      register: _vast_orphan_sweep
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    - name: Report the VAST orphan sweep
+      when: _vast_domain_state.stdout | default('') | trim == 'running'
+      ansible.builtin.debug:
+        msg: >-
+          {{ (_vast_orphan_sweep.stdout_lines | default([]))[-1:] | join('') }}
+          {{ ('WARNING: the VAST OSAC orphan sweep failed: ' ~ (_vast_orphan_sweep.stderr | default('') | trim))
+             if _vast_orphan_sweep.rc | default(0) != 0 else '' }}
+
     - name: Report reset complete
       ansible.builtin.debug:
         msg: "OCP reset complete. VM {{ ocp_vm_name | default('unknown') }} booted with fresh disk. Run 'make deploy-ocp' to reinstall."
