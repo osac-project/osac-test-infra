@@ -1109,8 +1109,6 @@ jobs:
         id: gather
         if: always() && !cancelled()
         uses: ./.github/actions/collect-artifacts
-        env:
-          COLLECT_CAAS_NETWORK: 'true'
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
@@ -1119,8 +1117,6 @@ jobs:
       - name: Gather cluster logs (job cancelled, short cap)
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
         uses: ./.github/actions/collect-artifacts
-        env:
-          COLLECT_CAAS_NETWORK: 'true'
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig

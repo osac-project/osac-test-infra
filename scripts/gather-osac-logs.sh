@@ -74,24 +74,29 @@ capture_with_timeout() {
     }
 }
 
-if [[ "${COLLECT_CAAS_NETWORK:-false}" == true && -n "${CLONE_NAME:-}" ]]; then
+# Clone jobs stage their own kubeconfig here and embed the last seven run ID digits in the name.
+if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
+      -n "${GITHUB_RUN_ID:-}" && ${CLONE_NAME:-} == ?"${GITHUB_RUN_ID: -7}"-* ]]; then
     net="test-infra-net-${CLONE_NAME}"
-    net_dir="$MGMT_CLUSTER_DIR/caas-network"
+    net_dir="$MGMT_CLUSTER_DIR/clone-network"
     install -d -m 700 "$net_dir"
     virsh=(capture_with_timeout virsh 3s virsh --readonly -c qemu:///system)
     "${virsh[@]}" net-dumpxml "$net" > "$net_dir/network.xml" 2>&1 || true
     "${virsh[@]}" net-dhcp-leases "$net" > "$net_dir/dhcp-leases.txt" 2>&1 || true
     if "${virsh[@]}" net-port-list "$net" > "$net_dir/libvirt-ports.txt" 2>&1; then
-        # cluster-tool boot names the active primary NAT bridge from the first eight clone ID characters.
-        bridge="br-${CLONE_NAME:0:8}"
-        ip neighbor show dev "$bridge" > "$net_dir/neighbors.txt" 2>&1 || true
-        ip link show master "$bridge" > "$net_dir/ports.txt" 2>&1 || true
-        bridge fdb show br "$bridge" > "$net_dir/fdb.txt" 2>&1 || true
+        # Compact boot exports its hashed bridge name; single-node boot uses the clone prefix.
+        bridge="${BRIDGE_PREFIX:-br-${CLONE_NAME:0:8}}"
+        capture_with_timeout ip 3s ip neighbor show dev "$bridge" > "$net_dir/neighbors.txt" 2>&1 || true
+        capture_with_timeout ip 3s ip link show master "$bridge" > "$net_dir/ports.txt" 2>&1 || true
+        capture_with_timeout bridge 3s bridge fdb show br "$bridge" > "$net_dir/fdb.txt" 2>&1 || true
     fi
-    hub=(capture_with_timeout oc 3s oc)
-    "${hub[@]}" -n metallb-system get ipaddresspool.metallb.io/caas-address-pool -o yaml > "$net_dir/pool.yaml" 2>&1 || true
-    "${hub[@]}" -n metallb-system get l2advertisement.metallb.io/caas-l2-advertisement -o yaml > "$net_dir/l2.yaml" 2>&1 || true
-    "${hub[@]}" get services -A --field-selector=metadata.name=kube-apiserver -o wide > "$net_dir/api-services.txt" 2>&1 || true
+    # BMaaS accepts a suite override but always installs its own profile.
+    if [[ -z "${BMAAS_PROFILE:-}" && ${CLONE_NAME#*-} =~ ^(caas|caassanity|caasregression|full)$ ]]; then
+        hub=(capture_with_timeout oc 3s oc)
+        "${hub[@]}" -n metallb-system get ipaddresspool.metallb.io/caas-address-pool -o yaml > "$net_dir/pool.yaml" 2>&1 || true
+        "${hub[@]}" -n metallb-system get l2advertisement.metallb.io/caas-l2-advertisement -o yaml > "$net_dir/l2.yaml" 2>&1 || true
+        "${hub[@]}" get services -A --field-selector=metadata.name=kube-apiserver -o wide > "$net_dir/api-services.txt" 2>&1 || true
+    fi
 fi
 
 if [[ -d "${BMH_CONSOLE_LOG_DIR:-}" ]]; then
