@@ -83,9 +83,13 @@ if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
     virsh=(capture_with_timeout virsh 3s virsh --readonly -c qemu:///system)
     "${virsh[@]}" net-dumpxml "$net" > "$net_dir/network.xml" 2>&1 || true
     "${virsh[@]}" net-dhcp-leases "$net" > "$net_dir/dhcp-leases.txt" 2>&1 || true
-    if "${virsh[@]}" net-port-list "$net" > "$net_dir/libvirt-ports.txt" 2>&1; then
-        # Compact boot exports its hashed bridge name; single-node boot uses the clone prefix.
-        bridge="${BRIDGE_PREFIX:-br-${CLONE_NAME:0:8}}"
+    "${virsh[@]}" net-port-list "$net" > "$net_dir/libvirt-ports.txt" 2>&1 || true
+    # An inactive clone can still name a bridge now used by another clone.
+    if bridge=$(LC_ALL=C "${virsh[@]}" net-info "$net" 2>/dev/null | awk '
+        $1 == "Active:" { active = $2 }
+        $1 == "Bridge:" { bridge = $2 }
+        END { if (active == "yes") print bridge }
+    ') && [[ -n "$bridge" ]]; then
         capture_with_timeout ip 3s ip neighbor show dev "$bridge" > "$net_dir/neighbors.txt" 2>&1 || true
         capture_with_timeout ip 3s ip link show master "$bridge" > "$net_dir/ports.txt" 2>&1 || true
         capture_with_timeout bridge 3s bridge fdb show br "$bridge" > "$net_dir/fdb.txt" 2>&1 || true
