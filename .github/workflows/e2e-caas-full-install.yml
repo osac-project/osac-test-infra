@@ -319,22 +319,6 @@ jobs:
             secret/data/osac/e2e/caas-route53-credentials access_key_id | AWS_ACCESS_KEY_ID ;
             secret/data/osac/e2e/caas-route53-credentials secret_access_key | AWS_SECRET_ACCESS_KEY
 
-      - name: Prepare private network snapshot directory
-        env:
-          PRIVATE_ARTIFACTS: ${{ secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' }}
-        continue-on-error: true
-        run: |
-          if [[ "$PRIVATE_ARTIFACTS" == true ]]; then
-            slot="caas-network-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            if mkdir -m 700 "$RUNNER_TEMP/$slot" "$RUNNER_TEMP/$slot/snapshots" 2>/dev/null; then
-              echo "CAAS_NETWORK_SLOT=$slot" >> "$GITHUB_ENV"
-            else
-              echo "CaaS network comparison unavailable (private directory unavailable)." | tee -a "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            echo "CaaS network comparison unavailable (private publication disabled)." | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Prepare cluster environment
         env:
           FLAVOR_IMAGE: ${{ inputs.flavor-image }}
@@ -400,15 +384,6 @@ jobs:
             fi
           fi
 
-          # Record only the digest used in this selection decision. The tag
-          # can move between inspect and pull; this is not boot provenance.
-          if [[ -n "${CAAS_NETWORK_SLOT:-}" ]]; then
-            digest=${REMOTE_DIGEST}
-            if ! ${NEED_PULL}; then digest=${digest:-${LOCAL_DIGEST}}; fi
-            if [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              printf '%s\n' "$digest" > "$RUNNER_TEMP/$CAAS_NETWORK_SLOT/selection-digest" || echo "Flavor digest unavailable."
-            fi
-          fi
           exec 9>&-
           echo "Released flavor lock."
 
@@ -421,7 +396,6 @@ jobs:
           done
 
       - name: Boot cluster clone
-        id: boot
         env:
           FLAVOR_NAME: ${{ inputs.flavor-name }}
         run: |
@@ -437,13 +411,6 @@ jobs:
           sudo cp "${HOME}/.kube/${CLONE_NAME}.kubeconfig" "$RUNNER_TEMP/kubeconfig"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/kubeconfig"
           chmod 600 "$RUNNER_TEMP/kubeconfig"
-
-      - name: Snapshot clone network after boot
-        if: env.CAAS_NETWORK_SLOT != ''
-        continue-on-error: true
-        env:
-          OSAC_NAMESPACE: ${{ inputs.namespace }}
-        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" clone
 
       # Loops over the `components` JSON array so any number of components
       # (one, two, or the 5-8 this repo is headed toward) can be built from
@@ -687,14 +654,6 @@ jobs:
           METAL3_ENABLED=$(yq '.bmf.metal3.enabled // false' values/caas-ci/instance.yaml)
           echo "bmf.metal3.enabled in values/caas-ci/instance.yaml: ${METAL3_ENABLED}"
           echo "metal3-enabled=${METAL3_ENABLED}" >> "$GITHUB_OUTPUT"
-
-      # The install-infra target runs the management MetalLB configuration hook.
-      - name: Snapshot clone network after infrastructure install
-        if: env.CAAS_NETWORK_SLOT != ''
-        continue-on-error: true
-        env:
-          OSAC_NAMESPACE: ${{ inputs.namespace }}
-        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" post-infra
 
       # Same shared setup e2e-bmaas-full-install uses: applies the cluster-
       # scoped Provisioning CR (watchAllNamespaces) the osac chart's
@@ -1023,11 +982,6 @@ jobs:
           rm -f "$RUNNER_TEMP/caas_ssh_key" "$RUNNER_TEMP/caas_ssh_key.pub"
           ssh-keygen -t ed25519 -f "$RUNNER_TEMP/caas_ssh_key" -N '' -q
 
-          if [[ -n "${CAAS_NETWORK_SLOT:-}" ]]; then
-            # No inherited runner pipes. The sampler stops when this test shell exits.
-            python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" watch "$$" </dev/null >/dev/null 2>&1 &
-          fi
-
           podman run --rm --network=host \
             -v "${KUBECONFIG_PATH}":/root/.kube/config:ro,Z \
             -v "${RUNNER_TEMP}/pull-secret.json":/root/pull-secret:ro,Z \
@@ -1127,11 +1081,6 @@ jobs:
             rm -f "$RUNNER_TEMP/caas_ssh_key" "$RUNNER_TEMP/caas_ssh_key.pub"
             ssh-keygen -t ed25519 -f "$RUNNER_TEMP/caas_ssh_key" -N '' -q
 
-            if [[ -n "${CAAS_NETWORK_SLOT:-}" ]]; then
-              # No inherited runner pipes. The sampler stops when this test shell exits.
-              python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" watch "$$" </dev/null >/dev/null 2>&1 &
-            fi
-
             podman run --rm --network=host \
               -v "${KUBECONFIG_PATH}":/root/.kube/config:ro,Z \
               -v "${RUNNER_TEMP}/pull-secret.json":/root/pull-secret:ro,Z \
@@ -1150,17 +1099,6 @@ jobs:
               pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
                 --junitxml=/tmp/test-output/junit.xml -v
 
-      # The fixture hooks run inside the overlaid suite. This last read may
-      # be after fixture cleanup; keep the in-test samples independently.
-      - name: Snapshot clone network before log collection
-        if: always() && steps.boot.outcome == 'success' && env.CAAS_NETWORK_SLOT != ''
-        continue-on-error: true
-        env:
-          OSAC_NAMESPACE: ${{ inputs.namespace }}
-        run: |
-          python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" pre-gather
-          python3 -I "$GITHUB_WORKSPACE/.github/scripts/caas_network_state.py" summary | tee -a "$GITHUB_STEP_SUMMARY"
-
       # Teardown comes right after the collection, ahead of the slow scan and
       # upload: a cancelled job gets only 5 minutes for its always() steps.
       # The collection and the upload each come as two steps with opposite
@@ -1171,6 +1109,11 @@ jobs:
         id: gather
         if: always() && !cancelled()
         uses: ./.github/actions/collect-artifacts
+        # AI diagnosis can read the whole bundle. Export raw network data only on a private manual run without it.
+        env:
+          COLLECT_CAAS_NETWORK: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.pr-number == '' && !inputs.enable-ai-diagnostic &&
+                secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' }}
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
@@ -1179,6 +1122,10 @@ jobs:
       - name: Gather cluster logs (job cancelled, short cap)
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
         uses: ./.github/actions/collect-artifacts
+        env:
+          COLLECT_CAAS_NETWORK: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.pr-number == '' && !inputs.enable-ai-diagnostic &&
+                secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' }}
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
@@ -1197,7 +1144,6 @@ jobs:
         if: always() && !cancelled()
         uses: ./.github/actions/upload-artifacts
         with:
-          include-caas-network-state: ${{ env.CAAS_NETWORK_SLOT != '' }}
           artifact-name: osac-logs-caas-full-install-${{ github.run_id }}
           private-repo: ${{ secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' && 'osac-project/osac-ci-artifacts' || '' }}
           private-repo-app-id: ${{ secrets.osac-ci-app-id }}
@@ -1213,19 +1159,11 @@ jobs:
         timeout-minutes: 3
         uses: ./.github/actions/upload-artifacts
         with:
-          include-caas-network-state: ${{ env.CAAS_NETWORK_SLOT != '' }}
           artifact-name: osac-logs-caas-full-install-${{ github.run_id }}
           private-repo: ${{ secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' && 'osac-project/osac-ci-artifacts' || '' }}
           private-repo-app-id: ${{ secrets.osac-ci-app-id }}
           private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
           overwrite: "true"
-
-      - name: Remove local network snapshots
-        continue-on-error: true
-        if: always() && env.CAAS_NETWORK_SLOT != ''
-        run: |
-          rm -rf -- "${RUNNER_TEMP:?}/caas-network-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}" 2>/dev/null \
-            || echo "::notice::Local network snapshot cleanup incomplete."
 
       - name: Authenticate for AI diagnosis
         if: failure() && inputs.enable-ai-diagnostic

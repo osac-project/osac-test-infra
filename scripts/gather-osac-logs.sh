@@ -74,6 +74,26 @@ capture_with_timeout() {
     }
 }
 
+if [[ "${COLLECT_CAAS_NETWORK:-false}" == true && -n "${CLONE_NAME:-}" ]]; then
+    net="test-infra-net-${CLONE_NAME}"
+    net_dir="$MGMT_CLUSTER_DIR/caas-network"
+    install -d -m 700 "$net_dir"
+    virsh=(capture_with_timeout virsh 3s virsh --readonly -c qemu:///system)
+    "${virsh[@]}" net-dumpxml "$net" > "$net_dir/network.xml" 2>&1 || true
+    "${virsh[@]}" net-dhcp-leases "$net" > "$net_dir/dhcp-leases.txt" 2>&1 || true
+    if "${virsh[@]}" net-port-list "$net" > "$net_dir/libvirt-ports.txt" 2>&1; then
+        # cluster-tool boot names the active primary NAT bridge from the first eight clone ID characters.
+        bridge="br-${CLONE_NAME:0:8}"
+        ip neighbor show dev "$bridge" > "$net_dir/neighbors.txt" 2>&1 || true
+        ip link show master "$bridge" > "$net_dir/ports.txt" 2>&1 || true
+        bridge fdb show br "$bridge" > "$net_dir/fdb.txt" 2>&1 || true
+    fi
+    hub=(capture_with_timeout oc 3s oc)
+    "${hub[@]}" -n metallb-system get ipaddresspool.metallb.io/caas-address-pool -o yaml > "$net_dir/pool.yaml" 2>&1 || true
+    "${hub[@]}" -n metallb-system get l2advertisement.metallb.io/caas-l2-advertisement -o yaml > "$net_dir/l2.yaml" 2>&1 || true
+    "${hub[@]}" get services -A --field-selector=metadata.name=kube-apiserver -o wide > "$net_dir/api-services.txt" 2>&1 || true
+fi
+
 if [[ -d "${BMH_CONSOLE_LOG_DIR:-}" ]]; then
     mkdir -p "$ARTIFACT_DIR/worker-console"
     printf 'Console log directory: %s\n' "${BMH_CONSOLE_LOG_DIR}" > "$ARTIFACT_DIR/worker-console/collection.txt"

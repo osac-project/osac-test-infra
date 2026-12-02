@@ -23,10 +23,6 @@ inputs:
     description: "Directory whose contents are published"
     required: false
     default: ""
-  include-caas-network-state:
-    description: "Attach the run's separately scanned and censored CaaS network snapshots"
-    required: false
-    default: "false"
   private-repo:
     description: "owner/name of the private artifact repository"
     required: true
@@ -55,7 +51,6 @@ runs:
         SOURCE_DIR_INPUT: ${{ inputs.source-dir }}
         ARTIFACT_NAME: ${{ inputs.artifact-name }}
         HOST_LABEL: ${{ inputs.host-label }}
-        INCLUDE_NETWORK: ${{ inputs.include-caas-network-state }}
       run: |
         set -euo pipefail
         SOURCE_DIR="${SOURCE_DIR_INPUT:-${RUNNER_TEMP}/osac-artifacts}"
@@ -67,11 +62,7 @@ runs:
         # printed in the public run log, and neither belongs there.
         STATE_FILE="${RUNNER_TEMP}/publish-private-artifacts.json"
         rm -f "${STATE_FILE}"
-        network_dir=""
-        if [[ "$INCLUDE_NETWORK" == true ]]; then
-          network_dir="$RUNNER_TEMP/caas-network-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/sealed"
-        fi
-        if [[ ! -d "${SOURCE_DIR}" && ! -d "$network_dir" ]]; then
+        if [[ ! -d "${SOURCE_DIR}" ]]; then
           echo "::warning::No artifact directory at ${SOURCE_DIR} -- nothing to publish"
           echo "staged=false" >> "${GITHUB_OUTPUT}"
           exit 0
@@ -85,18 +76,7 @@ runs:
         # mktemp creates the directory atomically, so two publishes from one
         # job can never share one, and it is private from the start.
         DEST=$(mktemp -d "${STAGING_ROOT}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB//[^A-Za-z0-9._-]/_}-${SAFE_NAME}-XXXXXX")
-        if [[ -d "${SOURCE_DIR}" ]]; then
-          cp -a "${SOURCE_DIR}/." "${DEST}/"
-        fi
-        # Join the two inputs only in the private dispatcher staging area.
-        if [[ -d "$network_dir" ]]; then
-          if [[ -e "$DEST/caas-network" || -L "$DEST/caas-network" ]]; then
-            echo "::notice::Private network snapshots withheld (destination in use)."
-          elif ! cp -aT -- "$network_dir" "$DEST/caas-network" 2>/dev/null; then
-            rm -rf -- "$DEST/caas-network"
-            echo "::notice::Private network snapshots unavailable for handoff."
-          fi
-        fi
+        cp -a "${SOURCE_DIR}/." "${DEST}/"
         # cp -a copies the source directory's mode onto DEST too.
         chmod 700 "${DEST}"
         rm -f "${DEST}/.redaction-complete"
