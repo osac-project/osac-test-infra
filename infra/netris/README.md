@@ -700,6 +700,10 @@ Inside the guest: `registry` (local image cache), `vast_vms` and `mcvms`
 | `make destroy-storage` | Revert `deploy-storage`: undefine the domain, remove the deploy overlay and marker, the UI forward unit and port, `br-vast` and its trusted-zone entry, and the `OSAC_STORAGE_*` lines in `.env.infra` (base and golden stay). `destroy-full` runs it first |
 | `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
 | `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
+| `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
+| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
+| `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
+| `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
 
 The backend is opt-in: `netris_storage_endpoint_enabled` defaults to `false`,
 so scheduled and PR CI never deploys it. `deploy-storage` writes the endpoint to
@@ -712,6 +716,102 @@ OSAC_STORAGE_SSH_HOST=centos@192.168.16.60
 OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
 OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
 ```
+
+`setup-storage` then appends the two tier names the suite selects:
+
+```
+OSAC_STORAGE_TIER=vast-nfs
+OSAC_STORAGE_BLOCK_TIER=vast-block
+```
+
+### Verifying the endpoint by hand
+
+The order matters: the appliance must run before `deploy-osac` so the install
+excludes the storage CIDR, and the install must be up before `setup-storage`
+(it registers through the private API).
+
+```bash
+cd infra/netris
+make deploy-storage
+make verify-storage
+make deploy-osac DEPLOY_SUITE=vmaas \
+  EXTRA_VARS="netris_storage_endpoint_enabled=true ..."
+make setup-storage            # prepare-suite does this when the VM runs
+```
+
+`setup-storage` is the last automated step: it registers `vast-lab` and the
+`vast-nfs`/`vast-block` tiers, and publishes the tier names. There is no E2E
+suite wired up for this yet, so verify by consuming the tiers by hand:
+
+```bash
+# from any tenant guest on the SNAT path (a ComputeInstance or a test Pod)
+mount -t nfs -o vers=4.1,noresvport 192.168.124.20:/lab-storage /mnt
+echo probe > /mnt/probe.txt
+# on the appliance: the write lands in the lab view, and
+# /var/log/osac-vast-clients.log records the client
+```
+
+For the BLOCK tier, create a standalone Volume from the tier and confirm it
+reaches `AVAILABLE` with a `vendorVolumeId`, then check the subsystem on the
+appliance. Note the known gap below: the product does not deploy the BLOCK
+vendor controller yet.
+
+### Resetting test objects (`clean-netris`)
+
+A test run creates tenant VPCs, VNets, Subnets, NAT gateways and ExternalIP
+allocations in Netris, not on the OCP cluster, so destroying the workload
+leaves them behind.
+
+- `make clean-netris` deletes those and **keeps** the `osac-pool-*` the
+  installed cluster owns, so the cluster stays installed and ready for another
+  run (`--preserve-external-ip-pool`).
+- `make netris-orphan-sweep` deletes everything OSAC-prefixed, including
+  `osac-pool-*`. It is the pre-reinstall reset that `destroy-ocp` runs.
+- Both sweeps only match the `osac-natgw-`, `osac-sn-`, `osac-vn-`,
+  `osac-pool-` and `osac-eip-` prefixes, never touch `Default`, `ocp-sno` or
+  `bm-provisioning`, and are safe to repeat.
+- Preview with
+  `infra/netris/scripts/netris-orphan-sweep.py --config config --dry-run`.
+- They read the controller through the host's K3s kubeconfig
+  (`NETRIS_K3S_KUBECONFIG`, default `/etc/rancher/k3s/k3s.yaml`) because the OCP
+  kubeconfig no longer exists during `destroy-ocp`.
+
+### What has been proven
+
+- **NFS**: a `ComputeInstance` (`vm-9ghnk`) booted from a 20 GiB VAST NFS
+  volume; the appliance showed the `20GiB` quota, view `107`, ~628 MiB used.
+- **BLOCK**: a standalone Volume reached `AVAILABLE` with
+  `vendorVolumeId=vol-6lh4d` (10 GiB) in subsystem
+  `view-tenant1-7441de20-vast-block`.
+- **Still open (OSAC-4252)**: the product does not deploy the
+  `osac-csi-backends` vendor controller for a standalone BLOCK Volume. The
+  block proof above required a manual
+  `helm install /opt/osac/osac-csi-driver/charts/csi-backends` with
+  `vast.config.plugin=block`, `vmsHost=<appliance data IP>` and
+  `verifySsl=false`. Until that is automated, only the NFS path is hands-off.
+
+### Host wiring the role adds
+
+- **Data-bridge isolation**: firewalld direct rules allow only the tenant SNAT
+  slice plus `ocp_snat_ip`/`ocp_dnat_ip` from `br-public` into `br-vast`, DROP
+  everything else, and MASQUERADE the appliance's own traffic out to the
+  fabric. `deploy-storage` asserts the rules exist. This is what keeps a
+  VirtualNetwork without a NATGateway off the storage path (FR5-02) while still
+  letting the SNO node mount a volume for its virt-launcher pods.
+- **VIP route timer**: tenant VIP pools are created by OSAC during tenant
+  onboarding, after `deploy-storage` ran, and each VIP needs its policy-routing
+  table repointed at `eth1`. `osac-vast-vip-routes.timer` runs
+  `/usr/local/sbin/osac-vast-vip-routes` every 60 s; `make vast-vip-routes` runs
+  it once immediately.
+- **DNS**: the host's dnsmasq binds only `lo`, so `configure-dns` writes
+  `/etc/dnsmasq.d/netris-lab-mgmt.conf` with `interface=br-mgmt`. Pass
+  `EXTRA_VARS="dns_server=<host br-mgmt address>"` (this lab:
+  `10.11.5.160`) so OCP and bare metal resolve through the host instead of the
+  `8.8.8.8` default.
+- **Syncing a checkout to the lab**: use
+  `infra/netris/scripts/sync-lab.sh user@host:/path/to/osac-test-infra`. It
+  rsyncs without any delete, so the lab-only `config`, `.env.infra`,
+  licenses and logs survive; never sync while a playbook runs.
 
 ### Full install
 
