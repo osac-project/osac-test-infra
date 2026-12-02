@@ -30,6 +30,14 @@ lab_vast_use_golden: true
 # Compressed backing makes every first read after a clone decompress, and
 # `qemu-img convert -c` is single-threaded. Only enable when space requires it.
 lab_vast_golden_compress: false
+# Optional published copy of the golden image (an OCI artifact holding the
+# qcow2 and its .meta, pushed with oras). deploy-storage pulls it when the
+# local golden is missing, so a fresh host or a CI runner needs only this ref.
+# Example: quay.io/<org>/osac-vast-golden:5-4-1-sp3-2026-12
+lab_vast_golden_ref: ""
+# Refuse to build or publish a golden whose appliance license expires sooner
+# than this. The license is a one-month term that starts at install.
+lab_vast_golden_license_min_days: 14
 # A guest shutdown that does not finish is not a consistent capture; fail
 # instead of forcing the domain off.
 lab_vast_shutdown_timeout_s: 900

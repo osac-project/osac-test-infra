@@ -436,34 +436,49 @@ Measured on this host:
 - `capture-golden`: **~5 min**;
 - artifact: **114 GB** uncompressed (base image 24 GB; compression is off
   because it makes every clone read decompress);
-- **push**: not implemented. `capture-golden` writes the local file only, so
-  publishing needs new work. At 50 MB/s, 114 GB is ~40 min; at 10 MB/s it is
-  ~3.5 h.
+- **push**: measured **21m13s** for the 114 GB artifact to a registry on the
+  same host (~90 MB/s, which is the disk/loopback bound). To a remote registry
+  it is the link speed: at 50 MB/s ~40 min, at 10 MB/s ~3.5 h. The artifact
+  carries both the qcow2 and its `.meta`.
 
 Budget **3-4 h of host time per rebuild**, plus the push.
 
-### Decision
+### The rebuild job
 
-Add a periodic job, and give it this shape:
+The flow is implemented; the scheduled workflow calls it.
 
-1. **Cadence: every 21 days.** The license is 30 days, so 21 leaves 9 days of
-   margin and still catches a broken install before the appliance expires. Run
-   weekly instead if the artifact push turns out to be cheap.
-2. Run `destroy-storage` → `deploy-storage` with `lab_vast_use_golden=false`
-   (the full install re-activates the trial) → `verify-storage` →
-   `capture-golden`.
-3. **Preflight:** read `/api/latest/licenses/` and fail when
-   `expiration_date` is under 14 days away. That turns a silent expiry into a
-   job failure with time to act.
-4. **Publish:** add a push step (and a matching pull in `deploy-storage`), then
-   record the artifact's build, capture date and digest so the lab and CI can
-   pin one.
-5. **Settle on the first run:** whether VAST re-issues the one-month trial to
-   the same cluster GUID. If it refuses, the job needs a real license key,
-   applied through `POST /api/latest/licenses/`, stored outside the repo.
+```bash
+make golden-info        # build, capture date and license deadline; fails under 14 days
+make build-golden       # destroy-storage -> full install -> verify -> capture -> push
+make push-golden        # publish the captured qcow2 + .meta as an OCI artifact
+```
 
-Until that job exists, a rebuild is manual, and anything captured more than ~3
-weeks ago should be treated as suspect.
+- **`golden-info`** (`scripts/vast-golden-info.py`) prints the build, capture
+  date and license expiry and fails when fewer than
+  `LAB_VAST_GOLDEN_LICENSE_MIN_DAYS` (14) remain. With the appliance stopped
+  after a capture it estimates the expiry from the capture date.
+- **`build-golden`** requires `LAB_VAST_GOLDEN_REF`. It deletes the deploy
+  overlay, runs a **full install** (`lab_vast_use_golden=false`, which
+  re-activates the one-month trial), verifies, captures and pushes.
+- **`push-golden`** writes `vast_5_4-golden.qcow2` and its `.meta` as an OCI
+  artifact with `oras` (`application/vnd.osac.vast-golden.v1`).
+- **`deploy-storage` pulls it when needed**: if `lab_vast_use_golden` is true,
+  the local golden is missing and `lab_vast_golden_ref` is set, the role runs
+  `oras pull` into the image directory. A fresh host or a CI runner therefore
+  needs only the ref, not a locally built artifact.
+
+`.github/workflows/vast-golden-build.yml` runs weekly and rebuilds only when
+`golden-info` says the license is close (or on dispatch with `force`). It must
+run on the **lab host** that holds the base image and KVM: point `runner-label`
+at it. It reads `VAST_GOLDEN_REF` (repository variable) and
+`VAST_GOLDEN_REGISTRY_USER`/`_PASSWORD` (secrets).
+
+Two preconditions stay with the lab:
+
+- the VAST **base image** (`vast_5_4.qcow2`) must be on that host;
+- whether VAST re-issues the one-month trial to the same cluster GUID is still
+  unconfirmed. If it refuses, the job needs a real license key applied through
+  `POST /api/latest/licenses/`, stored outside the repo.
 
 ## How this lab connects tenants to VAST
 

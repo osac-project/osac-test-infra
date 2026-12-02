@@ -66,6 +66,9 @@
           echo "clientlog=$(systemctl is-active osac-vast-clients.service || true)"
           curl $A "$V/api/latest/tenants/" | python3 -c 'import json,sys; print("tenants=" + ",".join(sorted(t["name"] for t in json.load(sys.stdin))))'
           curl $A "$V/api/latest/views/" | python3 -c 'import json,sys; print("views=" + ",".join(sorted(v["path"] for v in json.load(sys.stdin))))'
+          # The golden inherits this license; record it while the appliance can
+          # still answer, because a stopped appliance cannot be asked later.
+          curl $A "$V/api/latest/licenses/" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("license_expires=" + (d[0]["expiration_date"] if d else "unknown"))'
       register: _golden_state
       changed_when: false
 
@@ -146,6 +149,7 @@
           memory_mib={{ lab_vast_memory_mib }}
           compressed={{ lab_vast_golden_compress | bool }}
           captured={{ lookup('ansible.builtin.pipe', 'date -Iseconds') }}
+          {{ (_golden_state.stdout_lines | default([]) | select('match', 'license_expires=') | list | first) | default('license_expires=unknown') }}
           source={{ lab_vast_overlay }}
           source_backing={{ (_golden_overlay_info.stdout | from_json).get('backing-filename', 'none') }}
           {% for line in _golden_state.stdout_lines if line.startswith('tenants=') or line.startswith('views=') %}

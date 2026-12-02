@@ -125,6 +125,45 @@ _storage-env:
 capture-golden:
 	ansible-playbook playbooks/capture-golden.yml $(ANSIBLE_EXTRA)
 
+# The license is a one-month term, so a golden image is only usable for ~30
+# days from the install it was captured from. Report both dates, and fail when
+# fewer than LAB_VAST_GOLDEN_LICENSE_MIN_DAYS (14) remain.
+LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
+LAB_VAST_GOLDEN_REF ?=
+LAB_VAST_GOLDEN_LICENSE_MIN_DAYS ?= 14
+golden-info: LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
+golden-info:
+	$(abspath scripts/vast-golden-info.py) \
+		--meta $(LAB_VAST_GOLDEN_IMAGE).meta \
+		--min-days $(LAB_VAST_GOLDEN_LICENSE_MIN_DAYS)
+
+# Rebuild the golden image from the base image and (when a ref is set) publish
+# it. This is the periodic job: a full install re-activates the trial license,
+# capture-golden snapshots it, and push-golden copies it to the registry.
+build-golden:
+	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
+		echo "ERROR: set LAB_VAST_GOLDEN_REF (e.g. quay.io/<org>/osac-vast-golden:<tag>)" >&2; exit 2; fi
+	$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta \
+		--min-days 0
+	$(MAKE) --no-print-directory destroy-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory deploy-storage EXTRA_VARS='lab_vast_use_golden=false $(EXTRA_VARS)'
+	$(MAKE) --no-print-directory verify-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory capture-golden EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) --no-print-directory push-golden LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF)
+
+# Publish the captured golden (qcow2 + .meta) as an OCI artifact.
+push-golden:
+	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
+		echo "ERROR: set LAB_VAST_GOLDEN_REF" >&2; exit 2; fi
+	@if [ ! -f "$(LAB_VAST_GOLDEN_IMAGE)" ]; then \
+		echo "ERROR: $(LAB_VAST_GOLDEN_IMAGE) does not exist; run make capture-golden" >&2; exit 2; fi
+	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(LAB_VAST_GOLDEN_REF) \
+		--artifact-type application/vnd.osac.vast-golden.v1 \
+		$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
+		$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta
+	$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta --min-days 0
+	@echo "published $(LAB_VAST_GOLDEN_REF)"
+
 # Publish the VAST UI on the lab host (like the OCP ingress on :9444).
 vast-ui-forward:
 	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) --tags lab_vast_ui
@@ -456,6 +495,7 @@ health-check:
 .PHONY: deploy \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
         vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
+        golden-info build-golden push-golden \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
