@@ -49,9 +49,16 @@ test-caas:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/caas/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/caas.xml
 
+# The storage-over-NAT suite moved to tests/e2e/networking/storage/ (OSAC-8073).
+# Keep the old path as a fallback so this target merges with either checkout.
+STORAGE_TEST_PATH ?= tests/e2e/networking/storage
 test-storage:
 	mkdir -p $(REPORTS_DIR)
-	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/storage/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/storage.xml
+	@if [ -d "$(OSAC_MONO_DIR)/$(STORAGE_TEST_PATH)" ]; then \
+		cd $(OSAC_MONO_DIR) && uv run pytest $(STORAGE_TEST_PATH)/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/storage.xml; \
+	elif [ -d "$(OSAC_MONO_DIR)/tests/e2e/storage" ]; then \
+		cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/storage/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/storage.xml; \
+	else echo "ERROR: no storage E2E path under $(OSAC_MONO_DIR)" >&2; exit 2; fi
 
 
 # -n 0 keeps the BMH-consuming networking tests serial.

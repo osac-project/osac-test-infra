@@ -1,0 +1,177 @@
+---
+# Register the lab VAST appliance in OSAC and create the storage tiers the E2E
+# suite selects. Idempotent: it reuses a backend/tier of the same name.
+- name: Read the VAST endpoint defaults
+  ansible.builtin.include_vars:
+    file: "{{ role_path }}/../lab_vast_storage/defaults/main.yml"
+
+- name: Read the VAST appliance state
+  ansible.builtin.command:
+    argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+  register: _osac_storage_domain
+  changed_when: false
+  failed_when: false
+
+- name: Require the running VAST appliance
+  ansible.builtin.assert:
+    that:
+      - _osac_storage_domain.rc == 0
+      - _osac_storage_domain.stdout | trim == 'running'
+    fail_msg: >-
+      VAST {{ lab_vast_domain }} is not running. Run 'make deploy-storage' first.
+
+- name: Get the fulfillment internal API host
+  ansible.builtin.command:
+    argv:
+      - oc
+      - get
+      - route/fulfillment-internal-api
+      - -n
+      - "{{ osac_namespace }}"
+      - -o
+      - jsonpath={.status.ingress[0].host}
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
+  register: _osac_storage_host
+  changed_when: false
+  until: _osac_storage_host.rc == 0 and _osac_storage_host.stdout | length > 0
+  retries: 10
+  delay: 15
+
+- name: Get a service account token for the private API
+  ansible.builtin.command:
+    argv: [oc, create, token, -n, "{{ osac_namespace }}", admin]
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
+  register: _osac_storage_token
+  changed_when: false
+  no_log: true
+
+- name: List storage backends
+  ansible.builtin.uri:
+    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_backends"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
+    validate_certs: false
+    status_code: [200]
+  register: _osac_storage_backends
+  no_log: true
+
+- name: Find the VAST backend
+  ansible.builtin.set_fact:
+    _osac_storage_backend: >-
+      {{ (_osac_storage_backends.json.get('items', [])
+         | selectattr('metadata.name', 'equalto', osac_storage_backend_name)
+         | list | first) | default({}) }}
+
+- name: Create the VAST backend when missing
+  when: _osac_storage_backend | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_backends"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
+      Content-Type: application/json
+    body_format: json
+    body:
+      metadata:
+        name: "{{ osac_storage_backend_name }}"
+      spec:
+        provider: vast
+        # Bare host: the AAP role and the CSI driver prepend https://.
+        endpoint: "{{ lab_vast_mgmt_ip }}"
+        credentials:
+          username: "{{ lab_vast_admin_user }}"
+          password: "{{ lab_vast_admin_password }}"
+    validate_certs: false
+    status_code: [200, 201]
+  register: _osac_storage_backend_created
+  no_log: true
+
+- name: Select the VAST backend ID
+  ansible.builtin.set_fact:
+    _osac_storage_backend_id: >-
+      {{ _osac_storage_backend.id if _osac_storage_backend | length > 0
+         else (_osac_storage_backend_created.json.get('object', _osac_storage_backend_created.json)).id }}
+
+- name: List storage tiers
+  ansible.builtin.uri:
+    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
+    validate_certs: false
+    status_code: [200]
+  register: _osac_storage_tiers
+  no_log: true
+
+- name: Create the NFS storage tier when missing
+  when: >-
+    (_osac_storage_tiers.json.get('items', [])
+     | selectattr('metadata.name', 'equalto', osac_storage_nfs_tier) | list | length) == 0
+  ansible.builtin.uri:
+    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
+      Content-Type: application/json
+    body_format: json
+    body:
+      metadata:
+        name: "{{ osac_storage_nfs_tier }}"
+      spec:
+        protocol: STORAGE_PROTOCOL_NFS
+        backends:
+          - backendId: "{{ _osac_storage_backend_id }}"
+    validate_certs: false
+    status_code: [200, 201]
+  no_log: true
+
+- name: Create the BLOCK storage tier when missing and enabled
+  when:
+    - osac_storage_block_tier_enabled | bool
+    - >-
+      (_osac_storage_tiers.json.get('items', [])
+       | selectattr('metadata.name', 'equalto', osac_storage_block_tier) | list | length) == 0
+  ansible.builtin.uri:
+    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
+      Content-Type: application/json
+    body_format: json
+    body:
+      metadata:
+        name: "{{ osac_storage_block_tier }}"
+      spec:
+        protocol: STORAGE_PROTOCOL_BLOCK
+        backends:
+          - backendId: "{{ _osac_storage_backend_id }}"
+    validate_certs: false
+    status_code: [200, 201]
+  no_log: true
+
+- name: Publish the NFS tier for the E2E suite
+  ansible.builtin.lineinfile:
+    path: "{{ inventory_dir }}/../.env.infra"
+    regexp: '^OSAC_STORAGE_TIER='
+    line: "OSAC_STORAGE_TIER={{ osac_storage_nfs_tier }}"
+    create: true
+    mode: "0644"
+
+- name: Publish the BLOCK tier for the E2E suite
+  when: osac_storage_block_tier_enabled | bool
+  ansible.builtin.lineinfile:
+    path: "{{ inventory_dir }}/../.env.infra"
+    regexp: '^OSAC_STORAGE_BLOCK_TIER='
+    line: "OSAC_STORAGE_BLOCK_TIER={{ osac_storage_block_tier }}"
+    create: true
+    mode: "0644"
+
+- name: Report the registered storage
+  ansible.builtin.debug:
+    msg: >-
+      VAST backend '{{ osac_storage_backend_name }}' ({{ _osac_storage_backend_id }})
+      registered at {{ lab_vast_mgmt_ip }}; tiers
+      '{{ osac_storage_nfs_tier }}'{{ ' and ' ~ osac_storage_block_tier if osac_storage_block_tier_enabled | bool else '' }}.

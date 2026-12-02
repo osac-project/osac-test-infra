@@ -23,6 +23,7 @@
 
 - name: Align the VAST VIP policy routing
   ansible.builtin.import_tasks: vip_routes.yml
+  tags: [lab_vast_vip_routes]
 
 - name: Keep un-NATed tenant traffic off the data bridge
   ansible.builtin.import_tasks: tenant_isolation.yml
