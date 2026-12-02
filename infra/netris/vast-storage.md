@@ -440,6 +440,10 @@ Measured on this host:
   same host (~90 MB/s, which is the disk/loopback bound). To a remote registry
   it is the link speed: at 50 MB/s ~40 min, at 10 MB/s ~3.5 h. The artifact
   carries both the qcow2 and its `.meta`.
+- **pull**: `deploy-storage` on a host with no local golden pulled the artifact
+  and cloned it in **27m17s** end to end (pull, clone boot, and the checks
+  `deploy-storage` runs); `verify-storage` then passed, and a re-capture with
+  the recorded `license_expires` reported the true deadline.
 
 Budget **3-4 h of host time per rebuild**, plus the push.
 
