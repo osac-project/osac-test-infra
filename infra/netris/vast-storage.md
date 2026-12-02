@@ -242,7 +242,7 @@ Two limits apply today:
 
 | Service | File (NFS) tier | Block tier |
 |---|---|---|
-| **VMaaS: VM disk** (boot and additional disks) | ✅ **Works, proven.** Path A. | ⚠️ **Works only with `volumeMode: Block`; the current role would fail.** See [the block tier notes](#the-block-tier-and-volume-mode). |
+| **VMaaS: VM disk** (boot and additional disks) | ✅ **Works, proven.** Path A. | ✅ **Works, proven**, with `volumeMode: Block` (the VMaaS role now sets it for block tiers). See [the block tier notes](#the-block-tier-and-volume-mode). |
 | **Standalone `Volume`** | ❌ **Not implemented.** The operator rejects non-block volumes. | ⚠️ **Works with a manual step.** Path B, with the vendor controller installed by hand (OSAC-4252). |
 | **CaaS: tenant cluster** | 🟡 **Partly built.** When a ClusterOrder is Ready, the storage controller runs the setup step on the new cluster (`ClusterStorageReady`), and the tenant's own pods use the tier StorageClass as plain Kubernetes. The OSAC docs mark CaaS tenant-cluster storage tiers as Planned, and it is untested with VAST. | 🟡 Same as File. |
 | **BMaaS: bare metal** | ⛔ **No integration.** Bare-metal hosts use their local disks; the BMaaS API has no tier field. Planned in the OSAC docs. | ⛔ Same. |
@@ -262,11 +262,12 @@ overhead, the request is exactly `1073741824`, and the whole path works: the
 DataVolume reaches `Succeeded`, the PVC binds, and a pod wrote 8 MiB to the raw
 device.
 
-So a block-tier VM disk needs the VMaaS role to set `volumeMode: Block` on the
-DataVolume for block-protocol tiers; today it sets no volume mode, so the
-block tier is unusable for VMs even though the driver and node plugin are
-installed. A plain filesystem PVC on the block class does work (it bound,
-attached, and a pod wrote to it), which is why this only shows up through CDI.
+The VMaaS role therefore sets `volumeMode: Block` on the boot and additional
+DataVolumes when the disk's StorageClass carries
+`osac.openshift.io/storage-protocol=block`; file and local tiers keep the
+filesystem default. A plain filesystem PVC on the block class does work (it
+bound, attached, and a pod wrote to it), which is why this only shows up
+through CDI.
 
 ### Deleting an NFS PVC leaks its view
 
@@ -292,6 +293,15 @@ What was proven in this lab:
 - **NFS VM disk**: a ComputeInstance (`vm-9ghnk`) booted from a 20 GiB VAST
   NFS volume. The appliance showed a `20GiB` quota, view `107`, and about
   628 MiB used.
+- **VM on the NFS tier, through OSAC**: `osac create computeinstance
+  --boot-disk-storage-tier vast-nfs` produced a Running ComputeInstance
+  (`192.168.101.5`), a `Filesystem` PVC on `vast-nfs-tenant2-vast-nfs` and a
+  Running VMI, with the matching VAST view on the appliance.
+- **VM on the block tier, through OSAC**: the same command with
+  `--boot-disk-storage-tier vast-block` produced a Running ComputeInstance
+  (`192.168.101.9`), a **`Block`** PVC on `vast-block-tenant2-vast-block`, a
+  Running VMI, and a 10 GiB LUN (`10737418240` bytes, exactly aligned) on the
+  appliance.
 - **NFS PVC**: a 1 Gi PVC on `vast-nfs-tenant1-vast-nfs` bound, a pod wrote to
   it, the appliance showed the view and a `1 GiB` quota, and the client log
   showed the node (`198.51.100.2`) talking to the tenant's VIP.
