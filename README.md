@@ -34,7 +34,7 @@ workflow before they implement the root contract.
 
 | Backend | Implementation and root integration | Entry point |
 |---|---|---|
-| Netris | Implemented and wired to the root orchestration contract | [Netris backend guide](infra/netris/README.md) |
+| Netris | Implemented and wired to the root orchestration contract | [Netris backend guide](infra/netris/README.md); optional VAST storage: [how OSAC uses VAST](infra/netris/vast-storage.md) |
 | Agentless-Net | Implemented CaaS flow; its dedicated workflow calls backend targets directly, and it is not yet wired to root `make e2e` | [Backend Makefile](infra/agentless-net/Makefile), [CaaS workflow](.github/workflows/e2e-caas-agentless-net-full-install.yml) |
 
 ## Deployment and test selection
