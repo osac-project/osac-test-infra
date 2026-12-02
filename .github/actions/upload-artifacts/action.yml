@@ -77,6 +77,10 @@ inputs:
       the upload to this run.
     required: false
     default: ""
+  include-caas-network-state:
+    description: "Include this run's projected CaaS network snapshots in a private publication"
+    required: false
+    default: "false"
   private-repo-app-id:
     description: "ID of the GitHub App installed on private-repo (OSAC_CI_APP_ID)"
     required: false
@@ -118,6 +122,7 @@ runs:
         # first (collect-artifacts.sh), and the upload leaves it out.
 
     - name: Scan artifacts with gitleaks
+      id: scan
       # Skipped only when the caller passes gitleaks: "false" (see the input)
       # and publishes to this run: the release gate and the upload below still
       # run for every caller. A private publication is always scanned.
@@ -129,151 +134,30 @@ runs:
         GITLEAKS_CONFIG: ${{ github.workspace }}/.github/scripts/.gitleaks.toml
         # Same pinned image as scan-run-logs.sh
         GITLEAKS_IMAGE: "ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+        INCLUDE_NETWORK: ${{ inputs.include-caas-network-state }}
       run: |
-        if [[ ! -d "${ARTIFACT_DIR}" ]]; then
-          echo "No artifact directory — skipping gitleaks scan"
-          exit 0
-        fi
-
-        COMPACT_DIAGNOSTICS=false
-        if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
-          COMPACT_DIAGNOSTICS=true
-        fi
-
-        # The post-upload scanner reads the artifacts of this run. A private
-        # publication never lands there, so nothing would catch what a failed
-        # or incomplete scan lets through: fail closed, as for compact-boot.
-        FAIL_CLOSED=${COMPACT_DIAGNOSTICS}
-        SCAN_SUBJECT="compact-boot diagnostics"
-        if [[ -n "${PRIVATE_REPO}" ]]; then
-          FAIL_CLOSED=true
-          SCAN_SUBJECT="artifacts bound for ${PRIVATE_REPO}"
-        fi
-
-        ENGINE=""
-        if command -v docker &>/dev/null; then
-          ENGINE=docker
-        elif command -v podman &>/dev/null; then
-          ENGINE=podman
-        else
-          if [[ "${FAIL_CLOSED}" == "true" ]]; then
-            echo "::error::No container runtime available to scan ${SCAN_SUBJECT} — removing artifacts instead of uploading"
-            rm -rf "${ARTIFACT_DIR}"
-            exit 1
-          fi
-          echo "::warning::Neither docker nor podman available — uploading without pre-scan (post-upload scanner will cover)"
-          exit 0
-        fi
-
-        SELINUX_SUFFIX=""
-        if [[ -r /sys/fs/selinux/enforce ]] && [[ "$(</sys/fs/selinux/enforce)" == "1" ]]; then
-          SELINUX_SUFFIX=",Z"
-        fi
-
-        REPORT_DIR="${RUNNER_TEMP}/gitleaks-pre-upload"
-        mkdir -p "${REPORT_DIR}"
-        chmod 777 "${REPORT_DIR}"
-        trap 'rm -rf -- "${REPORT_DIR}"' EXIT
-
-        # The upload step runs with if: always(), so a failure while findings
-        # are being handled must not leave unredacted files behind for it:
-        # remove them and fail.
-        fail_closed() {
-          echo "::endgroup::"
-          echo "::error::$1 — removing artifacts instead of uploading unredacted logs"
-          rm -rf "${ARTIFACT_DIR}"
+        scanner="${{ github.workspace }}/.github/scripts/scan-artifact-directory.sh"
+        if ! bash "$scanner"; then
+          rm -rf -- "${ARTIFACT_DIR}"
           exit 1
-        }
-
-        MAX_PASSES=3
-        for pass in $(seq 1 ${MAX_PASSES}); do
-          echo "::group::Gitleaks pre-upload scan (pass ${pass}/${MAX_PASSES})"
-          REPORT="${REPORT_DIR}/findings-pass-${pass}.json"
-
-          # Run as container root: under rootless podman only container UID 0
-          # maps to the invoking user; any other UID lands in the subuid range
-          # and cannot read mode-0600 artifact files (worker serial logs, e2e
-          # results), so gitleaks would silently skip them. scan-run-logs.sh
-          # relies on the same image default for its post-upload scan.
-          if ! "${ENGINE}" run --rm --network=none \
-            --user 0:0 \
-            -v "${ARTIFACT_DIR}:/scan:ro${SELINUX_SUFFIX}" \
-            -v "${GITLEAKS_CONFIG}:/gitleaks.toml:ro${SELINUX_SUFFIX}" \
-            -v "${REPORT_DIR}:/out:rw${SELINUX_SUFFIX}" \
-            "${GITLEAKS_IMAGE}" dir /scan \
-            --config=/gitleaks.toml \
-            --report-format=json \
-            --report-path="/out/$(basename "${REPORT}")" \
-            --exit-code=0; then
-            if [[ "${FAIL_CLOSED}" == "true" ]]; then
-              fail_closed "Gitleaks scan failed for ${SCAN_SUBJECT}"
-            fi
-            echo "::warning::Gitleaks scan failed — uploading anyway (post-upload scanner will cover)"
-            echo "::endgroup::"
-            rm -rf "${REPORT_DIR}"
-            exit 0
-          fi
-
-          if [[ ! -f "${REPORT}" ]]; then
-            echo "[]" > "${REPORT}"
-          fi
-
-          FINDING_COUNT=$(jq 'length' "${REPORT}") \
-            || fail_closed "Could not read the gitleaks report of pass ${pass}"
-          echo "Pass ${pass}: ${FINDING_COUNT} finding(s)"
-          if [[ "${FINDING_COUNT}" -gt 0 ]]; then
-            echo "Findings (sanitized):"
-            jq -r '.[] | "  \(.RuleID) \(.File):\(.StartLine)"' "${REPORT}" || true
-          fi
-          echo "::endgroup::"
-
-          if [[ "${FINDING_COUNT}" -eq 0 ]]; then
-            echo "Artifacts are clean after pass ${pass}"
-            break
-          fi
-
-          echo "::group::Redacting ${FINDING_COUNT} finding(s) (pass ${pass})"
-          python3 "${{ github.workspace }}/.github/scripts/redact.py" "${REPORT}" "${ARTIFACT_DIR}" \
-            || fail_closed "Redaction of pass ${pass} failed"
-          echo "::endgroup::"
-
-          if [[ "${pass}" -eq "${MAX_PASSES}" ]]; then
-            FINAL_REPORT="${REPORT_DIR}/findings-final.json"
-            if ! "${ENGINE}" run --rm --network=none \
-              --user 0:0 \
-              -v "${ARTIFACT_DIR}:/scan:ro${SELINUX_SUFFIX}" \
-              -v "${GITLEAKS_CONFIG}:/gitleaks.toml:ro${SELINUX_SUFFIX}" \
-              -v "${REPORT_DIR}:/out:rw${SELINUX_SUFFIX}" \
-              "${GITLEAKS_IMAGE}" dir /scan \
-              --config=/gitleaks.toml \
-              --report-format=json \
-              --report-path="/out/findings-final.json" \
-              --exit-code=0; then
-              if [[ "${FAIL_CLOSED}" == "true" ]]; then
-                fail_closed "Final gitleaks scan failed for ${SCAN_SUBJECT}"
-              fi
-              echo "::warning::Final gitleaks scan failed — uploading anyway (post-upload scanner will cover)"
-              break
-            fi
-            if [[ ! -f "${FINAL_REPORT}" ]]; then
-              echo "[]" > "${FINAL_REPORT}"
-            fi
-            REMAINING=$(jq 'length' "${FINAL_REPORT}") \
-              || fail_closed "Could not read the final gitleaks report"
-            if [[ "${REMAINING}" -gt 0 ]]; then
-              if [[ "${FAIL_CLOSED}" == "true" ]]; then
-                fail_closed "${REMAINING} finding(s) remain in ${SCAN_SUBJECT} after ${MAX_PASSES} redaction passes"
-              fi
-              echo "::warning::${REMAINING} finding(s) remain after ${MAX_PASSES} redaction passes — uploading anyway (post-upload scanner will cover)"
-              echo "Remaining findings (sanitized):"
-              jq -r '.[] | "  \(.RuleID) \(.File):\(.StartLine)"' "${FINAL_REPORT}" || true
+        fi
+        if [[ -n "$PRIVATE_REPO" && "$INCLUDE_NETWORK" == true ]]; then
+          slot="$RUNNER_TEMP/caas-network-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # Take the completed files away from the writer. A cancelled upload
+          # retries the same set, including any redactions already applied.
+          if [[ -d "$slot/snapshots" ]] && ! mv -T -- "$slot/snapshots" "$slot/sealed"; then
+            echo "::notice::Private network snapshots withheld (staging incomplete)."
+          elif compgen -G "$slot/sealed/*.json" > /dev/null; then
+            if RUNNER_TEMP="$slot" ARTIFACT_DIR="$slot/sealed" timeout -k 1 10 bash "$scanner" >/dev/null 2>&1; then
+              echo 'network=true' >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::Private network snapshots withheld (scan incomplete)."
             fi
           fi
-        done
-
-        rm -rf "${REPORT_DIR}"
+        fi
 
     - name: Release gate - censor secrets
+      id: censor
       if: always()
       shell: bash
       env:
@@ -283,8 +167,14 @@ runs:
         K8S_SECRETS_FILE: ${{ inputs.k8s-secrets-file }}
         FAIL_ON_CENSOR: ${{ inputs.fail-on-censor }}
         MAX_FILE_MBYTES: ${{ inputs.max-file-mbytes }}
+        PRIVATE_REPO: ${{ inputs.private-repo }}
+        INCLUDE_NETWORK: ${{ inputs.include-caas-network-state }}
       run: |
-        if [[ ! -d "${ARTIFACT_DIR}" ]]; then
+        network_dir=""
+        if [[ -n "$PRIVATE_REPO" && "$INCLUDE_NETWORK" == true ]]; then
+          network_dir="$RUNNER_TEMP/caas-network-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/sealed"
+        fi
+        if [[ ! -d "${ARTIFACT_DIR}" && ! -d "$network_dir" ]]; then
           exit 0
         fi
         args=()
@@ -304,9 +194,19 @@ runs:
         # what it finds. Anything it cannot inspect is removed, and so is the
         # whole directory if the gate itself fails: the upload step below runs
         # even after this one fails.
+        gate="${{ github.workspace }}/.github/scripts/release_gate.py"
+        if [[ -n "$network_dir" ]] && compgen -G "$network_dir/*.json" > /dev/null; then
+          if GITHUB_STEP_SUMMARY='' timeout -k 1 10 python3 -I "$gate" "$network_dir" \
+            --max-file-mbytes "${MAX_FILE_MBYTES}" "${args[@]}" >/dev/null 2>&1; then
+            echo 'network=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Private network snapshots withheld (release gate incomplete)."
+          fi
+        fi
         status=0
-        python3 -I "${{ github.workspace }}/.github/scripts/release_gate.py" \
-          "${ARTIFACT_DIR}" --max-file-mbytes "${MAX_FILE_MBYTES}" "${args[@]}" || status=$?
+        if [[ -d "${ARTIFACT_DIR}" ]]; then
+          python3 -I "$gate" "${ARTIFACT_DIR}" --max-file-mbytes "${MAX_FILE_MBYTES}" "${args[@]}" || status=$?
+        fi
         # The snapshot of the cluster's Secrets has done its job; do not leave it
         # on a runner that outlives this job.
         rm -f "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"
@@ -327,6 +227,9 @@ runs:
         private-repo: ${{ inputs.private-repo }}
         app-id: ${{ inputs.private-repo-app-id }}
         app-key: ${{ inputs.private-repo-app-key }}
+        include-caas-network-state: >-
+          ${{ steps.scan.outcome == 'success' && steps.scan.outputs.network == 'true' &&
+              steps.censor.outcome == 'success' && steps.censor.outputs.network == 'true' }}
 
     - name: Upload artifacts
       if: always() && inputs.private-repo == ''
