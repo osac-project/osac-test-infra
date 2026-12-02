@@ -350,6 +350,64 @@ For a running install, delete a tenant through OSAC rather than sweeping it:
 the sweep removes only the VAST side, and the tenant's hub Secrets and
 StorageClasses would then point at objects that no longer exist.
 
+## Golden image freshness: a periodic rebuild is required
+
+The golden image is a snapshot of a running appliance, so it carries two
+time-limited things:
+
+| Item | Value on the current golden | Consequence |
+|---|---|---|
+| VAST license | Started 2026-11-25, expires **2026-12-25** (`period: "1"`, unlimited capacity) | **The hard deadline.** The cluster stops serving when it expires |
+| Management certificate | Valid to **2028-06-08** | The second date. NFS data traffic keeps working past it, but the management API and UI will not |
+| Appliance build | `release-5-4-1-sp3-2209349` | A new VAST build means a new golden |
+| Cluster identity | GUID is preserved by the golden | Every clone shares one identity, so the license is bound to it |
+
+The license is auto-activated when the appliance is installed (its start date
+is the install date, not the image date), and **no VAST license key exists in
+this repository**. `grep -ri vast.*license` finds only the Netris and AAP
+licenses.
+
+So a `capture-golden` at time T produces an artifact that stops working at
+T + 30 days. That is the reason the golden cannot be a one-off lab artifact.
+
+### Cost of a rebuild
+
+Measured on this host:
+
+- full install with `lab_vast_use_golden=false`: **~2.5 h**, and
+  `verify-storage` is part of that run;
+- `capture-golden`: **~5 min**;
+- artifact: **114 GB** uncompressed (base image 24 GB; compression is off
+  because it makes every clone read decompress);
+- **push**: not implemented. `capture-golden` writes the local file only, so
+  publishing needs new work. At 50 MB/s, 114 GB is ~40 min; at 10 MB/s it is
+  ~3.5 h.
+
+Budget **3-4 h of host time per rebuild**, plus the push.
+
+### Decision
+
+Add a periodic job, and give it this shape:
+
+1. **Cadence: every 21 days.** The license is 30 days, so 21 leaves 9 days of
+   margin and still catches a broken install before the appliance expires. Run
+   weekly instead if the artifact push turns out to be cheap.
+2. Run `destroy-storage` → `deploy-storage` with `lab_vast_use_golden=false`
+   (the full install re-activates the trial) → `verify-storage` →
+   `capture-golden`.
+3. **Preflight:** read `/api/latest/licenses/` and fail when
+   `expiration_date` is under 14 days away. That turns a silent expiry into a
+   job failure with time to act.
+4. **Publish:** add a push step (and a matching pull in `deploy-storage`), then
+   record the artifact's build, capture date and digest so the lab and CI can
+   pin one.
+5. **Settle on the first run:** whether VAST re-issues the one-month trial to
+   the same cluster GUID. If it refuses, the job needs a real license key,
+   applied through `POST /api/latest/licenses/`, stored outside the repo.
+
+Until that job exists, a rebuild is manual, and anything captured more than ~3
+weeks ago should be treated as suspect.
+
 ## How this lab connects tenants to VAST
 
 On a real site, tenants reach the storage VIPs over a routed data network. In

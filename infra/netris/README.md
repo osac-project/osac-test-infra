@@ -881,6 +881,11 @@ host keys, DB) — intended for one sequential lab VM.
   destroy first (backing mismatch), by design.
 - A stale golden (new build) or a missing/corrupt `.meta` is refused; recapture
   with `make capture-golden`.
+- **The golden expires with the appliance license: 30 days from the install it
+  was captured from** (the current one expires 2026-12-25; the management
+  certificate lasts to 2028-06-08). A periodic rebuild-and-publish job is
+  required — cadence, cost and shape are in
+  [`vast-storage.md`](vast-storage.md#golden-image-freshness-a-periodic-rebuild-is-required).
 
 ### Browser access
 
