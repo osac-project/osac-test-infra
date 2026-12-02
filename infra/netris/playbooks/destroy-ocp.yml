@@ -68,6 +68,27 @@
       when: _dnsmasq_config_removed is changed
       failed_when: false
 
+    # OSAC's tenant VPCs, subnets, NAT gateways and the ExternalIPPool
+    # allocation live in Netris, not on the OCP cluster, so resetting OCP
+    # leaves them behind and a later install cannot reuse the same CIDR. The
+    # sweep only removes OSAC-prefixed objects and never the management VPCs.
+    - name: Remove OSAC-owned Netris objects left by the previous install
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir }}/../scripts/netris-orphan-sweep.py"
+          - --config
+          - "{{ inventory_dir }}/../config"
+      register: _netris_orphan_sweep
+      changed_when: true
+      failed_when: false
+
+    - name: Warn when the Netris orphan sweep failed
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: the Netris OSAC orphan sweep failed; a later install may hit
+          an overlapping CIDR: {{ _netris_orphan_sweep.stderr | default('') | trim }}
+      when: _netris_orphan_sweep.rc | default(0) != 0
+
     - name: Report reset complete
       ansible.builtin.debug:
         msg: "OCP reset complete. VM {{ ocp_vm_name | default('unknown') }} booted with fresh disk. Run 'make deploy-ocp' to reinstall."

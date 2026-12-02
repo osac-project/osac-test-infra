@@ -12,11 +12,21 @@
   changed_when: false
   failed_when: false
 
-- name: Restrict the data bridge to the tenant SNAT slice
+- name: Restrict the data bridge to the tenant SNAT slice and the OCP node
   when: _lab_vast_fw_active.stdout | trim == 'active'
   ansible.builtin.shell: |
     set -e
-    accept="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ lab_vast_nat_slice_cidr }} -j ACCEPT"
+    # Tenant workloads arrive through the fabric's NATGateway, so their source is
+    # in the SNAT slice. A VM disk is mounted by the virt-launcher pod on the SNO
+    # node, which has no NATGateway: its traffic reaches the host with the OCP
+    # VPC's SNAT/DNAT identity (ocp_snat_ip/ocp_dnat_ip). Allow exactly those two
+    # addresses so the node can mount the VAST export without opening the bridge
+    # to un-NATed tenant addresses (FR5-02).
+    accepts=(
+      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ lab_vast_nat_slice_cidr }} -j ACCEPT"
+      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ ocp_snat_ip }}/32 -j ACCEPT"
+      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ ocp_dnat_ip }}/32 -j ACCEPT"
+    )
     drop="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -j DROP"
     # The appliance's own traffic leaves br-vast for the fabric (NFR-2 probes an
     # exposed workload): the fabric only knows the host's address, so SNAT it.
@@ -24,15 +34,22 @@
     for mode in runtime permanent; do
       [ "$mode" = permanent ] && extra=--permanent || extra=
       current=$(firewall-cmd $extra --direct --get-all-rules)
-      echo "$current" | grep -qF -- "$accept" \
-        || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 0 $accept >/dev/null
+      for accept in "${accepts[@]}"; do
+        echo "$current" | grep -qF -- "$accept" \
+          || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 0 $accept >/dev/null
+      done
       echo "$current" | grep -qF -- "$drop" \
         || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 1 $drop >/dev/null
       echo "$current" | grep -qF -- "$masq" \
         || firewall-cmd $extra --direct --add-rule ipv4 nat POSTROUTING 0 $masq >/dev/null
     done
+    for accept in "${accepts[@]}"; do
+      firewall-cmd --direct --get-all-rules | grep -F -- "$accept" >/dev/null
+    done
     firewall-cmd --direct --get-all-rules | grep -F -- "$drop" >/dev/null
     firewall-cmd --direct --get-all-rules | grep -F -- "$masq" >/dev/null
+  args:
+    executable: /bin/bash
   changed_when: false
 
 - name: Require the data-bridge isolation rules
@@ -44,3 +61,6 @@
   failed_when: >-
     _lab_vast_fw_rules.stdout | trim | length == 0
     or ('-o ' ~ lab_vast_bridge ~ ' -j DROP' not in _lab_vast_fw_rules.stdout)
+    or ('-s ' ~ lab_vast_nat_slice_cidr not in _lab_vast_fw_rules.stdout)
+    or ('-s ' ~ ocp_snat_ip ~ '/32' not in _lab_vast_fw_rules.stdout)
+    or ('-s ' ~ ocp_dnat_ip ~ '/32' not in _lab_vast_fw_rules.stdout)

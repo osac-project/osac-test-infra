@@ -129,6 +129,22 @@ capture-golden:
 vast-ui-forward:
 	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) --tags lab_vast_ui
 
+# Re-align the VAST VIP policy routes. OSAC creates tenant VIP pools while it
+# onboards tenants, after deploy-storage ran, so their policy tables need the
+# same alignment before a client can mount them.
+vast-vip-routes:
+	ansible-playbook playbooks/deploy-storage.yml $(ANSIBLE_EXTRA) --tags lab_vast_vip_routes
+
+# Remove OSAC-owned Netris objects left by a previous install. destroy-ocp runs
+# it so a fresh install does not collide with the old ExternalIPPool CIDR.
+netris-orphan-sweep:
+	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config)
+
+# Register the VAST backend and the NFS/BLOCK tiers the E2E storage suite
+# selects, and publish the tier names to .env.infra. Run after deploy-osac.
+setup-storage:
+	ansible-playbook playbooks/setup-storage.yml $(ANSIBLE_EXTRA)
+
 deploy-ocp:
 	@rm -f .evpn-values.yaml
 	ansible-playbook playbooks/deploy-ocp.yml $(OCP_ANSIBLE_EXTRA)
@@ -178,6 +194,9 @@ test-maas-networking test-maas_networking:
 prepare-suite:
 	@case "$(DEPLOY_SUITE)" in caas|maas|bmaas|vmaas|full) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
 	$(MAKE) setup-$(DEPLOY_SUITE) DEPLOY_SUITE=$(DEPLOY_SUITE)
+	@if virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then \
+		$(MAKE) --no-print-directory setup-storage DEPLOY_SUITE=$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)'; \
+	fi
 
 # Persistent deployment playbooks prepare tenants and Netris networking before workloads.
 # The target name is unrelated to the DEPLOY_SUITE variable.
@@ -417,6 +436,7 @@ health-check:
 
 .PHONY: deploy \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
+        vast-vip-routes netris-orphan-sweep setup-storage \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \

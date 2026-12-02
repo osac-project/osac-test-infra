@@ -33,6 +33,28 @@
         path: "{{ lab_vast_prepared_marker }}"
         state: absent
 
+    - name: Stop the VAST VIP route reconciler timer
+      ansible.builtin.systemd:
+        name: osac-vast-vip-routes.timer
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the VAST VIP route reconciler units and host runner
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/osac-vast-vip-routes.timer
+        - /etc/systemd/system/osac-vast-vip-routes.service
+        - /usr/local/sbin/osac-vast-vip-routes
+      register: _lab_vast_vip_units
+
+    - name: Reload systemd after removing the VIP route reconciler
+      when: _lab_vast_vip_units.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
     - name: Stop the VAST UI forward
       ansible.builtin.systemd:
         name: vast-ui-forward.service

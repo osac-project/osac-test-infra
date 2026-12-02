@@ -86,6 +86,18 @@
     mode: "0644"
   notify: Restart dnsmasq
 
+# The host's /etc/dnsmasq.conf sets bind-interfaces and interface=lo, so
+# dnsmasq only answers on loopback unless the lab management bridge is added
+# explicitly. OCP and bare metal use dns_server (= this bridge address) as
+# their resolver, so without this line they get no answer on that address.
+- name: Serve the lab management bridge on dnsmasq
+  ansible.builtin.copy:
+    content: |
+      interface={{ mgmt_bridge_name | default('br-mgmt') }}
+    dest: /etc/dnsmasq.d/netris-lab-mgmt.conf
+    mode: "0644"
+  notify: Restart dnsmasq
+
 - name: Enable and start dnsmasq
   ansible.builtin.systemd:
     name: dnsmasq
