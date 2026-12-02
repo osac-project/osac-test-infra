@@ -1109,11 +1109,8 @@ jobs:
         id: gather
         if: always() && !cancelled()
         uses: ./.github/actions/collect-artifacts
-        # AI diagnosis can read the whole bundle. Export raw network data only on a private manual run without it.
         env:
-          COLLECT_CAAS_NETWORK: >-
-            ${{ github.event_name == 'workflow_dispatch' && inputs.pr-number == '' && !inputs.enable-ai-diagnostic &&
-                secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' }}
+          COLLECT_CAAS_NETWORK: 'true'
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
@@ -1123,9 +1120,7 @@ jobs:
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
         uses: ./.github/actions/collect-artifacts
         env:
-          COLLECT_CAAS_NETWORK: >-
-            ${{ github.event_name == 'workflow_dispatch' && inputs.pr-number == '' && !inputs.enable-ai-diagnostic &&
-                secrets.osac-ci-app-id != '' && secrets.osac-ci-app-private-key != '' }}
+          COLLECT_CAAS_NETWORK: 'true'
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
