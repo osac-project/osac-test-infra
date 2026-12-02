@@ -152,6 +152,18 @@ setup-storage:
 clean-netris:
 	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config) --preserve-external-ip-pool
 
+# Remove the OSAC-owned objects (tenants, VIP pools, logins, views, quotas,
+# volumes) from the lab VAST appliance, keeping the lab's own objects.
+# destroy-ocp runs it too. Does nothing when the appliance is not running.
+# Deletes tenant data: it only targets LAB_VAST_MGMT_IP.
+LAB_VAST_ADMIN_USER ?= admin
+LAB_VAST_ADMIN_PASSWORD ?= 123456
+clean-vast:
+	@if ! virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then \
+		echo "VAST $(LAB_VAST_DOMAIN) is not running; nothing to clean"; exit 0; fi; \
+	$(abspath scripts/vast-orphan-sweep.py) --host $(LAB_VAST_MGMT_IP) \
+		--user $(LAB_VAST_ADMIN_USER) --password '$(LAB_VAST_ADMIN_PASSWORD)' $(if $(DRY_RUN),--dry-run)
+
 deploy-ocp:
 	@rm -f .evpn-values.yaml
 	ansible-playbook playbooks/deploy-ocp.yml $(OCP_ANSIBLE_EXTRA)
@@ -443,7 +455,7 @@ health-check:
 
 .PHONY: deploy \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
-        vast-vip-routes netris-orphan-sweep clean-netris setup-storage \
+        vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
