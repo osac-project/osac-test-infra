@@ -689,6 +689,10 @@ tenants to the appliance. In short:
 - `StorageBackend` and `StorageTier` create nothing on VAST. Tenant onboarding
   creates the VAST tenant, its own VIP pool and a tenant-only login; each
   workload cluster then gets one view and one StorageClass per tier.
+- All PVCs and VM disks use **VAST's own CSI driver** (`csi.vastdata.com` and
+  `block.csi.vastdata.com`, installed through the VAST CSI operator). OSAC's
+  CSI meta-driver (`osac-csi-driver`) is not fully implemented and is not
+  deployed or used.
 - VM disks (VMaaS) go through the tier's StorageClass and the VAST CSI driver.
   A standalone `Volume` goes through the operator, which calls the vendor CSI
   controller over gRPC (block only).

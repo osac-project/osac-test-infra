@@ -36,6 +36,42 @@ OSAC never writes data to VAST. It does two kinds of work:
 2. **Requests**: when someone asks for a disk, a CSI driver (VAST's own
    software) creates the storage itself.
 
+## Which CSI driver: VAST's, not OSAC's
+
+Two CSI drivers are relevant to OSAC storage. **Only the first one is used.**
+
+| | VAST CSI driver | OSAC CSI meta-driver |
+|---|---|---|
+| What it is | VAST's own driver: `csi.vastdata.com` (NFS) and `block.csi.vastdata.com` (block) | OSAC's routing driver (`osac-csi-driver/` in the mono-repo). It would sit in front of the vendor drivers and proxy CSI calls to them |
+| Who installs it | The `vast_storage` role, in setup step 2: it subscribes the cluster to the VAST CSI operator (`vast-csi-operator` from the `certified-operators` catalog, namespace `vast-csi-system`), which deploys the controller and node plugins | Nothing. The OSAC installer does not deploy it |
+| Used in this lab | **Yes.** Every OSAC StorageClass names one of its two provisioners, so every PVC and every VM disk is created by it | **No.** No `csi.osac.io` CSIDriver is registered |
+| Status | Supported data path | **Not fully implemented.** The OSAC storage docs list the routing meta-driver as Planned |
+
+On the cluster this looks like:
+
+```
+$ oc get csidriver
+NAME                     ATTACHREQUIRED   MODES
+block.csi.vastdata.com   true             Persistent,Ephemeral
+csi.vastdata.com         true             Persistent,Ephemeral
+topolvm.io               false            Persistent
+```
+
+`topolvm.io` is the local LVMS driver used by the built-in `shared` and
+`system` tenants.
+
+What the meta-driver is meant to do when it lands: a PVC on an OSAC-managed
+StorageClass would create an OSAC `Volume` through the fulfillment API, and the
+driver would then forward attach and mount calls to the vendor driver. Kubernetes
+would know the volume by its OSAC ID, which is what would make a standalone
+`Volume` usable (today it is not; see [path B](#path-b-a-standalone-volume-goes-through-the-operator)).
+
+A third piece is easy to confuse with these two: the
+`osac-csi-driver/charts/csi-backends` chart. It is **not a driver**. It runs
+VAST's controller binary behind a Service so that the OSAC operator can call it
+for standalone `Volume`s (path B). The product does not deploy it yet
+(OSAC-4252), and it is not involved in PVCs or VM disks.
+
 ## The VAST side
 
 VAST has two planes:
