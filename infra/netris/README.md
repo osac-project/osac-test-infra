@@ -888,9 +888,10 @@ host keys, DB) — intended for one sequential lab VM.
   with `make capture-golden`.
 - **The golden expires with the appliance license: 30 days from the install it
   was captured from** (the current one expires 2026-12-25; the management
-  certificate lasts to 2028-06-08). A periodic rebuild-and-publish job is
-  required — cadence, cost and shape are in
-  [`vast-storage.md`](vast-storage.md#golden-image-freshness-a-periodic-rebuild-is-required).
+  certificate lasts to 2028-06-08). `make golden-info` reports the dates and
+  fails under 14 days; `make build-golden` rebuilds and publishes, and
+  `deploy-storage` pulls the published ref when the local golden is missing.
+  See [`vast-storage.md`](vast-storage.md#golden-image-freshness-a-periodic-rebuild-is-required).
 
 ### Browser access
 

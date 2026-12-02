@@ -340,6 +340,9 @@ The playbook shown is the direct backend Makefile entry point.
 | `verify-storage` | `playbooks/verify-storage.yml` | `EXTRA_VARS`; read-only checks: cluster ONLINE, management DB ready, client observation active, NFSv4 lab-tenant export. |
 | `destroy-storage` | `playbooks/destroy-storage.yml` | `EXTRA_VARS`; reverts `deploy-storage` (domain, overlay, marker, UI unit, `br-vast`, `.env.infra` lines) and keeps the base and golden images. `destroy-full` runs it first. |
 | `capture-golden` | `playbooks/capture-golden.yml` | `EXTRA_VARS`; re-checks green, stops the VM and flattens the overlay into the golden image plus its `.meta`. |
+| `golden-info` | `scripts/vast-golden-info.py` | `LAB_VAST_GOLDEN_IMAGE`, `LAB_VAST_GOLDEN_LICENSE_MIN_DAYS`; prints build, capture date and license expiry; fails under the minimum. |
+| `build-golden` | `destroy-storage`, `deploy-storage` (`lab_vast_use_golden=false`), `verify-storage`, `capture-golden`, `push-golden` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`, `EXTRA_VARS`; the periodic rebuild. |
+| `push-golden` | `oras push` of the golden qcow2 and its `.meta` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`; publishes the artifact `deploy-storage` pulls. |
 | `vast-ui-forward` | `deploy-storage.yml --tags lab_vast_ui` | `EXTRA_VARS`; reinstalls the `:9445` socat forward to the appliance UI on the lab host. |
 | `vast-vip-routes` | `deploy-storage.yml --tags lab_vast_vip_routes` | `EXTRA_VARS`; re-aligns the VIP policy routes once; the host timer repeats it every 60 s. |
 | `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; registers the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and appends `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. Needs the running appliance and an installed OSAC; `prepare-suite` runs it when the VM is up. |
