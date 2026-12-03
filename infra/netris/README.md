@@ -125,8 +125,14 @@ The root target runs these steps in order:
 2. `deploy-infra` — provision the Netris lab.
 3. `deploy-ocp` — configure OCP networking and restore the SNO cluster.
 4. `deploy-osac` — install OSAC using the profile derived from `DEPLOY_SUITE`.
-5. `prepare-suite` — run `setup-<DEPLOY_SUITE>` for the selected deployment.
+5. `prepare-suite` — run `setup-<DEPLOY_SUITE>` for the selected deployment
+   (plus `setup-storage` when the VAST appliance is running).
 6. `run-tests` — validate the test environment and run `test-<TEST_SUITE>`.
+
+The lab storage endpoint is **not** part of that pipeline; for it, run
+`deploy-storage` and `verify-storage` between steps 4 and 5. The
+[storage cycle](README.md#full-cycle-with-the-storage-endpoint) lists the full
+order and what each step depends on.
 
 To run those steps individually, use the same selectors and options on each
 root command: `make setup-infra`, `make deploy-infra`, `make deploy-ocp`,
@@ -748,24 +754,46 @@ OSAC_STORAGE_TIER=vast-nfs
 OSAC_STORAGE_BLOCK_TIER=vast-block
 ```
 
-### Verifying the endpoint by hand
+### Full cycle with the storage endpoint
 
-The order matters: the appliance must run before `deploy-osac` so the install
-excludes the storage CIDR, and the install must be up before `setup-storage`
-(it registers through the private API).
+The canonical order, which is what this lab was built with:
 
 ```bash
 cd infra/netris
-make deploy-storage
-make verify-storage
+make setup-infra                      # prerequisites, OCP SNO image cached
+make deploy-infra                     # netris-lab, ~12 min
+make deploy-ocp                       # restore OCP + DNS, ~15 min
 make deploy-osac DEPLOY_SUITE=vmaas \
-  EXTRA_VARS="netris_storage_endpoint_enabled=true ..."
-make setup-storage            # prepare-suite does this when the VM runs
+  EXTRA_VARS="netris_storage_endpoint_enabled=true ..."   # appliance can stay off
+make deploy-storage                   # appliance: clone of the golden, ~6 min
+make verify-storage                   # ONLINE, management DB, NFSv4 export
+make setup-vmaas                      # readiness; also runs setup-storage when the VM runs
+# or, for the whole pipeline: prepare-suite does both
 ```
 
-`setup-storage` is the last automated step: it registers `vast-lab` and the
-`vast-nfs`/`vast-block` tiers, and publishes the tier names. There is no E2E
-suite wired up for this yet, so verify by consuming the tiers by hand:
+Why that order, and what actually constrains it:
+
+- **`deploy-osac` must be told `netris_storage_endpoint_enabled=true`.** That is
+  what makes `prep-osac` add `192.168.124.0/24` to
+  `global.networking.excludedIpv4Cidrs`, so no tenant network can capture the
+  storage range. It does not need the appliance to be running, and this lab ran
+  the install with VAST shut off.
+- **`deploy-storage` after `deploy-osac`** keeps the appliance's 32 vCPU / 128
+  GiB off the host during the Helm install. The reverse order also works —
+  `deploy-osac` re-adds the `OSAC_STORAGE_*` lines to `.env.infra` when the
+  appliance is already running — but it puts the load on the install.
+- **`verify-storage` before anything consumes the endpoint**, and before
+  `capture-golden` (which re-checks green itself).
+- **`setup-storage` runs after OSAC is up**, because it registers the backend
+  and tiers through the private API. `prepare-suite` (and therefore
+  `setup-vmaas`, `setup-full`, …) runs it automatically when the appliance is
+  running, so a `make e2e` flow that has already deployed the storage needs no
+  extra step.
+- **`make e2e INFRA=netris` does not deploy the storage endpoint.** The root
+  pipeline is setup-infra → deploy-infra → deploy-ocp → deploy-osac →
+  prepare-suite → run-tests; storage is opt-in. Run `deploy-storage` and
+  `verify-storage` between `deploy-osac` and `prepare-suite` (or before the
+  `make e2e` call) and the suite preparation picks the tiers up.
 
 ```bash
 # from any tenant guest on the SNAT path (a ComputeInstance or a test Pod)
