@@ -397,8 +397,8 @@ jobs:
           fi
           EXTRA_VARS='{"dns_server":"8.8.8.8","bare_metal_services":true}'
           if [ "${STORAGE_ENABLED}" = "true" ]; then
-            # The VAST appliance needs the spare BM host shut off, and this suite
-            # is VMaaS-only, so it does not reserve bare-metal workers.
+            # This suite is VMaaS-only, so it does not reserve bare-metal
+            # workers (the role's headroom check covers whatever runs).
             EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c '. + {"netris_storage_endpoint_enabled": true, "bare_metal_services": false}')
             echo "Storage endpoint enabled (bare_metal_services=false)"
           fi
