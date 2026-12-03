@@ -736,8 +736,22 @@ tenants to the appliance. In short:
 | `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
 
 The backend is opt-in: `netris_storage_endpoint_enabled` defaults to `false`,
-so scheduled and PR CI never deploys it. `deploy-storage` writes the endpoint to
-`.env.infra` (and `deploy-osac` rewrites it while the appliance is running):
+so scheduled and PR CI install OSAC with no storage endpoint and no VAST
+configuration. It is an **install-time** switch, and it does three things in
+`prep-osac`: adds `netris_storage_endpoint_cidr` (192.168.124.0/24) to
+`global.networking.excludedIpv4Cidrs`, sets
+`operator.vendorControllers.vast`, and enables the `storageFulfillment` AAP
+instance group with the VIP-pool supernet and gateway. Pass it on
+`deploy-osac`; changing it later needs a reinstall. `setup-storage` refuses to
+run when the install did not have it, pointing at the flag.
+
+The default stays `false` deliberately: CI installs OSAC without an appliance,
+so enabling it there would add a vendor controller and an instance group that
+can never be satisfied. The lab passes it explicitly (see the
+[full cycle](#full-cycle-with-the-storage-endpoint)).
+
+`deploy-storage` writes the endpoint to `.env.infra` (and `deploy-osac`
+rewrites it while the appliance is running):
 
 ```
 OSAC_STORAGE_NFS_SERVER=192.168.124.20

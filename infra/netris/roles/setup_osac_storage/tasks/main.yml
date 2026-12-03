@@ -20,6 +20,33 @@
     fail_msg: >-
       VAST {{ lab_vast_domain }} is not running. Run 'make deploy-storage' first.
 
+# netris_storage_endpoint_enabled is consumed at install time, not here: it adds
+# the storage CIDR to the excluded CIDRs, points the operator at the vendor CSI
+# controller and enables the storageFulfillment AAP instance group (which
+# carries the VIP-pool supernet). Without it, tenant onboarding cannot create a
+# VIP pool and a standalone Volume has no vendor controller, so fail here with
+# the fix instead of halfway through onboarding.
+- name: Read the storage fulfillment instance-group configuration
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path | default('/root/.kube/config') }}"
+    api_version: v1
+    kind: ConfigMap
+    name: storage-operations-ig
+    namespace: "{{ osac_namespace }}"
+  register: _osac_storage_ig
+
+- name: Require OSAC to have been installed with the storage endpoint enabled
+  ansible.builtin.assert:
+    that:
+      - _osac_storage_ig.resources | length > 0
+    fail_msg: >-
+      OSAC in namespace {{ osac_namespace }} was installed without
+      netris_storage_endpoint_enabled=true: configmap/storage-operations-ig is
+      missing, so tenant onboarding cannot create VIP pools and a standalone
+      Volume has no vendor controller. Reinstall OSAC with
+      EXTRA_VARS='netris_storage_endpoint_enabled=true' (destroy-osac leaves the
+      namespace stuck, so reset with destroy-ocp + deploy-ocp).
+
 - name: Get the fulfillment internal API host
   ansible.builtin.command:
     argv:
