@@ -53,27 +53,28 @@ groups:
 
   - name: workflow-queue
     rules:
-      # SustainedQueueBacklog -- queue depth has stayed at 10 or more for 10 minutes.
+      # SustainedQueueBacklog -- queue depth stays at or above 5 runs for 10 minutes.
       # Can indicate that runner capacity is insufficient to drain the queue.
       - alert: SustainedQueueBacklog
-        expr: github_actions_queued_runs_org >= 10
+        expr: github_actions_queued_runs_org >= 5
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "Sustained queue backlog: {{ $value }} runs currently queued"
-          description: "The osac-project workflow queue depth has been at least 10 for 10 minutes."
+          description: "The workflow queue depth for {{ $labels.org }} has stayed at or above 5 runs for 10 minutes."
 
-      # HighQueueDepth -- many workflow runs queued simultaneously.
-      # Fires immediately at 5+ queued runs to flag capacity issues.
+      # HighQueueDepth -- queue depth stays at or above 10 runs for 10 minutes.
       - alert: HighQueueDepth
-        expr: github_actions_queued_runs_org >= 5
-        for: 5m
+        expr: github_actions_queued_runs_org >= 10
+        for: 10m
         labels:
           severity: critical
         annotations:
-          summary: "High queue depth: {{ $value }} runs waiting"
-          description: "{{ $value }} workflow runs have been queued in osac-project for more than 5 minutes. Consider adding runners or investigating stuck jobs."
+          summary: "High queue depth: {{ $value }} runs currently queued"
+          description: >-
+            The workflow queue depth for {{ $labels.org }} has stayed at or above 10 runs for 10 minutes.
+            Consider adding runners or investigating stuck jobs.
 
   - name: exporter-health
     rules:
