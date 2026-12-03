@@ -131,6 +131,12 @@ capture-golden:
 LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
 LAB_VAST_GOLDEN_REF ?=
 LAB_VAST_GOLDEN_LICENSE_MIN_DAYS ?= 14
+# Optional registry credentials file for oras (push and pull). oras looks in
+# ~/.docker/config.json by default, which does not exist on the lab; podman
+# stores its login in /run/user/0/containers/auth.json. CI logs in with
+# `oras login` instead and leaves this empty.
+LAB_VAST_REGISTRY_CONFIG ?=
+_ORAS_AUTH = $(if $(LAB_VAST_REGISTRY_CONFIG),--registry-config $(LAB_VAST_REGISTRY_CONFIG),)
 golden-info: LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
 golden-info:
 	$(abspath scripts/vast-golden-info.py) \
@@ -157,7 +163,7 @@ push-golden:
 		echo "ERROR: set LAB_VAST_GOLDEN_REF" >&2; exit 2; fi
 	@if [ ! -f "$(LAB_VAST_GOLDEN_IMAGE)" ]; then \
 		echo "ERROR: $(LAB_VAST_GOLDEN_IMAGE) does not exist; run make capture-golden" >&2; exit 2; fi
-	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(LAB_VAST_GOLDEN_REF) \
+	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(_ORAS_AUTH) $(LAB_VAST_GOLDEN_REF) \
 		--artifact-type application/vnd.osac.vast-golden.v1 \
 		$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
 		$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta
