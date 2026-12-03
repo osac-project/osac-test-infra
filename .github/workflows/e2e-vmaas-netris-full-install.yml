@@ -330,7 +330,10 @@ jobs:
     env:
       ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
     outputs:
-      result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
+      result: >-
+        ${{ (steps.test.outcome == 'success'
+            && (inputs.storage-enabled == false || steps.storage_tests.outcome == 'success'))
+           && 'PASSED' || 'FAILED' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -556,14 +559,6 @@ jobs:
             make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
           fi
 
-      - name: Run storage-over-SNAT tests
-        if: inputs.storage-enabled
-        timeout-minutes: 45
-        shell: bash
-        run: |
-          set -a && . infra/netris/.env.infra && set +a
-          make test-vmaas-storage
-
       - name: Run Netris E2E tests
         id: test
         timeout-minutes: ${{ inputs.deploy-suite == 'full' && 180 || 120 }}
@@ -571,6 +566,17 @@ jobs:
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
         run: make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}"
+
+      # After the regular suite: a storage regression must not hide the VMaaS and
+      # billing results. The job result includes this step's outcome.
+      - name: Run storage-over-SNAT tests
+        id: storage_tests
+        if: inputs.storage-enabled
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -a && . infra/netris/.env.infra && set +a
+          make test-vmaas-storage
 
       - name: Gather infra diagnostics
         if: always()

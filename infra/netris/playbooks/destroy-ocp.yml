@@ -93,9 +93,8 @@
     # views, quotas and volumes stay on it, and each new install adds another
     # set. Only runs when the appliance is up; it never touches the lab's own
     # objects.
-    - name: Read the VAST appliance defaults
-      ansible.builtin.include_vars:
-        file: "{{ playbook_dir }}/../roles/lab_vast_storage/defaults/main.yml"
+    - name: Load the VAST appliance defaults
+      ansible.builtin.include_tasks: _vast_storage_defaults.yml
 
     - name: Read the VAST appliance state
       ansible.builtin.command:

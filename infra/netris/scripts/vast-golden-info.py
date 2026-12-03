@@ -86,11 +86,15 @@ def main() -> int:
     captured = meta.get("captured")
     recorded = meta.get("license_expires")
     expiry: dt.date | None = None
-    if domain_running(args.domain):
-        expiry = license_expiry(args.host, args.user, args.password)
-    if expiry is None and recorded and recorded != "unknown":
-        # The appliance is stopped; the capture recorded the licence it inherits.
+    if recorded and recorded != "unknown":
+        # The capture recorded the licence the stored golden inherits. Prefer it:
+        # a live appliance may have been re-licensed (or rebuilt) since, and its
+        # expiry then describes a different image.
         expiry = dt.date.fromisoformat(recorded)
+    elif domain_running(args.domain):
+        # No recorded expiry (an old meta): the running appliance is the only
+        # source, and it is the golden's clone when a deploy cloned it.
+        expiry = license_expiry(args.host, args.user, args.password)
     if expiry is None:
         # The appliance is stopped (the normal state after a capture), so fall
         # back to the capture date: the license started at or before it.

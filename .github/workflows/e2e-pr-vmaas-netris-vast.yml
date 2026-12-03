@@ -69,4 +69,5 @@ jobs:
       test-infra-sha: ${{ inputs.sha }}
       pr-repository: ${{ inputs.repo }}
       pr-sha: ${{ inputs.sha }}
+      pr-number: ${{ inputs.pr-number }}
       fork-pr-author-association: ${{ needs.verify.outputs.fork-association }}

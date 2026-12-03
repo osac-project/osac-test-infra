@@ -8,9 +8,8 @@
   gather_facts: true
   become: true
   tasks:
-    - name: Read the VAST endpoint defaults
-      ansible.builtin.include_vars:
-        file: "{{ playbook_dir }}/../roles/lab_vast_storage/defaults/main.yml"
+    - name: Load the VAST endpoint defaults
+      ansible.builtin.include_tasks: _vast_storage_defaults.yml
 
     - name: Verify the VAST appliance
       block:

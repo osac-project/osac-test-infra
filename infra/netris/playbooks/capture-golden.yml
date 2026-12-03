@@ -9,9 +9,8 @@
   gather_facts: false
   become: true
   tasks:
-    - name: Read the endpoint defaults
-      ansible.builtin.include_vars:
-        file: "{{ playbook_dir }}/../roles/lab_vast_storage/defaults/main.yml"
+    - name: Load the endpoint defaults
+      ansible.builtin.include_tasks: _vast_storage_defaults.yml
 
     - name: Require the golden image to differ from the deploy overlay
       ansible.builtin.assert:

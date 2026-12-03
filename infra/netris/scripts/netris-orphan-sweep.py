@@ -96,12 +96,16 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    # The config file is optional: the inventory documents NETRIS_PASSWORD as its
+    # fallback, so a missing file (or a file without [default]) is not an error.
     config = configparser.ConfigParser()
-    if not config.read(args.config):
-        raise SystemExit(f"Could not read {args.config}")
-    password = config["default"].get("netris_password") or os.environ.get("NETRIS_PASSWORD", "")
+    config.read(args.config)
+    password = ""
+    if config.has_section("default"):
+        password = config["default"].get("netris_password", "")
+    password = password or os.environ.get("NETRIS_PASSWORD", "")
     if not password:
-        raise SystemExit("No netris_password in the config or NETRIS_PASSWORD")
+        raise SystemExit(f"No netris_password in {args.config} or NETRIS_PASSWORD")
 
     client = Client(args.controller_url or netris_controller_url(), password)
 

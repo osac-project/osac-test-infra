@@ -788,7 +788,7 @@ make deploy-osac DEPLOY_SUITE=vmaas \
   EXTRA_VARS="netris_storage_endpoint_enabled=true ..."   # appliance can stay off
 make deploy-storage                   # appliance: clone of the golden, ~6 min
 make verify-storage                   # ONLINE, management DB, NFSv4 export
-make prepare-suite                    # setup-vmaas, then setup-storage (appliance running)
+make prepare-suite DEPLOY_SUITE=vmaas  # setup-vmaas, then setup-storage (appliance running)
 ```
 
 Why that order, and what actually constrains it:

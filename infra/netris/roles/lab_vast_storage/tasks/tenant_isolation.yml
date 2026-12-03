@@ -12,6 +12,16 @@
   changed_when: false
   failed_when: false
 
+- name: Require an active firewall for the data-bridge isolation
+  ansible.builtin.assert:
+    that:
+      - _lab_vast_fw_active.stdout | trim == 'active'
+    fail_msg: >-
+      firewalld is not active on the lab host, so the data-bridge isolation
+      rules cannot be installed and un-NATed tenant traffic could reach the
+      appliance (FR5-02). Start firewalld (systemctl enable --now firewalld)
+      and rerun make deploy-storage.
+
 - name: Restrict the data bridge to the tenant SNAT slice and the OCP node
   when: _lab_vast_fw_active.stdout | trim == 'active'
   ansible.builtin.shell: |

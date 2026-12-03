@@ -46,6 +46,12 @@
       delay: 1
       changed_when: false
 
+    - name: Create the VAST mountpoint
+      ansible.builtin.file:
+        path: "{{ lab_vast_mount }}"
+        state: directory
+        mode: "0755"
+
     - name: Mount the VAST root filesystem
       ansible.builtin.command:
         argv: [mount, "{{ lab_vast_root_partition }}", "{{ lab_vast_mount }}"]
@@ -120,6 +126,15 @@
 - name: Rebuild the VAST initramfs on a one-time IDE boot
   when: not _lab_vast_prepared.stat.exists
   block:
+    # The preparation boot also takes the full appliance memory allocation and
+    # attaches the data NIC, so it needs the same guards and bridge as the real
+    # boot.
+    - name: Require host resources for the VAST preparation boot
+      ansible.builtin.import_tasks: _resource_guards.yml
+
+    - name: Ensure the VAST data bridge exists before the preparation boot
+      ansible.builtin.import_tasks: _data_bridge.yml
+
     - name: Render the IDE preparation domain
       ansible.builtin.template:
         src: domain.xml.j2
@@ -158,6 +173,8 @@
           - ConnectTimeout=10
           - "centos@{{ lab_vast_mgmt_ip }}"
           - sudo dracut --regenerate-all --force
+      # The command line carries the guest password.
+      no_log: true
 
     - name: Shut down the preparation guest
       ansible.builtin.command:
@@ -175,6 +192,34 @@
     - name: Remove the preparation domain definition
       ansible.builtin.command:
         argv: [virsh, undefine, "{{ lab_vast_domain }}"]
+
+    - name: Mark the preparation boot complete
+      ansible.builtin.set_fact:
+        _lab_vast_prep_complete: true
+
+  always:
+    # A failure after startup leaves the guest running without the marker; the
+    # next deploy would then attach the overlay while the guest holds it, which
+    # image locking rejects. Stop it and leave the marker absent so preparation
+    # retries.
+    - name: Stop the preparation guest after a failed preparation
+      when: not (_lab_vast_prep_complete | default(false))
+      ansible.builtin.command:
+        argv: [virsh, destroy, "{{ lab_vast_domain }}"]
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for the preparation guest to stop after a failed preparation
+      when: not (_lab_vast_prep_complete | default(false))
+      ansible.builtin.command:
+        argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+      register: _lab_vast_prep_cleanup_state
+      until: >-
+        _lab_vast_prep_cleanup_state.rc != 0
+        or _lab_vast_prep_cleanup_state.stdout | trim == 'shut off'
+      retries: 30
+      delay: 2
+      changed_when: false
 
 - name: Mark the VAST overlay as prepared
   when: not _lab_vast_prepared.stat.exists
