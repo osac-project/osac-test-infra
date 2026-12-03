@@ -406,7 +406,7 @@ catalog and `all.yml` list different keys.
 | `netris_k8s_manager_suites` | `[vmaas, full]` | `deploy-ocp playbook`, `prep-osac` |
 | `netris_private_allocation_cidr` | `10.0.0.0/8` | `prep-osac` |
 | `netris_extra_excluded_cidrs` | `[]` | `prep-osac` |
-| `netris_storage_endpoint_enabled` | `false` | `prep-osac` (adds the VAST CIDR to `global.networking.excludedIpv4Cidrs`) |
+| `netris_storage_endpoint_enabled` | `false` | `prep-osac`: adds the VAST CIDR to `global.networking.excludedIpv4Cidrs`, sets `operator.vendorControllers.vast`, and enables the `storageFulfillment` instance group with the VIP-pool supernet. Install-time only; `setup-storage` fails when the install lacked it. |
 | `netris_storage_endpoint_cidr` | `192.168.124.0/24` | `prep-osac` |
 | `netris_storage_vast_controller_endpoint` | `vast-csi-controller.osac-csi-backends.svc:50051` | `prep-osac` |
 | `netris_storage_vast_gateway` | `192.168.124.1` | `prep-osac` |
