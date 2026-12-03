@@ -767,8 +767,7 @@ make deploy-osac DEPLOY_SUITE=vmaas \
   EXTRA_VARS="netris_storage_endpoint_enabled=true ..."   # appliance can stay off
 make deploy-storage                   # appliance: clone of the golden, ~6 min
 make verify-storage                   # ONLINE, management DB, NFSv4 export
-make setup-vmaas                      # readiness; also runs setup-storage when the VM runs
-# or, for the whole pipeline: prepare-suite does both
+make prepare-suite                    # setup-vmaas, then setup-storage (appliance running)
 ```
 
 Why that order, and what actually constrains it:
@@ -785,10 +784,15 @@ Why that order, and what actually constrains it:
 - **`verify-storage` before anything consumes the endpoint**, and before
   `capture-golden` (which re-checks green itself).
 - **`setup-storage` runs after OSAC is up**, because it registers the backend
-  and tiers through the private API. `prepare-suite` (and therefore
-  `setup-vmaas`, `setup-full`, …) runs it automatically when the appliance is
-  running, so a `make e2e` flow that has already deployed the storage needs no
-  extra step.
+  and tiers through the private API. `prepare-suite` runs `setup-<suite>` and
+  then `setup-storage` when the appliance is running, so a `make e2e` flow that
+  has already deployed the storage needs no extra step.
+- **Use `prepare-suite`, not `setup-suite`.** The root `make setup-suite` maps
+  to the backend `setup-<DEPLOY_SUITE>` only; it does **not** register the
+  storage backend and tiers. After `make setup-suite` a tenant selecting
+  `vast-nfs` fails with an unknown tier. `make prepare-suite` (or the backend
+  `make setup-vmaas` followed by `make setup-storage`) is the one that leaves
+  the tiers registered.
 - **`make e2e INFRA=netris` does not deploy the storage endpoint.** The root
   pipeline is setup-infra → deploy-infra → deploy-ocp → deploy-osac →
   prepare-suite → run-tests; storage is opt-in. Run `deploy-storage` and
