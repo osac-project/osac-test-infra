@@ -4,7 +4,7 @@ REPORTS_DIR ?= reports
 # defaults to the same name. See infra/netris/targets.md.
 .PHONY: test lint format test-vmaas test-stretched test-caas test-caas-networking \
         test-caas_networking test-maas test-maas-networking test-maas_networking \
-        test-storage test-bmaas test-metering test-references test-full
+        test-storage test-vmaas-storage test-bmaas test-metering test-references test-full
 
 test:
 	mkdir -p $(REPORTS_DIR)
@@ -23,6 +23,16 @@ format:
 # code wins. A billing file this osac checkout does not have is skipped, so this target merges in any order with osac.
 VMAAS_SUITE_DIR = tests/e2e/networking/vmaas
 VMAAS_BILLING_FILES = test_external_ip_billing.py test_external_ip_reattach_billing.py test_nat_gateway_billing.py
+
+# Storage over the tenant SNAT path. Separate from test-vmaas on purpose: the
+# default VMaaS target names its ordered module, so this file never joins it,
+# and a lab without the storage endpoint skips these tests.
+VMAAS_STORAGE_TEST ?= tests/e2e/networking/vmaas/test_vmaas_networking_storage.py
+test-vmaas-storage:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) || exit 2; \
+	uv run pytest $(VMAAS_STORAGE_TEST) -x -n 0 -v --tb=short \
+		--junitxml=$(abspath $(REPORTS_DIR))/vmaas-storage.xml
 
 test-vmaas:
 	@if [ -n "$(TEST)" ]; then echo "ERROR: test-vmaas runs one ordered module; TEST (-k) must not slice it" >&2; exit 2; fi

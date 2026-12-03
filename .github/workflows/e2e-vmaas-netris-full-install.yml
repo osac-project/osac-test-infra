@@ -556,6 +556,14 @@ jobs:
             make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
           fi
 
+      - name: Run storage-over-SNAT tests
+        if: inputs.storage-enabled
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -a && . infra/netris/.env.infra && set +a
+          make test-vmaas-storage
+
       - name: Run Netris E2E tests
         id: test
         timeout-minutes: ${{ inputs.deploy-suite == 'full' && 180 || 120 }}
