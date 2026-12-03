@@ -225,6 +225,8 @@ The PR E2E commands use the same split:
 | `/test stretched-netris` | `full` | `stretched` | `full-ci` | `E2E / Stretched Netris Full Install` |
 | `/test vmaas-netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris VAST Full Install` |
 
+`vmaas-netris-vast` is manual-only in the policy (checkbox or `/test vmaas-netris-vast`) and also runs nightly from `e2e-vmaas-netris-vast-caller.yml`; no pull request runs it automatically.
+
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
 the repository root, use orchestration targets such as `make e2e`,

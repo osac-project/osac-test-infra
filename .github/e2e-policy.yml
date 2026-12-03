@@ -61,7 +61,9 @@ jobs:
     workflow: e2e-pr-vmaas-netris-vast.yml  # a run of its own, started by the decision
     filters: [netris-infra, vast-storage]
     # Opt-in until it has a green run: a netris-infra change still runs the
-    # plain vmaas-netris suite, and this one runs when asked for it.
+    # plain vmaas-netris suite, and this one runs when asked for it. It also has
+    # a nightly caller (e2e-vmaas-netris-vast-caller.yml), which is independent
+    # of pull requests.
     manual_only: true
   e2e-stretched-netris:
     kind: e2e

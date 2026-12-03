@@ -1,0 +1,83 @@
+---
+# Nightly + on-demand run of the VAST variant of the VMaaS Netris suite.
+#
+# It is deliberately not triggered by pull requests: the suite is manual-only in
+# .github/e2e-policy.yml until it has a green run, so `vmaas-netris-vast` is
+# requested with `/test vmaas-netris-vast` or its checkbox, and this caller adds
+# a periodic run so regressions show up without anyone asking. Scheduled runs
+# pull the published golden image instead of building one.
+name: E2E VMaaS Netris VAST Full Install
+run-name: >-
+  ${{ inputs.pr-number != '' && format('E2E Netris VAST Full Install / PR #{0} @ {1}', inputs.pr-number, inputs.pr-sha) ||
+      'E2E Netris VAST Full Install (periodic)' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+on:
+  schedule:
+    # Once a night, offset from the plain vmaas-netris slots (which run ten
+    # times a day) so the two suites do not compete for metal boxes.
+    - cron: "12 6 * * *"
+  workflow_dispatch:
+    inputs:
+      vast-golden-ref:
+        description: "Published VAST golden image to pull"
+        required: false
+        type: string
+        default: ""
+      instance-type:
+        description: "EC2 instance type"
+        required: false
+        type: string
+        default: "c5n.metal"
+      aws-region:
+        description: "AWS region to launch into"
+        required: false
+        type: string
+        default: "us-east-1"
+      osac-repo:
+        description: "OSAC mono-repo to install from (empty uses the default)"
+        required: false
+        type: string
+        default: ""
+      osac-branch:
+        description: "OSAC branch to install (empty uses the default)"
+        required: false
+        type: string
+        default: ""
+      pr-number:
+        description: "PR number to report against (optional)"
+        required: false
+        type: string
+        default: ""
+      pr-sha:
+        description: "PR head commit (optional)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: e2e-vmaas-netris-vast-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-vmaas-netris-full-install.yml
+    with:
+      deploy-suite: vmaas
+      storage-enabled: true
+      vast-golden-ref: ${{ inputs.vast-golden-ref || vars.VAST_GOLDEN_REF || 'quay.io/osac-project/osac-vast-golden:latest' }}
+      instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
+      aws-region: ${{ inputs.aws-region || 'us-east-1' }}
+      osac-repo: ${{ inputs.osac-repo || '' }}
+      osac-branch: ${{ inputs.osac-branch || '' }}
+      test-infra-repository: ${{ github.repository }}
+      test-infra-ref: ${{ github.ref }}
+      test-infra-sha: ${{ github.sha }}
+      pr-number: ${{ inputs.pr-number || '' }}
+      pr-sha: ${{ inputs.pr-sha || '' }}
