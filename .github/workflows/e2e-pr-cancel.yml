@@ -17,10 +17,15 @@ run-name: "Cancel in-progress PR suites · #${{ github.event.pull_request.number
 # on a push -- so the two halves of a suite have to land together.
 #
 # The suite's run and this job must derive the same group from the same event:
-# - the run: `e2e-bmaas-agentless-net-full-install-<head repo>-<pr number>`
+# - the run: `e2e-bmaas-agentless-net-full-install-<head repo>-<pr number>-<commit>`
 #   (e2e-pr-bmaas-agentless-net.yml, from its workflow_dispatch inputs)
-# - here:    paired with `github.event.pull_request.head.repo.full_name` and
-#   `.number`, which are the same head repository and pull request.
+# - here:    `github.event.pull_request.head.repo.full_name`, `.number` and
+#   `.head.sha`, which are the same head repository, pull request and commit.
+#
+# The commit is in the group so a stale "Re-run all jobs" of an older commit
+# cannot cancel the run of the current head: the two commits are in different
+# groups. A push still cancels the previous commit's run, because this job
+# joins the group of the commit that was just pushed.
 on:  # zizmor: ignore[dangerous-triggers] -- no pull request code is checked out; only a concurrency group is joined
   pull_request_target:
     types: [synchronize]
@@ -34,7 +39,7 @@ jobs:
     timeout-minutes: 5
     concurrency:
       # The same group as `concurrency.group` of e2e-pr-bmaas-agentless-net.yml.
-      group: e2e-bmaas-agentless-net-full-install-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}
+      group: e2e-bmaas-agentless-net-full-install-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
       cancel-in-progress: true
     steps:
       - name: Join the suite concurrency group
