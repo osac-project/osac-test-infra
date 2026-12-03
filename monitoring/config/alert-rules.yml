@@ -213,3 +213,63 @@ groups:
         annotations:
           summary: "{{ $labels.unit }} is down on {{ $labels.instance }}"
           description: "The systemd unit {{ $labels.unit }} on {{ $labels.instance }} has been inactive for more than 5 minutes."
+
+  - name: autopilot
+    rules:
+      # The service is not answering at all (the task is being replaced, or the load balancer has no healthy one).
+      - alert: AutopilotDown
+        expr: up{job="autopilot"} == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Autopilot service is not answering"
+          description: "Prometheus has not been able to read /metrics of the Autopilot service for 3 minutes. Webhooks are being refused and the required check stays pending. See the autopilot-trial stack."
+
+      # It answers, and says it is stuck: a look has gone on, or a pull request has waited for a worker, for minutes.
+      - alert: AutopilotUnhealthy
+        expr: autopilot_healthy == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Autopilot service says it is stuck"
+          description: "/healthz of the Autopilot service has been failing for 2 minutes (the load balancer replaces the task). Look at autopilot_oldest_wait_seconds and autopilot_longest_busy_seconds."
+
+      - alert: AutopilotQueueWaiting
+        expr: autopilot_oldest_wait_seconds > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A pull request has waited more than 2 minutes for the Autopilot service"
+          description: "The oldest pull request waiting for a look has waited {{ $value | printf \"%.0f\" }} s."
+
+      # Looks at pull requests that failed: GitHub errors, a bad key, a bug.
+      - alert: AutopilotErrors
+        expr: increase(autopilot_events_total{kind="error"}[15m]) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Autopilot service is failing looks"
+          description: "{{ $value | printf \"%.0f\" }} looks failed in the last 15 minutes. See the log group of the stack."
+
+      # A comment, the history, a flake verdict or a replay failed: the checks still work.
+      - alert: AutopilotViewErrors
+        expr: increase(autopilot_events_total{kind=~"comment-error|history-error|flakes-error|replay-error"}[15m]) >= 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "Something the Autopilot service adds to the checks failed"
+          description: "A comment, the history, a flake verdict or a replay failed in the last 15 minutes ({{ $labels.kind }}). The gate itself is unaffected."
+
+      # GitHub's API budget of the app: the service holds looks back when it runs low.
+      - alert: AutopilotApiBudgetLow
+        expr: autopilot_rate_remaining < 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Autopilot app is low on GitHub API requests"
+          description: "{{ $value | printf \"%.0f\" }} requests are left in the hour for {{ $labels.owner }}; the service looks only at what events ask for until it resets."

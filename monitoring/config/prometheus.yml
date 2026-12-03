@@ -61,6 +61,18 @@ scrape_configs:
         labels:
           instance: central
 
+  # The Autopilot service (osac-ci): the metrics of its health, queue, GitHub API budget and errors. It runs on ECS
+  # behind a load balancer that lets only this host read /metrics (a rule on the source address, 169.63.211.54).
+  - job_name: autopilot
+    scheme: https
+    metrics_path: /metrics
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - autopilot-test.ecoeng-osac-ci.devcluster.openshift.com
+        labels:
+          instance: autopilot
+
   # Prometheus self-monitoring (port 9091; cockpit uses 9090)
   - job_name: prometheus
     static_configs:

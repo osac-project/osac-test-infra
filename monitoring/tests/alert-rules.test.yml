@@ -66,3 +66,94 @@ tests:
       - eval_time: 48m
         alertname: CiObserveGitHubBudgetExhausted
         exp_alerts: []
+  # The Autopilot service: healthy, then not answering, then stuck, with its counters.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="autopilot", instance="autopilot"}'
+        values: '1x10 0x10'
+      - series: 'autopilot_healthy{job="autopilot", instance="autopilot"}'
+        values: '1x30 0x10'
+      - series: 'autopilot_oldest_wait_seconds{job="autopilot", instance="autopilot"}'
+        values: '0x40 300x10'
+      - series: 'autopilot_events_total{job="autopilot", instance="autopilot", kind="error"}'
+        values: '0+1x20 20+20x20'
+      - series: 'autopilot_events_total{job="autopilot", instance="autopilot", kind="comment-error"}'
+        values: '0x20 5x20'
+      - series: 'autopilot_rate_remaining{job="autopilot", instance="autopilot", owner="osac-project"}'
+        values: '5000x20 500x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AutopilotDown
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: AutopilotDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: autopilot
+              instance: autopilot
+            exp_annotations:
+              summary: "The Autopilot service is not answering"
+              description: "Prometheus has not been able to read /metrics of the Autopilot service for 3 minutes. Webhooks are being refused and the required check stays pending. See the autopilot-trial stack."
+      - eval_time: 35m
+        alertname: AutopilotUnhealthy
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: autopilot
+              instance: autopilot
+            exp_annotations:
+              summary: "The Autopilot service says it is stuck"
+              description: "/healthz of the Autopilot service has been failing for 2 minutes (the load balancer replaces the task). Look at autopilot_oldest_wait_seconds and autopilot_longest_busy_seconds."
+      - eval_time: 25m
+        alertname: AutopilotUnhealthy
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: AutopilotQueueWaiting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: autopilot
+              instance: autopilot
+            exp_annotations:
+              summary: "A pull request has waited more than 2 minutes for the Autopilot service"
+              description: "The oldest pull request waiting for a look has waited 300 s."
+      - eval_time: 10m
+        alertname: AutopilotErrors
+        exp_alerts: []
+      - eval_time: 38m
+        alertname: AutopilotErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: autopilot
+              instance: autopilot
+              kind: error
+            exp_annotations:
+              summary: "The Autopilot service is failing looks"
+              description: "300 looks failed in the last 15 minutes. See the log group of the stack."
+      - eval_time: 30m
+        alertname: AutopilotViewErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: autopilot
+              instance: autopilot
+              kind: comment-error
+            exp_annotations:
+              summary: "Something the Autopilot service adds to the checks failed"
+              description: "A comment, the history, a flake verdict or a replay failed in the last 15 minutes (comment-error). The gate itself is unaffected."
+      - eval_time: 10m
+        alertname: AutopilotApiBudgetLow
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: AutopilotApiBudgetLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: autopilot
+              instance: autopilot
+              owner: osac-project
+            exp_annotations:
+              summary: "The Autopilot app is low on GitHub API requests"
+              description: "500 requests are left in the hour for osac-project; the service looks only at what events ask for until it resets."
