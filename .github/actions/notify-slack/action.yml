@@ -81,6 +81,8 @@ runs:
         INPUT_SLACK_BOT_TOKEN: ${{ inputs.slack-bot-token }}
         INPUT_SLACK_CHANNEL_ID: ${{ inputs.slack-channel-id }}
       run: |
+        WORKFLOW_DISPLAY_NAME="${GITHUB_REPOSITORY##*/} / ${INPUT_WORKFLOW_NAME}"
+
         # Set status-specific values
         if [ "$INPUT_STATUS" = "success" ]; then
           ICON=":green_jenkins_circle:"
@@ -101,14 +103,14 @@ runs:
         # found, which made Slack read like the e2e run passed (it often did not).
         # Detail stays in the fields block (*Detail:*) below, same as before.
         if [ "$INPUT_STATUS" = "success" ]; then
-          MESSAGE_TEXT="${ICON} ${INPUT_WORKFLOW_NAME} ${STATUS_TEXT}"
+          MESSAGE_TEXT="${ICON} ${WORKFLOW_DISPLAY_NAME} ${STATUS_TEXT}"
         elif [ "$INPUT_STATUS" = "warning" ]; then
-          MESSAGE_TEXT="${ICON} ${INPUT_WORKFLOW_NAME} ${STATUS_TEXT}"
+          MESSAGE_TEXT="${ICON} ${WORKFLOW_DISPLAY_NAME} ${STATUS_TEXT}"
         else
           if [ -n "$INPUT_FAILED_STEP" ]; then
-            MESSAGE_TEXT="${ICON} ${INPUT_WORKFLOW_NAME} ${STATUS_TEXT} at ${INPUT_FAILED_STEP}"
+            MESSAGE_TEXT="${ICON} ${WORKFLOW_DISPLAY_NAME} ${STATUS_TEXT} at ${INPUT_FAILED_STEP}"
           else
-            MESSAGE_TEXT="${ICON} ${INPUT_WORKFLOW_NAME} ${STATUS_TEXT}"
+            MESSAGE_TEXT="${ICON} ${WORKFLOW_DISPLAY_NAME} ${STATUS_TEXT}"
           fi
         fi
 
