@@ -549,7 +549,8 @@ jobs:
         timeout-minutes: 120
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
-          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+          # The component image overrides from prepare-osac, like the other steps.
+          EXTRA_VARS: ${{ steps.prepare-osac.outputs.extra-vars }}
           STORAGE_ENABLED: ${{ inputs.storage-enabled }}
         run: |
           if [ "${STORAGE_ENABLED}" = "true" ]; then
