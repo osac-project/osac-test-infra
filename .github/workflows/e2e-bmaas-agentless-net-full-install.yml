@@ -338,6 +338,9 @@ jobs:
           workflow-name: "E2E BMaaS Agentless-Net Full Install"
           slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
           slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          # Fallback only: a revoked bot token would otherwise fail the notify
+          # job silently. The mature suites pass the webhook the same way.
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
           workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           branch-name: ${{ github.ref_name }}
           commit-sha: ${{ github.sha }}
