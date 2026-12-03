@@ -96,11 +96,19 @@
       retries: 3
       delay: 30
 
+    # Registered under its own name: a skipped task still registers a value, and
+    # re-registering over `_lab_vast_golden` here made a deploy with an existing
+    # golden look like a missing one (full install instead of a clone).
     - name: Re-stat the pulled golden image
       ansible.builtin.stat:
         path: "{{ lab_vast_golden_image }}"
         get_checksum: false
-      register: _lab_vast_golden
+      register: _lab_vast_golden_pull_stat
+
+- name: Use the pulled golden image as the local one
+  when: _lab_vast_golden_pull_stat.stat is defined
+  ansible.builtin.set_fact:
+    _lab_vast_golden: "{{ _lab_vast_golden_pull_stat }}"
 
 - name: Decide whether this deploy clones the golden image
   ansible.builtin.set_fact:
