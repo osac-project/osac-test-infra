@@ -38,8 +38,11 @@ on:
 permissions: {}
 
 concurrency:
-  # Same PR-scoped group as e2e-pr-cancel.yml. A new commit
-  # cancels this suite. inputs.repo is the pull request head repository.
+  # Pairs with the same group in e2e-pr-cancel.yml, which runs on every push to
+  # a pull request: a new commit cancels the in-progress run of this suite.
+  # (GitHub only cancels within one run; these suites are runs of their own.)
+  # Only Agentless-Net is covered here -- the other PR suites get theirs in a
+  # follow-up pull request. inputs.repo is the pull request head repository.
   group: e2e-bmaas-agentless-net-full-install-${{ inputs.repo }}-${{ inputs.pr-number }}
   cancel-in-progress: true
 

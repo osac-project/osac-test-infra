@@ -8,8 +8,10 @@ permissions:
 
 on:
   schedule:
-    # 01:15 UTC avoids the 00:00 VMaaS and 00:30 BMaaS Netris orchestrator slots.
-    - cron: "15 1 * * *"
+    # 03:15 UTC. The Netris suites run at 00:00 (VMaaS Netris) and 00:30 (BMaaS
+    # Netris), and 01:15 would start inside those long runs. 03:15 leaves that
+    # window clear (and is also clear of the 12:00/12:30 second window).
+    - cron: "15 3 * * *"
   workflow_dispatch:
     inputs:
       pr-number:
