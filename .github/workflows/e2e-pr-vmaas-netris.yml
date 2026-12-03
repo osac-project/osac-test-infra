@@ -30,6 +30,16 @@ on:
         required: false
         type: string
         default: ""
+      storage-enabled:
+        description: Also deploy and verify the lab VAST storage endpoint (pre-merge test hook for vmaas-netris-vast)
+        required: false
+        type: boolean
+        default: false
+      vast-golden-ref:
+        description: Published VAST golden image to pull
+        required: false
+        type: string
+        default: "quay.io/osac-project/osac-vast-golden:latest"
 
 permissions: {}
 
@@ -52,6 +62,8 @@ jobs:
     uses: ./.github/workflows/e2e-vmaas-netris-full-install.yml
     with:
       deploy-suite: vmaas
+      storage-enabled: ${{ inputs.storage-enabled }}
+      vast-golden-ref: ${{ inputs.vast-golden-ref }}
       test-infra-repository: ${{ inputs.repo }}
       test-infra-ref: ${{ inputs.sha }}
       test-infra-sha: ${{ inputs.sha }}

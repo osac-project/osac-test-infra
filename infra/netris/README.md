@@ -223,6 +223,7 @@ The PR E2E commands use the same split:
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
 | `/test stretched-netris` | `full` | `stretched` | `full-ci` | `E2E / Stretched Netris Full Install` |
+| `/test vmaas-netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris VAST Full Install` |
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from

@@ -117,6 +117,7 @@ _FWD_DEPLOY_SUITE   = DEPLOY_SUITE=$(DEPLOY_SUITE)
 
 .PHONY: e2e deploy-suite deploy-setup setup-infra deploy-infra deploy-ocp deploy-osac setup-suite prepare-suite run-tests \
         destroy-ocp destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
+        deploy-storage verify-storage setup-storage \
         _require-backend _validate-backend _validate-suite-contract
 
 _require-backend:
@@ -179,6 +180,15 @@ deploy-ocp: _validate-backend
 
 deploy-osac: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) deploy-osac EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
+
+deploy-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) deploy-storage EXTRA_VARS='$(EXTRA_VARS)'
+
+verify-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) verify-storage EXTRA_VARS='$(EXTRA_VARS)'
+
+setup-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) setup-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
 setup-suite: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) setup-$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
