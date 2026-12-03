@@ -474,7 +474,6 @@ the selected deployment scenario has been prepared.
 |--------|-------------|
 | Root `make destroy-suite DEPLOY_SUITE=<scenario>` | Safely dispatch a deployment-scenario cleanup; rejects `DEPLOY_SUITE=full` because that would destroy the entire lab |
 | `make destroy-full` | Tear down everything: OSAC + OCP artifacts + netris-lab |
-| `make destroy-osac` | Tear down OSAC: helm releases, operators, CRDs, namespaces |
 | `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM; then sweep the OSAC-owned Netris objects and, when the VAST appliance runs, the OSAC-owned VAST objects |
 | `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) |
 | `make destroy-caas` | Delete the named OSAC cluster and retain reusable BMaaS hosts |
@@ -522,9 +521,14 @@ make setup-bmaas
 > set both `osac_branch` and `aap_project_git_branch` to the PR branch.
 
 **Re-deploy OSAC after code changes:**
+There is no OSAC-only teardown: the installer's uninstall leaves the namespace
+Terminating (the operator's finalizers are already gone), so the reset is a
+full OCP one:
+
 ```bash
-make destroy-osac   # tear down OSAC (keeps OCP and lab)
-make deploy-osac    # redeploy
+make destroy-ocp   # reset OCP (also sweeps OSAC-owned Netris/VAST objects)
+make deploy-ocp
+make deploy-osac
 ```
 
 **Re-install OCP (e.g., different version):**
@@ -1106,19 +1110,19 @@ one exists. `DEPLOY_SUITE` supplies the profile default shown in the scenario ta
 
 **Test a feature branch:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac EXTRA_VARS='{"osac_branch": "feature-x"}'
 ```
 
 **Test with image overrides:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac EXTRA_VARS='{"osac_operator_image": "quay.io/osac-project/osac-operator:pr-42", "osac_aap_image": "quay.io/osac-project/osac-aap-ee:pr-99"}'
 ```
 
 **Test BMaaS with custom operator images:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac DEPLOY_SUITE=bmaas \
   EXTRA_VARS="osac_operator_image=quay.io/dmanor/osac-operator:tag bmf_operator_image=quay.io/dmanor/bare-metal-fulfillment-operator:tag"
 ```

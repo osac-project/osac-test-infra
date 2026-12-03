@@ -116,7 +116,7 @@ _FWD_PULL_SECRET    = $(if $(OSAC_PULL_SECRET_PATH),OSAC_PULL_SECRET_PATH=$(OSAC
 _FWD_DEPLOY_SUITE   = DEPLOY_SUITE=$(DEPLOY_SUITE)
 
 .PHONY: e2e deploy-suite deploy-setup setup-infra deploy-infra deploy-ocp deploy-osac setup-suite prepare-suite run-tests \
-        destroy-ocp destroy-osac destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
+        destroy-ocp destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
         redeploy-osac _require-backend _validate-backend _validate-suite-contract
 
 _require-backend:
@@ -198,9 +198,6 @@ run-tests: _validate-backend _validate-suite-contract
 destroy-ocp: _require-backend
 	$(MAKE) -C $(INFRA_DIR) destroy-ocp EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
-destroy-osac: _require-backend
-	$(MAKE) -C $(INFRA_DIR) destroy-osac EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
-
 destroy-infra: _require-backend
 	$(MAKE) -C $(INFRA_DIR) destroy-infra EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
@@ -216,4 +213,3 @@ gather-infra: _require-backend
 gather-suite: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) gather-$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
-redeploy-osac: destroy-osac deploy-osac

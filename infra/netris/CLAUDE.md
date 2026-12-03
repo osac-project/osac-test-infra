@@ -44,7 +44,6 @@ make deploy-caas            # CaaS: create cluster
 make setup-maas             # Prepare BMaaS workers and MaaS prerequisites (three g5 hosts)
 make deploy-maas            # MaaS: create a cluster using two g5 BMaaS workers
 make destroy-full           # Teardown all infrastructure
-make destroy-osac           # Teardown OSAC only
 make destroy-ocp            # Reset OCP for reinstall
 make destroy-infra          # Teardown netris-lab
 make destroy-caas           # Delete the CaaS/MaaS cluster; retain reusable BMaaS hosts

@@ -24,7 +24,6 @@ select a deployment scenario explicitly.
 | `prepare-suite` | Suite-specific setup before pytest; tests create their own tenant prerequisites |
 | `deploy-suite` | Prepare the suite, then create persistent tenants, suite networking, and workloads |
 | `destroy-ocp` | Tear down the OpenShift cluster |
-| `destroy-osac` | Tear down OSAC only |
 | `destroy-suite` | Tear down resources owned by the selected deployment scenario; a backend may reject aggregate scenarios that would destroy shared infrastructure |
 | `destroy-setup` | Remove host-side setup installed by `setup-infra`, or no-op if none is needed |
 | `destroy-infra` | Tear down everything |

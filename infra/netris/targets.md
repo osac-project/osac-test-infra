@@ -178,7 +178,7 @@ The PR E2E commands use the same split:
 | `TEST` | none | pytest `-k` filter for `test-<suite>`; never with `test-vmaas`, an ordered module. |
 | `EXTRA_VARS` | empty | Ansible-backed targets and the `deploy`/redeploy composites. Passes Ansible variables to the playbook(s) used by the target. |
 | `SUITE_STAGE` | `all` | `deploy-suite` stage: `all`, `setup` or `workload`. |
-| `OSAC_NAMESPACE` | `osac-e2e-ci` | `deploy-osac`, `destroy-osac`, and the `.env.infra` connection settings. Passed to Ansible and the OSAC installer. |
+| `OSAC_NAMESPACE` | `osac-e2e-ci` | `deploy-osac` and the `.env.infra` connection settings. Passed to Ansible and the OSAC installer. |
 | `KUBECONFIG` | `/root/.kube/config` | Mapped to Ansible `kubeconfig_path` for every Netris Ansible target, passed to installer and health-check commands, and written to `.env.infra`. |
 | `OSAC_VM_KUBECONFIG` | same as `KUBECONFIG` | Written to `.env.infra` for VMaaS/full deployments; for the other scenarios, the backend records the hub kubeconfig as the VM kubeconfig. |
 | `OSAC_PULL_SECRET_PATH` | `/root/pull-secret` | Remote pull-secret path used by deployment roles and written to `.env.infra`; `deploy-jump` copies the local source file to this path. |
@@ -322,7 +322,6 @@ The playbook shown is the direct backend Makefile entry point.
 | `deploy-maas` | `playbooks/deploy-caas.yml` with `MAAS_EXTRA` | `MAAS_*`, `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; creates the MaaS catalog cluster with two `g5` BareMetalInstanceTypes. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-maas` / `force-destroy-maas` | CaaS destroy playbooks with `MAAS_EXTRA` | MaaS Make variables above plus `EXTRA_VARS`. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-suite` | Backend target; runs `destroy-<DEPLOY_SUITE>` | `DEPLOY_SUITE`, `EXTRA_VARS`; the backend rejects `full` because that scenario shares the whole lab. |
-| `destroy-osac` | OSAC installer uninstall | `DEPLOY_SUITE`, `OSAC_NAMESPACE`, `KUBECONFIG`; removes `.env.infra`. |
 | `destroy-ocp` | `playbooks/destroy-ocp.yml` | `KUBECONFIG`, `EXTRA_VARS`; resets OCP for reinstall. It then runs the Netris orphan sweep and, when the VAST appliance runs, the VAST orphan sweep. It removes the default kubeconfig only when `KUBECONFIG` is `/root/.kube/config`, preserving a custom path supplied by the caller. |
 | `destroy-infra` / `destroy-setup` | `playbooks/destroy-infra.yml` / `destroy-setup.yml` | `EXTRA_VARS`; teardown variables from the matching playbook/role. |
 | `destroy-caas` / `force-destroy-caas` | CaaS destroy playbooks | `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; `destroy-caas` deletes the named OSAC cluster and retains reusable BMaaS hosts, `force-destroy-caas` force-cleans stuck orders, removes worker BMHs, wipes worker VMs, and sweeps Netris orphans. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |

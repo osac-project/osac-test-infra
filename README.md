@@ -88,7 +88,6 @@ validates and runs the selected test target.
 | `destroy-suite` | Ask the backend to safely tear down the selected deployment scenario |
 | `destroy-setup` | Remove host-side setup installed by `setup-infra`, or no-op if none is needed |
 | `destroy-ocp` | Tear down the cluster |
-| `destroy-osac` | Tear down OSAC |
 | `destroy-infra` | Tear down backend infrastructure |
 | `gather-infra` | Collect backend and cluster diagnostics |
 | `gather-suite` | Run `gather-<DEPLOY_SUITE>` |
