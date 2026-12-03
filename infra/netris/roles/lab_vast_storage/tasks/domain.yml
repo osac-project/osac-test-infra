@@ -31,6 +31,18 @@
       (make destroy-storage) before changing its definition, or the new size
       would be silently ignored.
 
+# libvirt refuses to define a domain whose name is already taken by a
+# definition with another UUID (the rendered XML omits it for a base-image
+# deploy, so libvirt would generate a new one). Undefine the stopped domain
+# first; nothing is running and the disk is untouched.
+- name: Undefine the stopped VAST domain before redefining it
+  when:
+    - _lab_vast_domain_state.rc == 0
+    - _lab_vast_domain_state.stdout | trim != 'running'
+  ansible.builtin.command:
+    argv: [virsh, undefine, "{{ lab_vast_domain }}"]
+  changed_when: true
+
 - name: Define the VAST domain when it is not running
   when: _lab_vast_domain_state.stdout | trim != 'running'
   ansible.builtin.command:

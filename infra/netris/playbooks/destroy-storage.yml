@@ -18,7 +18,11 @@
         argv: [virsh, domstate, "{{ lab_vast_domain }}"]
       register: _lab_vast_domain_state
       changed_when: false
-      failed_when: false
+      # Only a missing domain is a no-op. Any other error (for example a failed
+      # libvirt connection) must stop teardown before the overlay is removed.
+      failed_when: >-
+        _lab_vast_domain_state.rc != 0
+        and 'failed to get domain' not in (_lab_vast_domain_state.stderr | default('') | lower)
 
     - name: Stop the VAST domain
       when:

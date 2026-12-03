@@ -48,6 +48,18 @@
 # The data bridge is lab-internal. firewalld's public zone rejects forwarded
 # traffic, and the SNAT side (br-public) is trusted, so the tenant path would be
 # dropped unless this bridge is trusted too.
+# The isolation rules need an active firewall, and the bridge must not be
+# attached to a running appliance, or reachable at all, before they exist.
+- name: Require an active firewall before the data bridge is exposed
+  ansible.builtin.assert:
+    that:
+      - _lab_vast_firewalld.stdout | trim == 'active'
+    fail_msg: >-
+      firewalld is not active on the lab host, so the data-bridge isolation
+      rules cannot be installed (FR5-02: only the tenant SNAT slice and the OCP
+      node may reach the appliance). Start firewalld
+      (systemctl enable --now firewalld) and rerun make deploy-storage.
+
 - name: Trust the VAST data bridge in firewalld
   when: _lab_vast_firewalld.stdout | trim == 'active'
   ansible.posix.firewalld:

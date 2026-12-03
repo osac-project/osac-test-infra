@@ -87,24 +87,29 @@ def main() -> int:
     recorded = meta.get("license_expires")
     expiry: dt.date | None = None
     if recorded and recorded != "unknown":
-        # The capture recorded the licence the stored golden inherits. Prefer it:
-        # a live appliance may have been re-licensed (or rebuilt) since, and its
-        # expiry then describes a different image.
+        # The capture recorded the licence the stored golden inherits. Use only
+        # that: a live appliance may have been re-licensed (or rebuilt) since,
+        # and its expiry then describes a different image.
         expiry = dt.date.fromisoformat(recorded)
-    elif domain_running(args.domain):
-        # No recorded expiry (an old meta): the running appliance is the only
-        # source, and it is the golden's clone when a deploy cloned it.
-        expiry = license_expiry(args.host, args.user, args.password)
     if expiry is None:
-        # The appliance is stopped (the normal state after a capture), so fall
-        # back to the capture date: the license started at or before it.
+        # No recorded expiry (an old meta, or a capture that could not ask the
+        # appliance). The golden cannot be shown to be usable, so treat it as due
+        # for a rebuild: estimate from the capture date, when the licence started
+        # at the latest, and let --min-days decide.
         try:
             captured_date = dt.date.fromisoformat(str(captured)[:10])
         except (TypeError, ValueError):
-            print("license: unknown (appliance stopped and no capture date in the meta)", file=sys.stderr)
-            return 0
+            print(
+                f"ERROR: the golden has no recorded licence expiry and no capture date; rebuild it with "
+                f"`make build-golden`.",
+                file=sys.stderr,
+            )
+            return 1
         expiry = captured_date + dt.timedelta(days=30)
-        print("license: estimated from the capture date (appliance stopped, no recorded expiry)")
+        print(
+            "license: estimated from the capture date (the meta records no expiry); "
+            "the golden is treated as due for a rebuild when the estimate is short"
+        )
     print(f"  license expires: {expiry} ({(expiry - today).days} days left)")
 
     if (expiry - today).days < args.min_days:

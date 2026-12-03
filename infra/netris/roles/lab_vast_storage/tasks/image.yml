@@ -15,6 +15,7 @@
 - name: Stat the VAST golden image
   ansible.builtin.stat:
     path: "{{ lab_vast_golden_image }}"
+    get_checksum: false
   register: _lab_vast_golden
   when: lab_vast_use_golden | bool
 
@@ -53,6 +54,7 @@
     - name: Re-stat the pulled golden image
       ansible.builtin.stat:
         path: "{{ lab_vast_golden_image }}"
+        get_checksum: false
       register: _lab_vast_golden
 
 - name: Decide whether this deploy clones the golden image
@@ -78,6 +80,7 @@
     - name: Require the VAST base image
       ansible.builtin.stat:
         path: "{{ lab_vast_base_image }}"
+        get_checksum: false
       register: _lab_vast_base
 
     - name: Fail when the VAST base image is missing
@@ -164,6 +167,7 @@
 - name: Stat the VAST overlay
   ansible.builtin.stat:
     path: "{{ lab_vast_overlay }}"
+    get_checksum: false
   register: _lab_vast_overlay
 
 - name: Record whether this deploy creates a new overlay

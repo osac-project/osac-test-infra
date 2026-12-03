@@ -20,6 +20,7 @@
     - name: Stat a leftover golden image from an interrupted capture
       ansible.builtin.stat:
         path: "{{ lab_vast_golden_image }}.tmp"
+        get_checksum: false
       register: _golden_tmp
 
     - name: Refuse to capture over an interrupted capture
