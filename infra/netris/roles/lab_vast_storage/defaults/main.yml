@@ -103,5 +103,3 @@ lab_vast_view_path: "/lab-storage"
 # Guard: the SNO must not be starved. The role refuses to boot below this floor
 # instead of OOM-killing the cluster mid-run.
 lab_vast_min_free_mem_mb: 65536
-# BMaaS host that must stay off while VAST runs (the lab's spare worker).
-lab_vast_must_stay_off_domain: "hgx-pod00-su0-h03"

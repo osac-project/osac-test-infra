@@ -39,19 +39,9 @@
     fail_msg: >-
       The VAST appliance would leave {{ _lab_vast_effective_free_mb }} MiB free,
       below the {{ lab_vast_min_free_mem_mb }} MiB floor that keeps the SNO
-      healthy. Stop the spare BMaaS host or lower the appliance memory first.
+      healthy. Stop lab VMs or lower the appliance memory first.
 
-- name: Read the spare host state
-  ansible.builtin.command:
-    argv: [virsh, domstate, "{{ lab_vast_must_stay_off_domain }}"]
-  register: _lab_vast_spare_state
-  changed_when: false
-  failed_when: false
-
-- name: Require the spare host to stay off while VAST runs
-  ansible.builtin.assert:
-    that:
-      - not (_lab_vast_spare_state.rc == 0 and _lab_vast_spare_state.stdout | trim == 'running')
-    fail_msg: >-
-      {{ lab_vast_must_stay_off_domain }} is running; shut it off before
-      deploying the VAST appliance to keep the host inside its memory budget.
+# No per-host rule here: the headroom assertion above already subtracts the
+# appliance's full allocation from what the host has, so it covers every running
+# VM (the SNO, the fabric and any BMaaS worker). A VMaaS lab's h01-h03 hosts are
+# 1 GiB placeholders, and stopping them for the appliance would protect nothing.

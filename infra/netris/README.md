@@ -721,9 +721,9 @@ tenants to the appliance. In short:
    `be2cbdab375760873aa50d2e6a8aca16cf61bc2f4453605b15b4a35ed0186dd7`
    (`qemu-img info` 1 TiB virtual, ~23 GiB on disk). Copy it from a developer
    machine once.
-2. The lab host needs at least `lab_vast_min_free_mem_mb` (64 GiB) free, and the
-   spare BMaaS host `hgx-pod00-su0-h03` must stay shut off; the role refuses to
-   boot otherwise.
+2. The lab host needs at least `lab_vast_min_free_mem_mb` (64 GiB) of headroom
+   after the appliance's own allocation; the role refuses to boot below it. That
+   assertion counts every running VM, so no host has to be shut off first.
 3. The lab OSAC install should already exclude `192.168.124.0/24` from tenant
    networks (`netris_storage_endpoint_enabled=true` before `prep-osac`).
 
