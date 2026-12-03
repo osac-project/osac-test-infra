@@ -41,12 +41,51 @@
           lab_vast_golden_ref is set but oras is not installed. Install it
           (https://oras.land) or place {{ lab_vast_golden_image }} locally.
 
+    - name: Initialize the pull registry config
+      ansible.builtin.set_fact:
+        _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config }}"
+
+    # The published golden is a private artifact. A CI runner has no docker
+    # login, but the CI secrets stage quay credentials into the backend config,
+    # so build oras' registry config from them instead of requiring a login.
+    - name: Build a registry config from the backend quay credentials
+      when:
+        - lab_vast_golden_registry_config | length == 0
+        - quay_username | default('') | length > 0
+        - quay_password | default('') | length > 0
+      block:
+        - name: Create the registry config directory
+          ansible.builtin.file:
+            path: "{{ lab_vast_golden_registry_config_path | dirname }}"
+            state: directory
+            mode: "0700"
+
+        - name: Write the registry config
+          ansible.builtin.copy:
+            dest: "{{ lab_vast_golden_registry_config_path }}"
+            mode: "0600"
+            content: >-
+              {{ {'auths': {'quay.io': {'auth': ((quay_username ~ ':' ~ quay_password) | b64encode)}}} | to_json }}
+          no_log: true
+
+        - name: Use the written registry config for the pull
+          ansible.builtin.set_fact:
+            _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config_path }}"
+
+    - name: Warn when the golden registry has no credentials
+      when: _lab_vast_pull_registry_config | length == 0
+      ansible.builtin.debug:
+        msg: >-
+          No registry credentials for {{ lab_vast_golden_ref }}: the pull runs
+          anonymously. Set quay_username/quay_password in the backend config (or
+          lab_vast_golden_registry_config) when the artifact is private.
+
     - name: Pull the published golden image
       ansible.builtin.command:
         argv: >-
           {{ ['oras', 'pull']
-             + (['--registry-config', lab_vast_golden_registry_config]
-                if lab_vast_golden_registry_config | length > 0 else [])
+             + (['--registry-config', _lab_vast_pull_registry_config]
+                if _lab_vast_pull_registry_config | length > 0 else [])
              + [lab_vast_golden_ref, '-o', lab_vast_image_dir] }}
       register: _lab_vast_golden_pull
       changed_when: true

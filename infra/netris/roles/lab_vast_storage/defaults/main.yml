@@ -36,9 +36,11 @@ lab_vast_golden_compress: false
 # Example: quay.io/<org>/osac-vast-golden:5-4-1-sp3-2026-12
 lab_vast_golden_ref: ""
 # Optional credentials file for the pull (see LAB_VAST_REGISTRY_CONFIG in the
-# backend Makefile). Empty means oras uses its default docker config, which is
-# what a CI runner has after `oras login`.
+# backend Makefile). When empty, the pull authenticates with the backend's
+# quay_username/quay_password (the CI secrets staged into `config`) through a
+# generated docker config, because the published golden is a private artifact.
 lab_vast_golden_registry_config: ""
+lab_vast_golden_registry_config_path: "/root/.config/osac-vast-golden/auth.json"
 # Refuse to build or publish a golden whose appliance license expires sooner
 # than this. The license is a one-month term that starts at install.
 lab_vast_golden_license_min_days: 14

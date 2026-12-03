@@ -470,7 +470,10 @@ make push-golden        # publish the captured qcow2 + .meta as an OCI artifact
   host does not have (podman keeps its login in
   `/run/user/0/containers/auth.json`). Pass `LAB_VAST_REGISTRY_CONFIG` to the
   make targets, and `lab_vast_golden_registry_config` to `deploy-storage` for
-  the pull. A CI runner instead runs `oras login`, so it leaves both empty.
+  the pull. Without either, the pull authenticates with the backend's
+  `quay_username`/`quay_password` (the CI secrets staged into `config`) through
+  a generated config at `lab_vast_golden_registry_config_path`, because the
+  published golden is a private artifact.
 - **`deploy-storage` pulls it when needed**: if `lab_vast_use_golden` is true,
   the local golden is missing and `lab_vast_golden_ref` is set, the role runs
   `oras pull` into the image directory. A fresh host or a CI runner therefore
