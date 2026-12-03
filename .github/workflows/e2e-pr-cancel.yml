@@ -9,12 +9,13 @@ run-name: "Cancel in-progress PR suites · #${{ github.event.pull_request.number
 # concurrency group as the suite's run, so a new commit cancels the in-progress
 # run of that suite.
 #
-# BMaaS Agentless-Net only, for now. The other PR suites (vmaas, caas, bmaas,
-# bmaas-netris, vmaas-netris, stretched-netris) get the same treatment in a
-# follow-up pull request: adding a group here without the matching
-# `concurrency:` block in the suite's run would cancel nothing, and adding a
-# `concurrency:` block to a suite without a group here would still not cancel
-# on a push -- so the two halves of a suite have to land together.
+# Every PR suite is covered: bmaas-agentless-net (added with the suite in
+# PR-892) and, in this follow-up that Dan Manor asked for so the behaviour is
+# the same on every suite, vmaas, caas, bmaas, bmaas-netris, vmaas-netris and
+# stretched-netris. Each suite needs both halves, and they belong together: a
+# group here without the matching `concurrency:` block in the suite's run
+# cancels nothing, and a block in the run without a group here still does not
+# cancel on a push.
 #
 # The suite's run and this job must derive the same group from the same event:
 # - the run: `e2e-bmaas-agentless-net-full-install-<head repo>-<pr number>-<commit>`
@@ -44,3 +45,147 @@ jobs:
     steps:
       - name: Join the suite concurrency group
         run: echo "A new commit cancels the in-progress BMaaS Agentless-Net suite."
+
+  # Cancels the in-progress VMaaS run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-vmaas.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-vmaas-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-vmaas:
+    name: Cancel the in-progress VMaaS suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-vmaas-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress VMaaS suite."
+
+  # Cancels the in-progress CaaS run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-caas.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-caas-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-caas:
+    name: Cancel the in-progress CaaS suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-caas-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress CaaS suite."
+
+  # Cancels the in-progress BMaaS run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-bmaas.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-bmaas-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-bmaas:
+    name: Cancel the in-progress BMaaS suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-bmaas-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress BMaaS suite."
+
+  # Cancels the in-progress BMaaS Netris run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-bmaas-netris.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-bmaas-netris-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-bmaas-netris:
+    name: Cancel the in-progress BMaaS Netris suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-bmaas-netris-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress BMaaS Netris suite."
+
+  # Cancels the in-progress VMaaS Netris run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-vmaas-netris.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-vmaas-netris-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-vmaas-netris:
+    name: Cancel the in-progress VMaaS Netris suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-vmaas-netris-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress VMaaS Netris suite."
+
+  # Cancels the in-progress Stretched Netris run of the previous commit when a new one
+  # is pushed to the pull request. The run itself cannot do this: it is a run
+  # of its own and GitHub only cancels inside one run. This job joins the very
+  # group e2e-pr-stretched-netris.yml declares, so a newer push supersedes the older run.
+  #
+  # The group ends with the commit,
+  # `e2e-pr-stretched-netris-<head repo>-<pr number>-<commit>`, so the runs of two
+  # commits never share one: a stale "Re-run all jobs" of an older commit is in
+  # another group and cannot cancel the current head's run. `.head.sha` is the
+  # commit being pushed (the run's `sha`), and `.head.repo.full_name`/`.number`
+  # are the run's `repo`/`pr-number`, so both sides build one string.
+  # `cancel-in-progress: true` makes the overlap cancel rather than wait.
+  # It runs no code from the pull request: this job only joins a group.
+  cancel-stretched-netris:
+    name: Cancel the in-progress Stretched Netris suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-pr-stretched-netris-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Join the suite concurrency group
+        run: echo "A new commit cancels the in-progress Stretched Netris suite."
