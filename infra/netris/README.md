@@ -943,6 +943,10 @@ host keys, DB) — intended for one sequential lab VM.
   `deploy-storage` pulls the published ref when the local golden is missing.
   See [`vast-storage.md`](vast-storage.md#golden-image-freshness-a-periodic-rebuild-is-required).
 
+  Registry credentials: oras reads `~/.docker/config.json`; on this lab pass
+  `LAB_VAST_REGISTRY_CONFIG=/run/user/0/containers/auth.json` (podman's login)
+  to `push-golden`/`build-golden`, and `lab_vast_golden_registry_config` to
+  `deploy-storage` for the pull.
 ### Browser access
 
 The VAST UI is published on the lab host like the OCP ingress (`:9444`) and the

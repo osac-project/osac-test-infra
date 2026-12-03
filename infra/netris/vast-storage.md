@@ -466,6 +466,11 @@ make push-golden        # publish the captured qcow2 + .meta as an OCI artifact
   re-activates the one-month trial), verifies, captures and pushes.
 - **`push-golden`** writes `vast_5_4-golden.qcow2` and its `.meta` as an OCI
   artifact with `oras` (`application/vnd.osac.vast-golden.v1`).
+- **Registry credentials**: `oras` reads `~/.docker/config.json`, which a lab
+  host does not have (podman keeps its login in
+  `/run/user/0/containers/auth.json`). Pass `LAB_VAST_REGISTRY_CONFIG` to the
+  make targets, and `lab_vast_golden_registry_config` to `deploy-storage` for
+  the pull. A CI runner instead runs `oras login`, so it leaves both empty.
 - **`deploy-storage` pulls it when needed**: if `lab_vast_use_golden` is true,
   the local golden is missing and `lab_vast_golden_ref` is set, the role runs
   `oras pull` into the image directory. A fresh host or a CI runner therefore
