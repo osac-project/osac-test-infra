@@ -287,15 +287,6 @@ deploy-caas:
 	  -e 'osac_test_tenant_name=$(OSAC_TEST_TENANT_NAME)' \
 	  $(ANSIBLE_EXTRA)
 
-destroy-osac:
-	@echo "=== Tearing down OSAC ==="
-	cd /opt/osac/osac-installer && KUBECONFIG=$(KUBECONFIG_ABS) make uninstall \
-		PLATFORM=openshift \
-		PROFILE=$(OSAC_PROFILE) \
-		NS=$(OSAC_NAMESPACE) 2>/dev/null || true
-	rm -rf /opt/osac
-	@rm -f $(ENV_INFRA)
-
 destroy-ocp:
 	ansible-playbook playbooks/destroy-ocp.yml $(OCP_ANSIBLE_EXTRA)
 	@rm -f .evpn-values.yaml
@@ -499,7 +490,7 @@ health-check:
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
-        destroy-osac destroy-ocp destroy-infra destroy-setup destroy-full destroy-suite \
+        destroy-ocp destroy-infra destroy-setup destroy-full destroy-suite \
         destroy-caas force-destroy-caas \
         setup-maas deploy-maas destroy-maas force-destroy-maas \
         gather-infra gather-mgmt-cluster gather-caas \

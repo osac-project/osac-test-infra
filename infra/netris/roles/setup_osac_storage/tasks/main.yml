@@ -44,8 +44,8 @@
       netris_storage_endpoint_enabled=true: configmap/storage-operations-ig is
       missing, so tenant onboarding cannot create VIP pools and a standalone
       Volume has no vendor controller. Reinstall OSAC with
-      EXTRA_VARS='netris_storage_endpoint_enabled=true' (destroy-osac leaves the
-      namespace stuck, so reset with destroy-ocp + deploy-ocp).
+      EXTRA_VARS='netris_storage_endpoint_enabled=true'. There is no OSAC-only
+      teardown, so reset with destroy-ocp + deploy-ocp first.
 
 - name: Get the fulfillment internal API host
   ansible.builtin.command:
