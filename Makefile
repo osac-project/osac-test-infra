@@ -117,7 +117,7 @@ _FWD_DEPLOY_SUITE   = DEPLOY_SUITE=$(DEPLOY_SUITE)
 
 .PHONY: e2e deploy-suite deploy-setup setup-infra deploy-infra deploy-ocp deploy-osac setup-suite prepare-suite run-tests \
         destroy-ocp destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
-        redeploy-osac _require-backend _validate-backend _validate-suite-contract
+        _require-backend _validate-backend _validate-suite-contract
 
 _require-backend:
 	@if [ -z "$(INFRA)" ]; then \
