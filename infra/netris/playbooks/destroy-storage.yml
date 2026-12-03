@@ -14,13 +14,17 @@
     - name: Stop the VAST domain
       ansible.builtin.command:
         argv: [virsh, destroy, "{{ lab_vast_domain }}"]
-      changed_when: true
+      register: _lab_vast_domain_stop
+      # Absent domain exits non-zero: report it as unchanged, not failed, so a
+      # second destroy is a no-op.
+      changed_when: _lab_vast_domain_stop.rc == 0
       failed_when: false
 
     - name: Undefine the VAST domain
       ansible.builtin.command:
         argv: [virsh, undefine, "{{ lab_vast_domain }}"]
-      changed_when: true
+      register: _lab_vast_domain_undefine
+      changed_when: _lab_vast_domain_undefine.rc == 0
       failed_when: false
 
     - name: Remove the VAST overlay
@@ -72,6 +76,18 @@
       when: _lab_vast_ui_unit.changed
       ansible.builtin.systemd:
         daemon_reload: true
+
+    # Stopping a unit records a failure when the process exits on the signal;
+    # clear that state so a re-run starts from a clean slate.
+    - name: Clear the removed units' failed state
+      ansible.builtin.command:
+        argv: [systemctl, reset-failed, "{{ item }}"]
+      loop:
+        - vast-ui-forward.service
+        - osac-vast-vip-routes.service
+        - osac-vast-vip-routes.timer
+      changed_when: false
+      failed_when: false
 
     - name: Read the firewalld state
       ansible.builtin.command: systemctl is-active firewalld

@@ -478,7 +478,7 @@ the selected deployment scenario has been prepared.
 | Root `make destroy-suite DEPLOY_SUITE=<scenario>` | Safely dispatch a deployment-scenario cleanup; rejects `DEPLOY_SUITE=full` because that would destroy the entire lab |
 | `make destroy-full` | Tear down everything: OSAC + OCP artifacts + netris-lab |
 | `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM; then sweep the OSAC-owned Netris objects and, when the VAST appliance runs, the OSAC-owned VAST objects |
-| `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) |
+| `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) and the lab storage endpoint (VAST domain, `br-vast`, forward units and host firewall/VIP-route state); base and golden images stay |
 | `make destroy-caas` | Delete the named OSAC cluster and retain reusable BMaaS hosts |
 | `make force-destroy-caas` | Force-clean stuck orders, remove worker BMHs, wipe worker VMs, and sweep Netris orphans |
 | `make destroy-maas` | destroy-caas with MaaS cluster/host-type overrides |
@@ -733,7 +733,7 @@ tenants to the appliance. In short:
 |---|---|
 | `make deploy-storage` | Full appliance deploy, or a clone when a golden image exists |
 | `make verify-storage` | Cluster ONLINE, management DB ready, client observation active, NFSv4 lab-tenant export |
-| `make destroy-storage` | Revert `deploy-storage`: undefine the domain, remove the deploy overlay and marker, the UI forward unit and port, `br-vast` and its trusted-zone entry, and the `OSAC_STORAGE_*` lines in `.env.infra` (base and golden stay). `destroy-full` runs it first |
+| `make destroy-storage` | Revert `deploy-storage`: undefine the domain, remove the deploy overlay and marker, the UI forward unit and port, `br-vast` and its trusted-zone entry, and the `OSAC_STORAGE_*` lines in `.env.infra` (base and golden stay). `destroy-full` and `destroy-infra` run it first |
 | `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
 | `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
 | `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
