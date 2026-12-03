@@ -127,7 +127,7 @@ case "${CLUSTER_TOPOLOGY}" in
     NUM_MASTERS=1
     MASTER_MEMORY=65536
     MASTER_CPU=16
-    MASTER_DISK=100000000000
+    MASTER_DISK=150000000000
     MASTER_DISK_COUNT=2
     ;;
   mno)
@@ -986,8 +986,8 @@ if [[ "${CLUSTER_TOPOLOGY}" == "sno" ]]; then
       exit 1
     fi
     size=$(qemu-img info --force-share --output=json "${disk}" | jq -r '."virtual-size"')
-    if [[ "${size}" != 100000000000 ]]; then
-      echo "::error::SNO source disk ${target} is ${size} bytes; expected 100000000000."
+    if [[ "${size}" != "${MASTER_DISK}" ]]; then
+      echo "::error::SNO source disk ${target} is ${size} bytes; expected ${MASTER_DISK}."
       exit 1
     fi
   done
