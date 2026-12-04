@@ -53,10 +53,19 @@ test-storage:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/storage/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/storage.xml
 
-# -n 0 keeps the BMH-consuming networking tests serial.
+# -n 0 keeps the BMH-consuming tests serial. Two runs, each with -x: the Netris
+# networking module, then the standard BMaaS sanity suite. The second starts even
+# when the first failed, so one cohort's failure cannot hide the other's; a failure
+# of either fails the target, and the networking exit code wins.
 test-bmaas:
 	mkdir -p $(REPORTS_DIR)
-	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/networking/bmaas/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-networking.xml
+	cd $(OSAC_MONO_DIR) || exit 2; \
+	networking=0; sanity=0; \
+	uv run pytest tests/e2e/networking/bmaas/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-networking.xml || networking=$$?; \
+	uv run pytest tests/e2e/bmaas/sanity/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-sanity.xml || sanity=$$?; \
+	echo "test-bmaas: networking exit $$networking, sanity exit $$sanity"; \
+	if [ "$$networking" -ne 0 ]; then exit "$$networking"; fi; \
+	exit "$$sanity"
 
 OSAC_MONO_DIR ?= /opt/osac
 

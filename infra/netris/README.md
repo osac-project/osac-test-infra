@@ -206,7 +206,7 @@ The test-suite targets are:
 | `caas` | `test-caas` | `tests/e2e/caas/` |
 | `maas` | `test-maas` | Dedicated OSAC path, when it exists |
 | `vmaas` | `test-vmaas` | `tests/e2e/networking/vmaas/test_vmaas_networking.py`, then its billing files |
-| `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/` |
+| `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/`, then `tests/e2e/bmaas/sanity/` |
 | `full` | `test-full` | `tests/e2e/` minus `networking/vmaas` and `networking/bmaas`, serial |
 | `stretched` | `test-stretched` | `tests/e2e/networking/stretched/` |
 
@@ -425,7 +425,7 @@ The focused BMaaS Netris networking invocation is:
 
 `make e2e INFRA=netris DEPLOY_SUITE=bmaas EXTRA_VARS="$IMG"`
 
-`DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory. The standard BMaaS suite does not select that directory. It is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
+`DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory, then the standard `tests/e2e/bmaas/sanity/` suite. The networking directory is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
 
 The stretched VMaaS↔BMaaS Netris invocation is:
 

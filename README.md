@@ -106,7 +106,7 @@ The test targets run pytest from the OSAC mono-repo checkout. Set
 |---|---|---|
 | `test-caas` | `tests/e2e/caas/` | CaaS E2E tests |
 | `test-vmaas` | `tests/e2e/networking/vmaas/` | VMaaS networking tests; one ordered module, then the billing files, never filtered with `TEST` |
-| `test-bmaas` | `tests/e2e/networking/bmaas/` | BMaaS networking tests |
+| `test-bmaas` | `tests/e2e/networking/bmaas/`, then `tests/e2e/bmaas/sanity/` | BMaaS networking tests, then the standard BMaaS sanity suite; either failing fails the target |
 | `test-stretched` | `tests/e2e/networking/stretched/` | Stretched networking tests |
 | `test-full` | `tests/e2e/` | Serial run of the full profile; ignores `networking/vmaas` and `networking/bmaas` and filters the external-IP cases |
 | `test-maas` | Dedicated OSAC path, when it exists | MaaS tests; fails when the path is absent |
