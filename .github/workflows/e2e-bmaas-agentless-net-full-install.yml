@@ -434,26 +434,6 @@ jobs:
             exit 1
           fi
 
-      # QEMU runs as its own unprivileged user on this kind of host, and the
-      # virtual BMH VMs use seclabel type='none' (OSAC-1825), so they do not
-      # chown their disks. A fresh snapshot leaves the disk directory owned by
-      # root, which the next stage's VM start cannot open. Give the directory
-      # to the qemu user and label it as an image directory, so the virtual BMH
-      # step starts cleanly. This is a no-op when the files are already right.
-      - name: Make the BMH disk directory usable by QEMU
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo mkdir -p /tmp/virtual-bmh-disks-agentless-lab-mgmt
-          sudo chown qemu:qemu /tmp/virtual-bmh-disks-agentless-lab-mgmt
-          sudo chmod 0755 /tmp/virtual-bmh-disks-agentless-lab-mgmt
-          # virt_image_t is the label QEMU is allowed to write; /tmp defaults
-          # to a different one.
-          if command -v chcon >/dev/null 2>&1; then
-            sudo chcon -t virt_image_t /tmp/virtual-bmh-disks-agentless-lab-mgmt || true
-          fi
-
       # Fails the run if the lab is not actually up, so the BMI step (next
       # PR) starts from something this job already proved. Nothing is created
       # on the cluster here.
