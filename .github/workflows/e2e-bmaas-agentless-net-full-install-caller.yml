@@ -47,16 +47,22 @@ on:
         default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
 
 concurrency:
-  # A run is grouped by the commit it tests, so two commits never share a
-  # group: a re-run of an older commit cannot cancel the current head's run
-  # (that re-run is refused by `verify` anyway, and must not take the head
-  # down with it). A new commit for the same pull request still cancels the
-  # previous one, because a newer push and its re-run share the new commit's
-  # group.
-  # Nightly and manual runs test no pull request: each gets its own group from
-  # the run id, so they are never cancelled by anything.
-  group: e2e-bmaas-agentless-net-full-install-${{ inputs.pr-repository || github.repository }}-${{ inputs.pr-number || github.run_id }}-${{ inputs.pr-number != '' && inputs.pr-sha || '' }}
-  cancel-in-progress: ${{ inputs.pr-number != '' }}
+  # Every run of this workflow gets a group of its own, from the run id.
+  #
+  # This workflow starts runs by hand (nightly, or to debug a pull request)
+  # and must never cancel anything else. In particular it must not cancel the
+  # series of runs that serves the pull request: those are started by the
+  # decision in `e2e-pr-bmaas-agentless-net.yml`, and osac-ci finds them by
+  # their run name (`E2E suite · bmaas-agentless-net · #<pr> · <commit>`).
+  # A run of this workflow has a different name, so osac-ci does not track it;
+  # if it shared a group with a tracked run it could cancel that run and leave
+  # the suite's check line without a result.
+  #
+  # Cancelling the superseded run when a pull request gets a new commit is
+  # osac-ci's job: it finds older suite runs by their run name and cancels
+  # them. Nothing here needs to.
+  group: e2e-bmaas-agentless-net-full-install-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
 
 jobs:
   verify:
