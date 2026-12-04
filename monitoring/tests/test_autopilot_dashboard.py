@@ -48,6 +48,13 @@ KINDS = {
 }
 
 
+COST_PANELS = {"Estimated per month", "Estimated per day", "Estimated cost per month, by item"}
+# the whole expression, nothing before or after it: a number, the month over 30.4 days, or a number with its item name
+COST_QUERY = re.compile(
+    r'vector\([0-9.]+( / 30\.4)?\)|label_replace\(vector\((?P<amount>[0-9.]+)\), "item", "[^"]+", "", ""\)'
+)
+
+
 def panels() -> list[dict]:
     return [p for p in DASHBOARD["panels"] if p["type"] != "row"]
 
@@ -94,7 +101,10 @@ def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
 def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None:
     for title, expr in queries():
         names = set(re.findall(r"\b(autopilot_[a-z_]+|up)\b", expr))
-        assert names or "vector(" in expr, title  # a query reads a metric, or is a stated estimate (the cost row)
+        if title in COST_PANELS:  # only the cost row may read no metric: it is a stated estimate, of this exact shape
+            assert not names and COST_QUERY.fullmatch(expr), f"{title}: {expr}"
+            continue
+        assert names, f"{title} reads no metric of the service"
         assert names <= METRICS, f"{title}: {names - METRICS}"
         for matcher in re.findall(r'kind=~?"([^"]+)"', expr):
             assert set(matcher.split("|")) <= KINDS, f"{title}: {set(matcher.split('|')) - KINDS}"
@@ -168,7 +178,9 @@ def test_the_cost_row_is_a_stated_estimate_and_its_items_add_up_to_the_total() -
     assert "estimate" in month["description"].lower() and "Cost Explorer" in month["description"], "not a bill"
     total = float(re.fullmatch(r"vector\(([0-9.]+)\)", month["targets"][0]["expr"]).group(1))  # type: ignore[union-attr]
     items = by_title["Estimated cost per month, by item"]["targets"]
-    values = [float(re.match(r"label_replace\(vector\(([0-9.]+)\)", t["expr"]).group(1)) for t in items]  # type: ignore[union-attr]
+    matched = [COST_QUERY.fullmatch(t["expr"]) for t in items]
+    assert len(items) == 7 and all(m and m["amount"] for m in matched), "seven items, each exactly an item expression"
+    values = [float(m["amount"]) for m in matched if m]
     assert abs(sum(values) - total) < 0.06, f"the items add up to {sum(values)}, the total says {total}"
     day = by_title["Estimated per day"]["targets"][0]["expr"]
     assert f"vector({total:g} / 30.4)" == day, "the day is the month over 30.4 days"
