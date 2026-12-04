@@ -389,9 +389,9 @@ jobs:
             exit 1
           fi
 
-      # The lab is up. Fail here if it is not, so this PR proves the deploy
-      # and the BMaaS flow (next PR) starts from a lab the job already
-      # confirmed. Nothing is created on the cluster yet.
+      # The lab is up. Fail here if it is not, so the BMaaS flow (next PR)
+      # starts from a lab the job already confirmed. Nothing is created on the
+      # cluster yet.
       - name: Confirm the lab is up
         timeout-minutes: 10
         shell: bash
@@ -408,12 +408,16 @@ jobs:
           export KUBECONFIG
           echo "--- OSAC pods in ${OSAC_NAMESPACE} ---"
           oc get pods -n "$OSAC_NAMESPACE" --no-headers | awk '{print $3}' | sort | uniq -c
-          # The deploy waits for these two before it returns; this checks they
+          # deploy-osac waits for these two before it returns; this checks they
           # still are.
           oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" \
             --for=condition=Available --timeout=120s
           oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
             --for=condition=Available --timeout=120s
+          # This is the CaaS/agentless install, so only what deploy-osac waits
+          # for is checked. A bare-metal fulfillment (bmf) deployment is not
+          # guaranteed on this values set; the BMaaS profile and its bmf check
+          # come with the BMI step added next.
           echo "--- fabric containers ---"
           docker ps --format '{{.Names}}' | grep '^clab-agentless-net-lab-' | sort
           echo "Lab deployed; no BMI was created."
