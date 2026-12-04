@@ -45,6 +45,14 @@ on:
         description: "Semicolon-separated commands to verify on the box before JIT registration."
         required: false
         default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
+      osac-repository:
+        description: "osac mono-repo to install (owner/name; empty means upstream osac-project/osac)"
+        required: false
+        default: ""
+      osac-ref:
+        description: "Branch, tag, or commit of the osac mono-repo to install (empty means main)"
+        required: false
+        default: ""
 
 concurrency:
   # Every run of this workflow gets a group of its own, from the run id.
@@ -85,6 +93,8 @@ jobs:
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}
+      osac-repository: ${{ inputs.osac-repository || 'osac-project/osac' }}
+      osac-ref: ${{ inputs.osac-ref || '' }}
       test-infra-repository: ${{ inputs.pr-repository || github.repository }}
       test-infra-ref: ${{ inputs.pr-ref || github.ref }}
       test-infra-sha: ${{ inputs.pr-sha || github.sha }}

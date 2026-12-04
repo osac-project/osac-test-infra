@@ -13,7 +13,12 @@ Runs:
   is not selected automatically and does not join the required `E2E` total.
 
 What the suite runs today: it provisions an ephemeral EC2 runner, stages the
-lab secrets on it, checks that the runner and the secrets are usable, and tears
-the runner down. It does not deploy SNO, OSAC or the containerlab fabric, and
-does not create a BMI; those steps are added on top, and this file grows with
-them.
+lab secrets on it, deploys the lab in this order -- `setup-infra`,
+`deploy-ocp` (SNO from the cached snapshot), `deploy-osac` (OSAC with
+`values-overlay.yaml`), `deploy-fabric` (containerlab topology and switches) --
+confirms from that box that OSAC and the fabric are up, and tears the runner
+down. Each stage is its own step with its own time limit, and its output is
+kept, so a failed run shows which stage stopped it and why.
+
+It creates no BMI and runs no BMaaS test yet. Those steps are added on top,
+and this file grows with them.
