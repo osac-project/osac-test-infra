@@ -62,6 +62,7 @@ def test_known_dashboards_are_in_the_expected_folder() -> None:
         "workflow-jobs.json",
         "workflow-metrics.json",
         "ci-health.json",
+        "autopilot.json",  # Autopilot service
     }
     expected = {**{name: "ci-observe" for name in ci_observe}, **{name: "CI Fleet" for name in ci_fleet}}
     for name, folder in expected.items():

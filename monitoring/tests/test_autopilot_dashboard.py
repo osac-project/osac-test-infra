@@ -1,0 +1,160 @@
+"""Structural tests for the Autopilot Service dashboard.
+
+`autopilot.json` shows the health, the work and the room of the Autopilot service (osac-ci) from the metrics it exposes
+at /metrics. Every query is checked against the metric names and the event kinds the service really has, so a rename in
+the service fails here and not on a blank panel; the layout is checked so that no panel hides another.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+DASHBOARDS_DIR = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards"
+DASHBOARD = json.loads((DASHBOARDS_DIR / "autopilot.json").read_text())
+PROMETHEUS = {"type": "prometheus", "uid": "prometheus"}
+
+# What the service exposes (osac-ci, service/server.py `metrics`) and the kinds it counts in autopilot_events_total.
+METRICS = {
+    "autopilot_healthy",
+    "autopilot_pending",
+    "autopilot_oldest_wait_seconds",
+    "autopilot_longest_busy_seconds",
+    "autopilot_last_sweep_age_seconds",
+    "autopilot_github_requests_total",
+    "autopilot_events_total",
+    "autopilot_rate_remaining",
+    "autopilot_merges_total",
+    "autopilot_forced_merges_total",
+    "up",
+}
+KINDS = {
+    "applied",
+    "plan",
+    "entry-applied",
+    "entry-plan",
+    "queued",
+    "ignored",
+    "duplicate",
+    "refused",
+    "held",
+    "error",
+    "comment-error",
+    "history-error",
+    "flakes-error",
+    "replay-error",
+}
+
+
+def panels() -> list[dict]:
+    return [p for p in DASHBOARD["panels"] if p["type"] != "row"]
+
+
+def queries() -> list[tuple[str, str]]:
+    return [(p["title"], t["expr"]) for p in panels() for t in p.get("targets", [])]
+
+
+def covers(a: dict, b: dict) -> bool:
+    return (
+        a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+    )
+
+
+def test_the_dashboard_is_in_the_ci_fleet_folder_and_has_a_stable_identity() -> None:
+    name = "autopilot.json"
+    assert not name.startswith("ci-observe-"), "ci-observe-* is copied to another folder"
+    assert (DASHBOARDS_DIR / name).exists()
+    assert DASHBOARD["uid"] == "osac-autopilot" and DASHBOARD["title"] == "CI Fleet — Autopilot Service"
+    assert {"osac", "ci", "autopilot"} <= set(DASHBOARD["tags"])
+    assert DASHBOARD["schemaVersion"] == 39 and DASHBOARD["refresh"] == "30s"
+
+
+def test_every_panel_reads_the_prometheus_data_source_and_has_a_description() -> None:
+    for panel in panels():
+        if panel["type"] == "text":
+            continue  # the runbook reads nothing
+        assert panel["datasource"] == PROMETHEUS, panel["title"]
+        assert panel.get("description"), f"{panel['title']} says what it shows"
+        for target in panel["targets"]:
+            assert target["datasource"] == PROMETHEUS
+
+
+def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
+    ids = [p["id"] for p in DASHBOARD["panels"]]
+    assert len(ids) == len(set(ids))
+    boxes = [(p["gridPos"], p["title"]) for p in panels()]
+    for i, (a, title_a) in enumerate(boxes):
+        assert a["x"] + a["w"] <= 24, title_a
+        for b, title_b in boxes[i + 1 :]:
+            assert not covers(a, b), f"{title_a} covers {title_b}"
+
+
+def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None:
+    for title, expr in queries():
+        names = set(re.findall(r"\b(autopilot_[a-z_]+|up)\b", expr))
+        assert names, title
+        assert names <= METRICS, f"{title}: {names - METRICS}"
+        for matcher in re.findall(r'kind=~?"([^"]+)"', expr):
+            assert set(matcher.split("|")) <= KINDS, f"{title}: {set(matcher.split('|')) - KINDS}"
+
+
+def test_the_questions_asked_first_are_answered_by_words_and_by_colour() -> None:
+    top = {p["title"]: p for p in panels() if p["gridPos"]["y"] == 1}
+    assert list(top)[:2] == ["Service", "Health"], "is it up and is it well come first"
+    for title, up_word, down_word in (("Service", "Up", "Down"), ("Health", "Healthy", "Stuck")):
+        mapping = top[title]["fieldConfig"]["defaults"]["mappings"][0]["options"]
+        assert (mapping["1"]["text"], mapping["0"]["text"]) == (up_word, down_word), (
+            "state is a word, not only a colour"
+        )
+    for title in ("Longest wait", "Longest look", "Last sweep", "API requests left", "Failed looks (1 h)"):
+        steps = top[title]["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        assert len(steps) >= 2, f"{title} turns colour when it matters"
+
+
+def test_headline_stats_read_now_and_show_no_data_when_the_service_is_gone() -> None:
+    """A stat over the range would keep showing the last value from before an outage."""
+    top = [p for p in panels() if p["type"] == "stat"]
+    assert len(top) == 8
+    for panel in top:
+        assert all(t.get("instant") for t in panel["targets"]), f"{panel['title']} must use an instant query"
+
+
+def test_the_restart_panel_does_not_claim_more_than_a_counter_reset_shows() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    assert "Restarts (24 h)" not in by_title
+    panel = by_title["Counter resets (24 h)"]
+    assert "missed" in panel["description"], "say that a restart can go unseen"
+
+
+def test_the_merges_row_shows_how_pull_requests_were_merged_and_who_forced_one() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    merges = by_title["Merges per day, by how they were merged"]
+    assert "autopilot_merges_total" in merges["targets"][0]["expr"] and "verdict" in merges["targets"][0]["expr"]
+    colours = {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"] for o in merges["fieldConfig"]["overrides"]}
+    assert colours["forced"] == "red", "a force merge is the one that stands out"
+    forced = by_title["Forced merges, last 30 days"]
+    assert forced["type"] == "table" and "by (repo, by)" in forced["targets"][0]["expr"], "per person and repository"
+    assert forced["targets"][0].get("instant"), "a table of now, not a range"
+
+
+def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
+    colours: dict[str, str] = {}
+    for panel in panels():
+        if panel["type"] != "timeseries":
+            continue
+        assert "unit" in panel["fieldConfig"]["defaults"], panel["title"]
+        for override in panel["fieldConfig"]["overrides"]:
+            assert not any(p["id"] == "custom.axisPlacement" for p in override["properties"]), "no second axis"
+            name = override["matcher"]["options"]
+            fixed = next(p["value"]["fixedColor"] for p in override["properties"] if p["id"] == "color")
+            assert colours.setdefault(name, fixed) == fixed, f"{name} changes colour between charts"
+
+
+def test_the_limits_that_matter_are_drawn_on_the_charts_that_have_them() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    waits = by_title["Waits"]["fieldConfig"]["defaults"]
+    assert waits["custom"]["thresholdsStyle"]["mode"] == "line" and waits["thresholds"]["steps"][-1]["value"] == 300
+    assert waits["custom"]["axisSoftMax"] > 300, "the 5 minute line is inside the chart"
+    budget = by_title["API budget left"]["fieldConfig"]["defaults"]
+    assert budget["thresholds"]["steps"][-1]["value"] == 1000, "the reserve of the service"

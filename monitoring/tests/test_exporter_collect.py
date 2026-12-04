@@ -248,6 +248,51 @@ class TestCollect:
         # ... and the run that dropped out of the list is still caught up.
         assert 20 in {r["id"] for r in rows(exporter, "SELECT id FROM jobs")}
 
+    def test_oldest_queued_age_is_the_longest_wait_without_zombies(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 3}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        stamp = lambda minutes: (datetime.now(UTC) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def queued(run_id, minutes, **extra):
+            record = exporter._make_job_record(make_run(id=run_id, name="pre-commit", status="queued",
+                                                        conclusion=None), "osac")
+            return dict(record, queued_since=stamp(minutes), **extra)
+
+        # A zombie waiting for days must not count; of the real ones the 90-minute wait is the oldest.
+        monkeypatch.setattr(exporter, "_fetch_active_runs", lambda repo: (
+            [queued(1, 90), queued(2, 5), queued(3, 60 * 24 * 8, zombie=True)], True))
+        exporter.collect()
+        age = gauge(wfe.oldest_queued_age, org=org)
+        assert 90 * 60 <= age < 91 * 60
+
+    def test_oldest_queued_age_is_kept_on_a_partial_fetch(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 1}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        wfe.oldest_queued_age.labels(org=org).set(4000)
+        monkeypatch.setattr(exporter, "_fetch_active_runs", lambda repo: ([], False))
+        exporter.collect()
+        # A partial fetch could miss the oldest run: the last value stays instead of reading as calm.
+        assert gauge(wfe.oldest_queued_age, org=org) == 4000
+
+    def test_oldest_queued_age_is_zero_when_nothing_is_queued(self, setup, wfe, github, R, monkeypatch):
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 0}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        wfe.oldest_queued_age.labels(org=org).set(4000)
+        exporter.collect()
+        assert gauge(wfe.oldest_queued_age, org=org) == 0
+
 
 class TestMain:
     class Stop(BaseException):

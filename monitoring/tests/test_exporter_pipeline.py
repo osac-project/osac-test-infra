@@ -335,11 +335,28 @@ def active_world(github, R, jobs_response):
     github.add(R("osac/actions/runs/1/jobs?filter=latest&per_page=30"), jobs_response)
 
 
-def test_a_flow_run_whose_jobs_cannot_be_read_makes_the_fetch_incomplete(exporter, github, R):
+def test_a_flow_run_whose_jobs_cannot_be_read_is_flagged_but_the_listing_stays_complete(exporter, github, R):
+    # Only the by-category gauges and the in-progress total wait for its jobs: zombie counting and the
+    # dropped-run catch-up depend on the run list alone, which was read fine.
     active_world(github, R, FakeResponse(502))
     runs, complete = exporter._fetch_active_runs("osac")
-    assert not complete
+    assert complete
+    assert exporter._active_jobs_unread == {1}
     assert [r["category"] for r in runs] == ["automation"]
+
+
+def test_a_queued_run_records_when_it_started_waiting(exporter, github, R):
+    queued = make_run(id=1, name="E2E #12 (suites asked for in a comment)", event="issue_comment",
+                      path=".github/workflows/e2e-pr.yml", status="queued", conclusion=None,
+                      run_started_at="2026-12-03T10:00:00Z", created_at="2026-12-01T10:00:00Z")
+    github.add(R("osac/actions/runs?status=queued&per_page=100"),
+               FakeResponse(payload={"workflow_runs": [queued], "total_count": 1}))
+    github.add(R("osac/actions/runs?status=in_progress&per_page=100"),
+               FakeResponse(payload={"workflow_runs": [], "total_count": 0}))
+    github.add(R("osac/actions/runs/1/attempts/1/jobs?per_page=30"), FakeResponse(payload={"jobs": []}))
+    runs, _ = exporter._fetch_active_runs("osac")
+    # run_started_at, not created_at: a re-run resets the first and not the second.
+    assert runs[0]["queued_since"] == "2026-12-03T10:00:00Z"
 
 
 def ci_world(github, R, name, jobs_response):
