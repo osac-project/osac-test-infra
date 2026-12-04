@@ -3,9 +3,10 @@
 # The policy maps `bmaas-agentless-net` to this workflow. Its run name and deepest job id must keep that
 # suite id so osac-ci can track this run and publish the result on the matching check line.
 #
-# What it runs today: provision a runner, stage the secrets, deploy the lab
-# (SNO, OSAC, containerlab fabric), confirm it is up, tear the runner down.
-# It creates no BMI. The BMaaS flow is added on top of this.
+# What it runs today: provision a runner, stage the secrets, deploy the BMaaS
+# lab (SNO with OSAC and the BMaaS operator, plus the containerlab fabric),
+# confirm it is up, tear the runner down. It creates no BMI; that is the next
+# change, on top of this one.
 name: E2E BMaaS Agentless-Net PR suite
 run-name: "E2E suite · bmaas-agentless-net · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
 

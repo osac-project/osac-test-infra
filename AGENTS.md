@@ -40,14 +40,14 @@ and [README.md](README.md) for the human-facing overview):
   `deploy-osac` writes `.env.infra` with the
   cluster config tests need. `infra/netris/` implements the root orchestration
   contract; its `SUPPORTED_DEPLOY_SUITES` are deployment scenarios (`caas`, `maas`,
-  `bmaas`, `vmaas`, and `full`). `infra/agentless-net/` implements a standalone CaaS flow
-  with its own workflow and is not yet connected to the root orchestration
-  targets. Its BMaaS Agentless-Net suite runs nightly
+  `bmaas`, `vmaas`, and `full`). `infra/agentless-net/` has its own workflow and is not yet
+  connected to the root orchestration targets; it supports `DEPLOY_SUITE=caas`
+  and `DEPLOY_SUITE=bmaas`. Its BMaaS Agentless-Net suite runs nightly
   (`e2e-bmaas-agentless-net-full-install-caller.yml`, `15 3 * * *`) and from a
   pull request with `/test bmaas-agentless-net`
   (`e2e-pr-bmaas-agentless-net.yml`, `manual_only`). Today that suite deploys
-  the lab -- SNO from the snapshot, OSAC with the agentless-net values, then
-  the containerlab fabric -- and creates no BMI yet. See
+  the BMaaS lab -- SNO from the snapshot, OSAC with the `bmaas-ci` profile and
+  the overlay, then the containerlab fabric -- and creates no BMI yet. See
   `infra/agentless-net/targets.md`. For contract-integrated backends, `DEPLOY_SUITE` selects the deployment
   scenario and `TEST_SUITE` selects the OSAC test target, defaulting to `DEPLOY_SUITE`.
   VMaaS/BMaaS networking tests live under the OSAC mono-repo's `tests/e2e/networking/`.
