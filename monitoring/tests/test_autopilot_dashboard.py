@@ -25,6 +25,8 @@ METRICS = {
     "autopilot_github_requests_total",
     "autopilot_events_total",
     "autopilot_rate_remaining",
+    "autopilot_merges_total",
+    "autopilot_forced_merges_total",
     "up",
 }
 KINDS = {
@@ -123,6 +125,17 @@ def test_the_restart_panel_does_not_claim_more_than_a_counter_reset_shows() -> N
     assert "Restarts (24 h)" not in by_title
     panel = by_title["Counter resets (24 h)"]
     assert "missed" in panel["description"], "say that a restart can go unseen"
+
+
+def test_the_merges_row_shows_how_pull_requests_were_merged_and_who_forced_one() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    merges = by_title["Merges per day, by how they were merged"]
+    assert "autopilot_merges_total" in merges["targets"][0]["expr"] and "verdict" in merges["targets"][0]["expr"]
+    colours = {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"] for o in merges["fieldConfig"]["overrides"]}
+    assert colours["forced"] == "red", "a force merge is the one that stands out"
+    forced = by_title["Forced merges, last 30 days"]
+    assert forced["type"] == "table" and "by (repo, by)" in forced["targets"][0]["expr"], "per person and repository"
+    assert forced["targets"][0].get("instant"), "a table of now, not a range"
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
