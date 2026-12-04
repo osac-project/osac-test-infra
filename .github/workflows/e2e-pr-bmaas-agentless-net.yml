@@ -3,9 +3,9 @@
 # The policy maps `bmaas-agentless-net` to this workflow. Its run name and deepest job id must keep that
 # suite id so osac-ci can track this run and publish the result on the matching check line.
 #
-# Phase 1 of OSAC-6640: the run proves the job wiring only (provision, push
-# secrets, a short smoke check, teardown). Lab deployment and the BMI proof
-# follow in later changes.
+# What it runs today: the job wiring only -- provision a runner, stage the
+# secrets, run a short smoke check, tear the runner down. The lab deployment
+# and the BMI proof are added on top of this.
 name: E2E BMaaS Agentless-Net PR suite
 run-name: "E2E suite · bmaas-agentless-net · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
 
@@ -38,24 +38,22 @@ on:
 permissions: {}
 
 concurrency:
-  # Cancel-on-push for this suite, which runs as a run of its own: GitHub only
-  # cancels inside one run, so a new push would otherwise leave the previous
-  # commit's run going. The job of the same name in e2e-pr-cancel.yml starts on
-  # every push and joins the group of the commit just pushed, cancelling it.
+  # This suite is one run per pull request and commit. The group name says
+  # exactly that: the repository that holds the commit, the pull request, and
+  # the commit itself -- all three from the inputs osac-ci sends when it starts
+  # the suite.
   #
-  # The group ends with the commit (`<head repo>-<pr number>-<commit>`) on
-  # purpose: it keeps the runs of two commits apart, so a stale "Re-run all
-  # jobs" of an older commit can never cancel the run of the current head --
-  # that re-run is rejected by `verify` anyway, and must not take the head's
-  # run down with it. A push still cancels the previous commit's run, because
-  # the cancel job joins the new commit's group and that group holds the old
-  # run only until the push arrives.
+  # The commit belongs in the name. Without it, a maintainer pressing "Re-run
+  # all jobs" on an old commit would start a run inside the current head's
+  # group. `cancel-in-progress` would then cancel the head's run, and the old
+  # re-run is refused by `verify` anyway ("the commit is not the head"), so the
+  # head would be left with no result at all. Keeping the commit in the name
+  # gives each commit its own group, so an old re-run can only ever affect
+  # itself.
   #
-  # Both sides build one string: here from the workflow_dispatch inputs osac-ci
-  # sends (`repo` is the pull request head repository, `pr-number`, `sha`), and
-  # in e2e-pr-cancel.yml from github.event.pull_request (head repo, number,
-  # head.sha). Only Agentless-Net is covered here; the other PR suites get the
-  # same in a follow-up pull request.
+  # Cancelling a superseded run is not this workflow's job: osac-ci does it
+  # when it decides on a new commit, finding the older run by its title (which
+  # carries the commit) and cancelling it.
   group: e2e-bmaas-agentless-net-full-install-${{ inputs.repo }}-${{ inputs.pr-number }}-${{ inputs.sha }}
   cancel-in-progress: true
 
