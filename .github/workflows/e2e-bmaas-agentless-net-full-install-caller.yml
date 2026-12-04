@@ -47,9 +47,15 @@ on:
         default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
 
 concurrency:
-  # A dispatched pull request shares its group with the /test suite.
-  # Nightly runs use the run id and are not cancelled.
-  group: e2e-bmaas-agentless-net-full-install-${{ inputs.pr-repository || github.repository }}-${{ inputs.pr-number || github.run_id }}
+  # A run is grouped by the commit it tests, so two commits never share a
+  # group: a re-run of an older commit cannot cancel the current head's run
+  # (that re-run is refused by `verify` anyway, and must not take the head
+  # down with it). A new commit for the same pull request still cancels the
+  # previous one, because a newer push and its re-run share the new commit's
+  # group.
+  # Nightly and manual runs test no pull request: each gets its own group from
+  # the run id, so they are never cancelled by anything.
+  group: e2e-bmaas-agentless-net-full-install-${{ inputs.pr-repository || github.repository }}-${{ inputs.pr-number || github.run_id }}-${{ inputs.pr-number != '' && inputs.pr-sha || '' }}
   cancel-in-progress: ${{ inputs.pr-number != '' }}
 
 jobs:

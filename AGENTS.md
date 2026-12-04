@@ -43,10 +43,11 @@ and [README.md](README.md) for the human-facing overview):
   `bmaas`, `vmaas`, and `full`). `infra/agentless-net/` implements a standalone CaaS flow
   with its own workflow and is not yet connected to the root orchestration
   targets. Its BMaaS Agentless-Net suite runs nightly
-  (`e2e-bmaas-agentless-net-full-install-caller.yml`, `15 1 * * *`) and from a
+  (`e2e-bmaas-agentless-net-full-install-caller.yml`, `15 3 * * *`) and from a
   pull request with `/test bmaas-agentless-net`
-  (`e2e-pr-bmaas-agentless-net.yml`, `manual_only`); the job wiring of
-  OSAC-6640 is in place first, the lab deployment follows. See
+  (`e2e-pr-bmaas-agentless-net.yml`, `manual_only`). Today that suite proves
+  the wiring only -- runner, staged secrets, smoke check -- and deploys
+  nothing yet. See
   `infra/agentless-net/targets.md`. For contract-integrated backends, `DEPLOY_SUITE` selects the deployment
   scenario and `TEST_SUITE` selects the OSAC test target, defaulting to `DEPLOY_SUITE`.
   VMaaS/BMaaS networking tests live under the OSAC mono-repo's `tests/e2e/networking/`.
