@@ -830,3 +830,89 @@ def test_every_missing_run_has_a_counted_reason():
     assert "read, but its JUnit files hold no test of this suite" in texts
     assert texts[-1].endswith("other reasons"), "past the kept classes, the rest is one counted entry"
     assert len(reasons) == audit.MISSING_REASON_CLASSES + 1
+
+
+class _Answer:
+    """What urllib.request.urlopen returns: a context manager with headers and a readable body."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.headers = {"Link": ""}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        return json.dumps(self.payload).encode()
+
+
+def _http_error(code, **headers):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "msg", headers, None)
+
+
+@pytest.fixture
+def flaky(monkeypatch):
+    """GitHub().get with urlopen answering from a script (an _Answer, or an exception to raise) and
+    the pauses recorded instead of slept."""
+    pauses, calls = [], []
+
+    def run(script, path="/repos/osac-project/osac/actions/runs/1"):
+        steps = iter(script)
+
+        def urlopen(request, timeout=None):
+            calls.append(request.full_url)
+            step = next(steps)
+            if isinstance(step, Exception):
+                raise step
+            return step
+
+        monkeypatch.setattr(audit.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(audit.time, "sleep", pauses.append)
+        return audit.GitHub("t").get(path)
+
+    return run, pauses, calls
+
+
+def test_a_transient_github_error_is_retried_until_it_answers(flaky):
+    run, pauses, calls = flaky
+    assert run([_http_error(502), _http_error(504), _Answer({"ok": 1})]) == {"ok": 1}
+    assert pauses == [2, 5] and len(calls) == 3
+
+
+def test_a_dropped_connection_is_retried(flaky):
+    run, pauses, _ = flaky
+    assert run([urllib.error.URLError("reset"), _Answer({"ok": 1})]) == {"ok": 1}
+    assert pauses == [2]
+
+
+def test_the_retries_are_bounded_and_the_last_error_is_raised(flaky):
+    run, pauses, calls = flaky
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        run([_http_error(502)] * 10)
+    assert caught.value.code == 502
+    assert pauses == list(audit.RETRY_PAUSES) and len(calls) == len(audit.RETRY_PAUSES) + 1
+
+
+@pytest.mark.parametrize("code", [400, 401, 404, 422])
+def test_a_permanent_error_is_not_retried(flaky, code):
+    run, pauses, calls = flaky
+    with pytest.raises(urllib.error.HTTPError):
+        run([_http_error(code), _Answer({"ok": 1})])
+    assert pauses == [] and len(calls) == 1
+
+
+def test_a_rate_limit_that_names_a_short_wait_is_waited_out(flaky):
+    run, pauses, _ = flaky
+    assert run([_http_error(403, **{"Retry-After": "7"}), _Answer({"ok": 1})]) == {"ok": 1}
+    assert pauses == [7]
+
+
+@pytest.mark.parametrize("headers", [{"Retry-After": "600"}, {"X-RateLimit-Remaining": "0"}, {}])
+def test_a_forbidden_answer_with_no_short_wait_fails_at_once(flaky, headers):
+    run, pauses, calls = flaky
+    with pytest.raises(urllib.error.HTTPError):
+        run([_http_error(403, **headers), _Answer({"ok": 1})])
+    assert pauses == [] and len(calls) == 1

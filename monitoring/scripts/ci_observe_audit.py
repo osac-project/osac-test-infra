@@ -62,6 +62,7 @@ import sqlite3
 import statistics
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -71,6 +72,13 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 API = os.getenv("API_URL", "https://api.github.com")
+# The audit makes hundreds of GitHub calls over about half an hour, and one
+# transient answer (a 502 or 504 from GitHub's edge, a secondary rate limit)
+# used to end the whole run: the old JSON stayed and the "audit has not
+# completed" alert fired. A call is retried after these pauses, in seconds.
+RETRY_PAUSES = (2, 5, 15, 30)
+TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_RETRY_AFTER = 120  # a longer "Retry-After" is not waited out: the call fails
 ORG = os.getenv("GITHUB_ORG", "osac-project")
 # Accounts GitHub does not mark as bots that are machines all the same. The
 # pull request backfill reads the same variable with the same default; a test
@@ -161,8 +169,40 @@ class GitHub:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response), response.headers.get("Link") or ""
+        for attempt in range(len(RETRY_PAUSES) + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    return json.load(response), response.headers.get("Link") or ""
+            except urllib.error.HTTPError as error:
+                pause = self._pause_for(error, attempt)
+                if pause is None:
+                    raise
+            except (urllib.error.URLError, OSError):
+                # No answer at all (reset, timeout, DNS): worth another try.
+                if attempt == len(RETRY_PAUSES):
+                    raise
+                pause = RETRY_PAUSES[attempt]
+            time.sleep(pause)
+        raise AssertionError("unreachable")  # the last attempt returns or raises above
+
+    @staticmethod
+    def _pause_for(error, attempt):
+        """Seconds to wait before retrying after this HTTP error, or None when
+        it is not transient, the retries are used up, or GitHub asks for a
+        longer wait than the audit will spend on one call."""
+        if attempt >= len(RETRY_PAUSES):
+            return None
+        headers = error.headers
+        retry_after = headers.get("Retry-After") if headers else None
+        limited = error.code == 429 or (
+            error.code == 403 and (retry_after or (headers and headers.get("X-RateLimit-Remaining") == "0")))
+        if error.code not in TRANSIENT_STATUS and not limited:
+            return None
+        if retry_after and retry_after.isdigit():
+            return int(retry_after) if int(retry_after) <= MAX_RETRY_AFTER else None
+        if error.code == 403 and not retry_after:
+            return None  # an exhausted primary limit resets at a fixed time, far beyond a pause
+        return RETRY_PAUSES[attempt]
 
     def get(self, path):
         self.calls += 1
