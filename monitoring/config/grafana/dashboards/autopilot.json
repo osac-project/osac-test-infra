@@ -1883,6 +1883,107 @@
     },
     {
       "id": 24,
+      "type": "table",
+      "title": "Merges against the gate, last 30 days",
+      "description": "How each pull request merged in the last 30 days, and what the gate (CI Autopilot) last said about its head commit. A forced merge whose gate said failed is a person overruling it; `unrecorded` is a merge the service had not looked at before. This is the evidence that the gate agrees with what gets merged.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": [
+                  "green"
+                ],
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Merges"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Merges",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(sum by (repo, verdict, gate) (autopilot_merges_by_gate{window=\"30d\"}))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "repo": "Repository",
+              "verdict": "How merged",
+              "gate": "Gate said",
+              "Value": "Merges"
+            },
+            "indexByName": {
+              "repo": 0,
+              "verdict": 1,
+              "gate": 2,
+              "Value": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 25,
       "type": "text",
       "title": "Runbook",
       "gridPos": {

@@ -27,6 +27,7 @@ METRICS = {
     "autopilot_rate_remaining",
     "autopilot_merges_recent",
     "autopilot_forced_merge_timestamp_seconds",
+    "autopilot_merges_by_gate",
     "up",
 }
 KINDS = {
@@ -150,6 +151,15 @@ def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_w
     assert "Repository" in rename.values(), "the link is built from the column the table shows"
     assert overrides["Merged"]["unit"] == "dateTimeAsLocal", "a time a person reads, not epoch milliseconds"
     assert forced["options"]["sortBy"] == [{"displayName": "Merged", "desc": True}], "the latest first"
+
+
+def test_the_merges_are_shown_against_what_the_gate_said() -> None:
+    panel = {p["title"]: p for p in panels()}["Merges against the gate, last 30 days"]
+    expr = panel["targets"][0]["expr"]
+    assert "by (repo, verdict, gate)" in expr and 'window="30d"' in expr, "the parity evidence, per verdict and gate"
+    assert panel["type"] == "table" and panel["targets"][0].get("instant")
+    rename = panel["transformations"][0]["options"]["renameByName"]
+    assert rename["gate"] == "Gate said" and rename["verdict"] == "How merged"
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
