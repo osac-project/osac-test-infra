@@ -335,12 +335,25 @@ jobs:
           test-suite: ec2-runner
           run-id: ${{ github.run_id }}
 
-      - name: Fetch and write secrets
+      # Only the three Slack values, read straight from Vault. The shared
+      # fetch-and-write-secrets action also decodes the AAP license and writes
+      # the container auth file; a bad license or pull secret would fail this
+      # job before notify-slack runs, and a failed nightly would go unreported
+      # even though the Slack credentials were fine. Nothing deployment-related
+      # is needed to say "this run failed".
+      - name: Fetch Slack credentials from Vault
         id: secrets
-        uses: ./.github/actions/fetch-and-write-secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
         with:
-          role-id: ${{ steps.setup.outputs.role-id }}
-          secret-id: ${{ steps.setup.outputs.secret-id }}
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
 
       - name: Notify Slack on failure
         uses: ./.github/actions/notify-slack
