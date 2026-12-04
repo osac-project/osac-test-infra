@@ -38,11 +38,9 @@ export DEPLOY_SUITE OSAC_PROFILE MGMT_CLONE_NAME OSAC_NAMESPACE OSAC_VALUES_FILE
 # ─── Contract targets ──────────────────────────────────────────────
 #
 # Called individually from the workflow or command line.
-# Root order: deploy-setup → deploy-infra → deploy-ocp → deploy-osac → prepare-suite.
-# Fabric attaches to the running management VM, so prepare-suite runs it after OSAC.
-# DEPLOY_SUITE=bmaas installs the bmaas-ci profile and builds the fabric in BMaaS
-# mode. At this stage the deploy stops after the fabric: the virtual BMH and the
-# one-BMI proof (setup-bmaas, prove-bmi) arrive with the BMI step.
+# This stage installs the BMaaS OSAC profile and fabric. Creating a virtual BMH
+# and a BareMetalInstance is the next part of the split, so this Makefile only
+# exposes the deploy targets used by the workflow here.
 
 setup-infra:
 	@echo "=== Installing prerequisites ==="
@@ -68,14 +66,6 @@ setup-caas:
 	@echo "=== Registering host type, creating InfraEnv, booting VMs, approving agents ==="
 	$(SCRIPTS)/setup-caas.sh
 
-setup-bmaas:
-	@echo "=== Registering one virtual BMH and publishing its AgentlessNet inventory ==="
-	$(SCRIPTS)/setup-bmaas.sh
-
-prove-bmi:
-	@echo "=== Creating one BMI and waiting for its DHCP address ==="
-	$(SCRIPTS)/prove-bmi.sh
-
 test-e2e:
 	@echo "=== Running E2E tests ==="
 	$(SCRIPTS)/test-e2e.sh
@@ -98,10 +88,6 @@ destroy-caas:
 	@echo "=== Tearing down CaaS VMs ==="
 	$(SCRIPTS)/destroy-caas.sh
 
-destroy-bmaas:
-	@echo "=== Tearing down the proof BMI and virtual BMH ==="
-	$(SCRIPTS)/destroy-bmaas.sh
-
 gather-infra:
 	@echo "=== Gathering infra diagnostics ==="
 	$(SCRIPTS)/gather-infra.sh || true
@@ -110,58 +96,9 @@ gather-e2e:
 	@echo "=== Gathering E2E diagnostics ==="
 	$(SCRIPTS)/gather-e2e.sh || true
 
-gather-bmaas:
-	@echo "=== Gathering virtual BMH and BMI diagnostics ==="
-	$(SCRIPTS)/gather-bmaas.sh || true
-
-# Root contract names. deploy-infra and destroy-setup have nothing to do on this backend.
-deploy-setup: setup-infra
-
-deploy-infra:
-	@echo "=== agentless-net has no separate infra provisioning step ==="
-
-destroy-setup:
-	@echo "=== agentless-net setup leaves nothing to remove ==="
-
-destroy-infra: destroy-fabric
-
-prepare-suite:
-	@case "$(DEPLOY_SUITE)" in caas|bmaas) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
-	$(MAKE) deploy-fabric
-	@if [ "$(DEPLOY_SUITE)" = bmaas ]; then \
-		echo "=== BMaaS fabric deployed; the virtual BMH and BMI proof are the next step ==="; \
-	fi
-
-# all prepares the suite and then creates its workload. setup stops after
-# preparation. workload assumes preparation already ran, which is how the
-# root target orders validation before prove-bmi.
-.PHONY: deploy-suite deploy-suite-workload
-SUITE_STAGE ?= all
-deploy-suite:
-	@case "$(DEPLOY_SUITE)" in caas|bmaas) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
-	@case "$(SUITE_STAGE)" in \
-		all) $(MAKE) prepare-suite && $(MAKE) deploy-suite-workload ;; \
-		setup) $(MAKE) prepare-suite ;; \
-		workload) $(MAKE) deploy-suite-workload ;; \
-		*) echo "Unsupported deploy-suite stage: $(SUITE_STAGE)" >&2; exit 2 ;; \
-	esac
-
-deploy-suite-workload:
-	@if [ "$(DEPLOY_SUITE)" = bmaas ]; then \
-		echo "=== BMaaS workload (one BMI) is the next step; this deploy stops after the fabric ==="; \
-	else \
-		echo "=== CaaS workload is created during prepare-suite ==="; \
-	fi
-
-destroy-suite:
-	@case "$(DEPLOY_SUITE)" in caas|bmaas) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
-	$(MAKE) destroy-$(DEPLOY_SUITE)
-	@if [ "$(DEPLOY_SUITE)" = bmaas ]; then $(MAKE) destroy-fabric; fi
-
 # ─── .PHONY ────────────────────────────────────────────────────────
 
-.PHONY: setup-infra deploy-setup deploy-infra deploy-ocp deploy-osac deploy-fabric \
-        setup-caas setup-bmaas prepare-suite deploy-suite prove-bmi test-e2e \
-        destroy-osac destroy-ocp destroy-fabric destroy-caas destroy-bmaas \
-        destroy-suite destroy-setup destroy-infra \
-        gather-infra gather-e2e gather-bmaas
+.PHONY: setup-infra deploy-ocp deploy-osac deploy-fabric \
+        setup-caas test-e2e \
+        destroy-osac destroy-ocp destroy-fabric destroy-caas \
+        gather-infra gather-e2e
