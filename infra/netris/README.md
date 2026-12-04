@@ -125,8 +125,14 @@ The root target runs these steps in order:
 2. `deploy-infra` — provision the Netris lab.
 3. `deploy-ocp` — configure OCP networking and restore the SNO cluster.
 4. `deploy-osac` — install OSAC using the profile derived from `DEPLOY_SUITE`.
-5. `prepare-suite` — run `setup-<DEPLOY_SUITE>` for the selected deployment.
+5. `prepare-suite` — run `setup-<DEPLOY_SUITE>` for the selected deployment
+   (plus `setup-storage` when the VAST appliance is running).
 6. `run-tests` — validate the test environment and run `test-<TEST_SUITE>`.
+
+The lab storage endpoint is **not** part of that pipeline; for it, run
+`deploy-storage` and `verify-storage` between steps 4 and 5. The
+[storage cycle](README.md#full-cycle-with-the-storage-endpoint) lists the full
+order and what each step depends on.
 
 To run those steps individually, use the same selectors and options on each
 root command: `make setup-infra`, `make deploy-infra`, `make deploy-ocp`,
@@ -217,6 +223,9 @@ The PR E2E commands use the same split:
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
 | `/test stretched-netris` | `full` | `stretched` | `full-ci` | `E2E / Stretched Netris Full Install` |
+| `/test vmaas-netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris VAST Full Install` |
+
+`vmaas-netris-vast` is manual-only in the policy (checkbox or `/test vmaas-netris-vast`) and also runs nightly from `e2e-vmaas-netris-vast-caller.yml`; no pull request runs it automatically.
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
@@ -468,9 +477,8 @@ the selected deployment scenario has been prepared.
 |--------|-------------|
 | Root `make destroy-suite DEPLOY_SUITE=<scenario>` | Safely dispatch a deployment-scenario cleanup; rejects `DEPLOY_SUITE=full` because that would destroy the entire lab |
 | `make destroy-full` | Tear down everything: OSAC + OCP artifacts + netris-lab |
-| `make destroy-osac` | Tear down OSAC: helm releases, operators, CRDs, namespaces |
-| `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM |
-| `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) |
+| `make destroy-ocp` | Reset OCP for reinstall: delete cluster, recreate disk, boot VM; then sweep the OSAC-owned Netris objects and, when the VAST appliance runs, the OSAC-owned VAST objects |
+| `make destroy-infra` | Tear down netris-lab (VMs, K3s, topology) and the lab storage endpoint (VAST domain, `br-vast`, forward units and host firewall/VIP-route state); base and golden images stay |
 | `make destroy-caas` | Delete the named OSAC cluster and retain reusable BMaaS hosts |
 | `make force-destroy-caas` | Force-clean stuck orders, remove worker BMHs, wipe worker VMs, and sweep Netris orphans |
 | `make destroy-maas` | destroy-caas with MaaS cluster/host-type overrides |
@@ -516,9 +524,14 @@ make setup-bmaas
 > set both `osac_branch` and `aap_project_git_branch` to the PR branch.
 
 **Re-deploy OSAC after code changes:**
+There is no OSAC-only teardown: the installer's uninstall leaves the namespace
+Terminating (the operator's finalizers are already gone), so the reset is a
+full OCP one:
+
 ```bash
-make destroy-osac   # tear down OSAC (keeps OCP and lab)
-make deploy-osac    # redeploy
+make destroy-ocp   # reset OCP (also sweeps OSAC-owned Netris/VAST objects)
+make deploy-ocp
+make deploy-osac
 ```
 
 **Re-install OCP (e.g., different version):**
@@ -648,10 +661,332 @@ Then browse to `https://osac-ui-osac-devel.apps.ocp-sno.osac.local:9444` (accept
 | OCP Console | `https://console-openshift-console.apps.ocp-sno.osac.local:9444` |
 | Assisted Installer UI | `http://<server-ip>:8080` |
 | Netris Controller | `http://<server-ip>:9443` |
+| VAST UI | `https://<server-ip>:9445` (self-signed; appliance `admin`) |
 
 `make ingress-forward` reconciles the forwarded endpoints on a running cluster. It points Keycloak (`KC_HOSTNAME`) and every issuer consumer at `:9444`, adds a host alias so the UI, fulfillment, operator and bundled OpenBao pods resolve the Keycloak route to the lab host, and allows the forwarded callback on the `osac-ui` Keycloak client. `make deploy-osac` and `make post-install` run it, and it is idempotent.
 
 `ingress_forward_alias_deployments` remains a list of deployment names in `osac_namespace`. Additional namespace-aware targets are configured with `ingress_forward_extra_alias_deployments`, a list of mappings with `namespace` and `deployment` keys. Its default targets `osac-infra/openbao`; absent deployments are skipped. Set it to `[]` when no additional targets are wanted. The OpenBao entry also sets `keycloak_issuer_container: bootstrap`, which updates that container's `KEYCLOAK_ISSUER_URL` together with the host alias in one pod-template patch. This keeps OIDC discovery coherent when the bootstrap sidecar runs again after the rollout, without changing CA trust or the initial Helm installation order. A target may name other issuer variables in `keycloak_issuer_env` (default `[KEYCLOAK_ISSUER_URL]`). The BMF operator entry sets `OSAC_INSTALLATION_API_ISSUER_URL` and `OSAC_SECRET_API_ISSUER_URL` on its `manager` container: BMF compares the advertised issuer with them at every start and exits on a mismatch, so a BMF restart after the forward would otherwise crash-loop. Alias reconciliation, rollout waiting and verification use the same combined target list.
+
+## Lab storage endpoint (VAST)
+
+The lab's storage-over-SNAT tests run against a VAST 5.4 loopback appliance. It
+is the only lab storage backend; the earlier vendor-neutral NFS endpoint was
+retired. This is a lab fixture: one VM on the lab host, not a supported
+deployment.
+
+### What runs
+
+One libvirt VM (`vast-5-4`) on the lab host:
+
+| Item | Value |
+|---|---|
+| Sizing | 32 vCPU, 128 GiB, 1 TiB virtio disk (`lab_vast_vcpu` and friends) |
+| Management / API / UI | `192.168.16.60` on `br-mgmt` |
+| Data | `192.168.124.11` on the lab's own `br-vast` bridge (`192.168.124.0/24`) |
+| VIP pool | `192.168.124.20`–`192.168.124.23`, gateway `.1` |
+| Console creds | `centos` / `centos` |
+| Appliance API/UI creds | `admin` / `123456` |
+
+Inside the guest: `registry` (local image cache), `vast_vms` and `mcvms`
+(management planes), and four platform containers
+`vast_platform_11.0.0.1-4100…4400` that simulate two CNodes and two DNodes.
+
+### How OSAC uses VAST
+
+[`vast-storage.md`](vast-storage.md) explains the whole model: the VAST and
+OSAC objects and how they map, the two setup steps (tenant onboarding and
+per-cluster storage), the two request paths, VIP pools, why VM disks use the
+file tier, every service and tier combination, and how this lab connects
+tenants to the appliance. In short:
+
+- `StorageBackend` and `StorageTier` create nothing on VAST. Tenant onboarding
+  creates the VAST tenant, its own VIP pool and a tenant-only login; each
+  workload cluster then gets one view and one StorageClass per tier.
+- All PVCs and VM disks use **VAST's own CSI driver** (`csi.vastdata.com` and
+  `block.csi.vastdata.com`, installed through the VAST CSI operator). OSAC's
+  CSI meta-driver (`osac-csi-driver`) is not fully implemented and is not
+  deployed or used.
+- VM disks (VMaaS) go through the tier's StorageClass and the VAST CSI driver.
+  A standalone `Volume` goes through the operator, which calls the vendor CSI
+  controller over gRPC (block only).
+- Proven here: VMs booted through OSAC on both tiers (NFS with a `Filesystem`
+  PVC, block with a `Block` PVC and a 10 GiB LUN), and a standalone block
+  Volume (with the vendor controller installed by hand, OSAC-4252). CaaS
+  cluster storage is not tested; BMaaS has no storage integration.
+
+### Prerequisites
+
+1. The appliance image is a one-time lab artifact, not in git:
+   `/var/lib/libvirt/images/vast/vast_5_4.qcow2`, sha256
+   `be2cbdab375760873aa50d2e6a8aca16cf61bc2f4453605b15b4a35ed0186dd7`
+   (`qemu-img info` 1 TiB virtual, ~23 GiB on disk). Copy it from a developer
+   machine once.
+2. The lab host needs at least `lab_vast_min_free_mem_mb` (64 GiB) of headroom
+   after the appliance's own allocation; the role refuses to boot below it. That
+   assertion counts every running VM, so no host has to be shut off first.
+3. The lab OSAC install should already exclude `192.168.124.0/24` from tenant
+   networks (`netris_storage_endpoint_enabled=true` before `prep-osac`).
+
+### Targets
+
+| Target | What it does |
+|---|---|
+| `make deploy-storage` | Full appliance deploy, or a clone when a golden image exists |
+| `make verify-storage` | Cluster ONLINE, management DB ready, client observation active, NFSv4 lab-tenant export |
+| `make destroy-storage` | Revert `deploy-storage`: undefine the domain, remove the deploy overlay and marker, the UI forward unit and port, `br-vast` and its trusted-zone entry, and the `OSAC_STORAGE_*` lines in `.env.infra` (base and golden stay). `destroy-full` and `destroy-infra` run it first |
+| `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
+| `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
+| `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
+| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
+| `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
+| `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
+| `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
+
+The backend is opt-in: `netris_storage_endpoint_enabled` defaults to `false`,
+so scheduled and PR CI install OSAC with no storage endpoint and no VAST
+configuration. It is an **install-time** switch, and it does three things in
+`prep-osac`: adds `netris_storage_endpoint_cidr` (192.168.124.0/24) to
+`global.networking.excludedIpv4Cidrs`, sets
+`operator.vendorControllers.vast`, and enables the `storageFulfillment` AAP
+instance group with the VIP-pool supernet and gateway. Pass it on
+`deploy-osac`; changing it later needs a reinstall. `setup-storage` refuses to
+run when the install did not have it, pointing at the flag.
+
+The default stays `false` deliberately: CI installs OSAC without an appliance,
+so enabling it there would add a vendor controller and an instance group that
+can never be satisfied. The lab passes it explicitly (see the
+[full cycle](#full-cycle-with-the-storage-endpoint)).
+
+`deploy-storage` writes the endpoint to `.env.infra` (and `deploy-osac`
+rewrites it while the appliance is running):
+
+```
+OSAC_STORAGE_NFS_SERVER=192.168.124.20
+OSAC_STORAGE_NFS_EXPORT=/lab-storage
+OSAC_STORAGE_SSH_HOST=centos@192.168.16.60
+OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
+OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
+```
+
+`setup-storage` then appends the two tier names a consumer selects:
+
+```
+OSAC_STORAGE_TIER=vast-nfs
+OSAC_STORAGE_BLOCK_TIER=vast-block
+```
+
+### Full cycle with the storage endpoint
+
+The canonical order, which is what this lab was built with:
+
+```bash
+cd infra/netris
+make setup-infra                      # prerequisites, OCP SNO image cached
+make deploy-infra                     # netris-lab, ~12 min
+make deploy-ocp                       # restore OCP + DNS, ~15 min
+make deploy-osac DEPLOY_SUITE=vmaas \
+  EXTRA_VARS="netris_storage_endpoint_enabled=true ..."   # appliance can stay off
+make deploy-storage                   # appliance: clone of the golden, ~6 min
+make verify-storage                   # ONLINE, management DB, NFSv4 export
+make prepare-suite DEPLOY_SUITE=vmaas  # setup-vmaas, then setup-storage (appliance running)
+```
+
+Why that order, and what actually constrains it:
+
+- **`deploy-osac` must be told `netris_storage_endpoint_enabled=true`.** That is
+  what makes `prep-osac` add `192.168.124.0/24` to
+  `global.networking.excludedIpv4Cidrs`, so no tenant network can capture the
+  storage range. It does not need the appliance to be running, and this lab ran
+  the install with VAST shut off.
+- **`deploy-storage` after `deploy-osac`** keeps the appliance's 32 vCPU / 128
+  GiB off the host during the Helm install. The reverse order also works —
+  `deploy-osac` re-adds the `OSAC_STORAGE_*` lines to `.env.infra` when the
+  appliance is already running — but it puts the load on the install.
+- **`verify-storage` before anything consumes the endpoint**, and before
+  `capture-golden` (which re-checks green itself).
+- **`setup-storage` runs after OSAC is up**, because it registers the backend
+  and tiers through the private API. `prepare-suite` runs `setup-<suite>` and
+  then `setup-storage` when the appliance is running, so a `make e2e` flow that
+  has already deployed the storage needs no extra step.
+- **Use `prepare-suite`, not `setup-suite`.** The root `make setup-suite` maps
+  to the backend `setup-<DEPLOY_SUITE>` only; it does **not** register the
+  storage backend and tiers. After `make setup-suite` a tenant selecting
+  `vast-nfs` fails with an unknown tier. `make prepare-suite` (or the backend
+  `make setup-vmaas` followed by `make setup-storage`) is the one that leaves
+  the tiers registered.
+- **`make e2e INFRA=netris` does not deploy the storage endpoint.** The root
+  pipeline is setup-infra → deploy-infra → deploy-ocp → deploy-osac →
+  prepare-suite → run-tests; storage is opt-in. Run `deploy-storage` and
+  `verify-storage` between `deploy-osac` and `prepare-suite` (or before the
+  `make e2e` call) and the suite preparation picks the tiers up.
+
+```bash
+# from any tenant guest on the SNAT path (a ComputeInstance or a test Pod)
+mount -t nfs -o vers=4.1,noresvport 192.168.124.20:/lab-storage /mnt
+echo probe > /mnt/probe.txt
+# on the appliance: the write lands in the lab view, and
+# /var/log/osac-vast-clients.log records the client
+```
+
+For the BLOCK tier, create a standalone Volume from the tier and confirm it
+reaches `AVAILABLE` with a `vendorVolumeId`, then check the subsystem on the
+appliance. Note the known gap below: the product does not deploy the BLOCK
+vendor controller yet.
+
+### Resetting test objects (`clean-netris`)
+
+A test run creates tenant VPCs, VNets, Subnets, NAT gateways and ExternalIP
+allocations in Netris, not on the OCP cluster, so destroying the workload
+leaves them behind.
+
+- `make clean-netris` deletes those and **keeps** the `osac-pool-*` the
+  installed cluster owns, so the cluster stays installed and ready for another
+  run (`--preserve-external-ip-pool`).
+- `make netris-orphan-sweep` deletes everything OSAC-prefixed, including
+  `osac-pool-*`. It is the pre-reinstall reset that `destroy-ocp` runs.
+- Both sweeps only match the `osac-natgw-`, `osac-sn-`, `osac-vn-`,
+  `osac-pool-` and `osac-eip-` prefixes, never touch `Default`, `ocp-sno` or
+  `bm-provisioning`, and are safe to repeat.
+- Preview with
+  `infra/netris/scripts/netris-orphan-sweep.py --config config --dry-run`.
+- They read the controller through the host's K3s kubeconfig
+  (`NETRIS_K3S_KUBECONFIG`, default `/etc/rancher/k3s/k3s.yaml`) because the OCP
+  kubeconfig no longer exists during `destroy-ocp`.
+
+### What has been proven
+
+- **NFS**: a `ComputeInstance` (`vm-9ghnk`) booted from a 20 GiB VAST NFS
+  volume; the appliance showed the `20GiB` quota, view `107`, ~628 MiB used.
+- **VMs through OSAC (both tiers)**: `osac create computeinstance
+  --boot-disk-storage-tier vast-nfs` and `... vast-block` each produced a
+  Running VM with a Running VMI; the NFS VM's PVC was `Filesystem` with a view
+  on the appliance, the block VM's was `Block` with an exactly 10 GiB LUN.
+- **BLOCK**: a standalone Volume reached `AVAILABLE` with
+  `vendorVolumeId=vol-6lh4d` (10 GiB) in subsystem
+  `view-tenant1-7441de20-vast-block`.
+- **Still open (OSAC-4252)**: the product does not deploy the
+  `osac-csi-backends` vendor controller for a standalone BLOCK Volume. The
+  block proof above required a manual
+  `helm install /opt/osac/osac-csi-driver/charts/csi-backends` with
+  `vast.config.plugin=block`, `vmsHost=<appliance data IP>` and
+  `verifySsl=false`. Until that is automated, only the NFS path is hands-off.
+
+### Host wiring the role adds
+
+- **Data-bridge isolation**: firewalld direct rules allow only the tenant SNAT
+  slice plus `ocp_snat_ip`/`ocp_dnat_ip` from `br-public` into `br-vast`, DROP
+  everything else, and MASQUERADE the appliance's own traffic out to the
+  fabric. `deploy-storage` asserts the rules exist. This is what keeps a
+  VirtualNetwork without a NATGateway off the storage path (FR5-02) while still
+  letting the SNO node mount a volume for its virt-launcher pods.
+- **VIP route timer**: tenant VIP pools are created by OSAC during tenant
+  onboarding, after `deploy-storage` ran, and each VIP needs its policy-routing
+  table repointed at `eth1`. `osac-vast-vip-routes.timer` runs
+  `/usr/local/sbin/osac-vast-vip-routes` every 60 s; `make vast-vip-routes` runs
+  it once immediately.
+- **DNS**: the host's dnsmasq binds only `lo`, so `configure-dns` writes
+  `/etc/dnsmasq.d/netris-lab-mgmt.conf` with `interface=br-mgmt`. Pass
+  `EXTRA_VARS="dns_server=<host br-mgmt address>"` (this lab:
+  `10.11.5.160`) so OCP and bare metal resolve through the host instead of the
+  `8.8.8.8` default.
+- **Syncing a checkout to the lab**: use
+  `infra/netris/scripts/sync-lab.sh user@host:/path/to/osac-test-infra`. It
+  rsyncs without any delete, so the lab-only `config`, `.env.infra`,
+  licenses and logs survive; never sync while a playbook runs.
+
+### Full install
+
+`make deploy-storage` with no golden image runs the real install (~2.5 h on this
+host) and is idempotent:
+
+1. Verify the base image and create a copy-on-write deploy overlay.
+2. Boot the overlay once on IDE, rebuild its initramfs inside the guest (the
+   shipped VMware initramfs has no `virtio_blk`), then define it on virtio.
+3. Install docker in the guest (lab DNS, `ip_resolve=4`, insecure local
+   registry) and run `/home/centos/install.sh` as `centos`.
+4. Repair the management plane: the registry hostname (`None` in the image),
+   the empty nginx `listen` block, supervisor services, and the VMS `ip1`.
+5. Create the loopback cluster and wait for `ONLINE`, then for the
+   management-DB copy and replication (the VMS rejects writes until then).
+6. Create the lab tenant, the shared VIP pool, the view policy, the exported
+   view, align the VIP policy routes with the data NIC, and start the client
+   observation.
+
+The cluster's 1 TiB loopback format and the DB copy are CPU-bound, which is why
+32 vCPU is the default on this host.
+
+### Golden image: fast redeploys
+
+After `make verify-storage` is green:
+
+```bash
+make capture-golden          # stops the VM, ~5 min, 114 GB artifact
+make destroy-storage         # removes the deploy overlay and host wiring, keeps the golden
+make deploy-storage          # clone: ~6 min to verify-storage green
+```
+
+The clone is a copy-on-write overlay backed by
+`/var/lib/libvirt/images/vast/vast_5_4-golden.qcow2`, with a `.meta` file
+(`build`, `uuid`, cluster, captured objects). It skips the install, the format
+and the DB copy, starts the containers (the VMS containers are removed on
+shutdown and are recreated with `vman start --force`), and reconciles the
+captured ONLINE cluster. It **keeps the captured cluster identity** (GUID, SSH
+host keys, DB) — intended for one sequential lab VM.
+
+- Force a full install: `make destroy-storage && make deploy-storage
+  EXTRA_VARS='lab_vast_use_golden=false'`.
+- Against an existing golden-backed overlay the flag is refused unless you
+  destroy first (backing mismatch), by design.
+- A stale golden (new build) or a missing/corrupt `.meta` is refused; recapture
+  with `make capture-golden`.
+- **The golden expires with the appliance license: 30 days from the install it
+  was captured from** (the current one expires 2026-12-25; the management
+  certificate lasts to 2028-06-08). `make golden-info` reports the dates and
+  fails under 14 days; `make build-golden` rebuilds and publishes, and
+  `deploy-storage` pulls the published ref when the local golden is missing.
+  See [`vast-storage.md`](vast-storage.md#golden-image-freshness-a-periodic-rebuild-is-required).
+
+  Registry credentials: oras reads `~/.docker/config.json`; on this lab pass
+  `LAB_VAST_REGISTRY_CONFIG=/run/user/0/containers/auth.json` (podman's login)
+  to `push-golden`/`build-golden`, and `lab_vast_golden_registry_config` to
+  `deploy-storage` for the pull.
+### Browser access
+
+The VAST UI is published on the lab host like the OCP ingress (`:9444`) and the
+Netris controller (`:9443`): a `vast-ui-forward.service` runs
+`socat TCP-LISTEN:9445,fork TCP:192.168.16.60:443`, and firewalld opens 9445.
+
+```
+https://<lab-host>:9445/     # self-signed; admin / 123456
+```
+
+### Operational notes
+
+- **Never sync while an `ansible-playbook` against the appliance is running.**
+  Templates and included files are read at run time.
+- The guest's VMS containers (`vast_vms`, `mcvms`) are removed on shutdown;
+  only `registry` and the platform envs have restart policies.
+- VAST puts every VIP in a policy-routing table whose default route points at a
+  dummy interface; `vip_routes.yml` repoints each table at `eth1` for
+  `192.168.124.0/24` and the lab NAT pool, or VIP replies never leave the guest.
+- The data bridge can come up with no carrier after a boot; the role re-attaches
+  the domain's tap to `br-vast`.
+- The tenants' export is `/lab-storage`, a view of the `lab` tenant. VAST
+  serves a client only views of the tenant its VIP pool belongs to, and
+  `lab-pool` is the `lab` tenant's, so the appliance's default `/` view (default
+  tenant) is mounted as an empty NFSv4 pseudo-root with no data access.
+- A view's `NFS` protocol is NFSv3 only; NFSv4.1/4.2 is `NFS4`. An NFSv4 export
+  also needs `NFS4` on every view above it, including the default `/` view, or a
+  `vers=4.1` mount fails with `Operation not permitted`. The role enables both,
+  and `verify-storage` checks them.
+- Mount from a tenant guest:
+  `mount -t nfs -o vers=4.1,noresvport 192.168.124.20:/lab-storage /mnt`.
+- The appliance mounts that export read-only at the same path
+  (`lab-storage.mount`): the suite proves the probe file reached the export by
+  reading it on the storage server, and VAST has no local path for a view. The
+  data subnet is therefore a read-only client of the lab tenant, while the
+  SNAT range keeps the write access.
+- Sequential use only: one clone at a time (same MACs, addresses, VIPs, UUID).
 
 ## How deploy-ocp Works
 
@@ -782,19 +1117,19 @@ one exists. `DEPLOY_SUITE` supplies the profile default shown in the scenario ta
 
 **Test a feature branch:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac EXTRA_VARS='{"osac_branch": "feature-x"}'
 ```
 
 **Test with image overrides:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac EXTRA_VARS='{"osac_operator_image": "quay.io/osac-project/osac-operator:pr-42", "osac_aap_image": "quay.io/osac-project/osac-aap-ee:pr-99"}'
 ```
 
 **Test BMaaS with custom operator images:**
 ```bash
-make destroy-osac
+make destroy-ocp && make deploy-ocp
 make deploy-osac DEPLOY_SUITE=bmaas \
   EXTRA_VARS="osac_operator_image=quay.io/dmanor/osac-operator:tag bmf_operator_image=quay.io/dmanor/bare-metal-fulfillment-operator:tag"
 ```

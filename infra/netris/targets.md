@@ -178,7 +178,7 @@ The PR E2E commands use the same split:
 | `TEST` | none | pytest `-k` filter for `test-<suite>`; never with `test-vmaas`, an ordered module. |
 | `EXTRA_VARS` | empty | Ansible-backed targets and the `deploy`/redeploy composites. Passes Ansible variables to the playbook(s) used by the target. |
 | `SUITE_STAGE` | `all` | `deploy-suite` stage: `all`, `setup` or `workload`. |
-| `OSAC_NAMESPACE` | `osac-e2e-ci` | `deploy-osac`, `destroy-osac`, and the `.env.infra` connection settings. Passed to Ansible and the OSAC installer. |
+| `OSAC_NAMESPACE` | `osac-e2e-ci` | `deploy-osac` and the `.env.infra` connection settings. Passed to Ansible and the OSAC installer. |
 | `KUBECONFIG` | `/root/.kube/config` | Mapped to Ansible `kubeconfig_path` for every Netris Ansible target, passed to installer and health-check commands, and written to `.env.infra`. |
 | `OSAC_VM_KUBECONFIG` | same as `KUBECONFIG` | Written to `.env.infra` for VMaaS/full deployments; for the other scenarios, the backend records the hub kubeconfig as the VM kubeconfig. |
 | `OSAC_PULL_SECRET_PATH` | `/root/pull-secret` | Remote pull-secret path used by deployment roles and written to `.env.infra`; `deploy-jump` copies the local source file to this path. |
@@ -215,6 +215,23 @@ The MaaS wrappers have additional Make variables:
 
 `setup-maas` and `deploy-maas` are backend wrappers over the CaaS playbooks;
 `maas` is a supported `DEPLOY_SUITE`.
+
+The lab VAST endpoint (OSAC-8073) is configured with Make variables; the
+`OSAC_STORAGE_*` names in `.env.infra` are written from them:
+
+| Variable | Default | Used by |
+|---|---|---|
+| `LAB_VAST_DOMAIN` | `vast-5-4` | `deploy-osac` and `prepare-suite` (to decide whether the appliance is up), `deploy-storage` |
+| `LAB_VAST_SERVER_IP` | `192.168.124.20` | `OSAC_STORAGE_NFS_SERVER` (the VIP the tenants mount) |
+| `LAB_VAST_MGMT_IP` | `192.168.16.60` | `OSAC_STORAGE_SSH_HOST` |
+| `LAB_VAST_EXPORT` | `/lab-storage` | `OSAC_STORAGE_NFS_EXPORT` |
+| `LAB_VAST_SSH_IDENTITY` | `/root/.ssh/lab-vast` | `OSAC_STORAGE_SSH_IDENTITY` |
+| `LAB_VAST_LOG_PATH` | `/var/log/osac-vast-clients.log` | `OSAC_STORAGE_LOG_PATH` |
+
+The role defaults (`lab_vast_vcpu`, `lab_vast_memory_mb`, `lab_vast_use_golden`,
+`lab_vast_min_free_mem_mb`, …) are in
+[`roles/lab_vast_storage/defaults/main.yml`](roles/lab_vast_storage/defaults/main.yml)
+and are set through `EXTRA_VARS`.
 
 ## Environment, config file, and local files
 
@@ -305,12 +322,11 @@ The playbook shown is the direct backend Makefile entry point.
 | `deploy-maas` | `playbooks/deploy-caas.yml` with `MAAS_EXTRA` | `MAAS_*`, `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; creates the MaaS catalog cluster with two `g5` BareMetalInstanceTypes. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-maas` / `force-destroy-maas` | CaaS destroy playbooks with `MAAS_EXTRA` | MaaS Make variables above plus `EXTRA_VARS`. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-suite` | Backend target; runs `destroy-<DEPLOY_SUITE>` | `DEPLOY_SUITE`, `EXTRA_VARS`; the backend rejects `full` because that scenario shares the whole lab. |
-| `destroy-osac` | OSAC installer uninstall | `DEPLOY_SUITE`, `OSAC_NAMESPACE`, `KUBECONFIG`; removes `.env.infra`. |
-| `destroy-ocp` | `playbooks/destroy-ocp.yml` | `KUBECONFIG`, `EXTRA_VARS`; resets OCP for reinstall. It removes the default kubeconfig only when `KUBECONFIG` is `/root/.kube/config`, preserving a custom path supplied by the caller. |
+| `destroy-ocp` | `playbooks/destroy-ocp.yml` | `KUBECONFIG`, `EXTRA_VARS`; resets OCP for reinstall. It then runs the Netris orphan sweep and, when the VAST appliance runs, the VAST orphan sweep. It removes the default kubeconfig only when `KUBECONFIG` is `/root/.kube/config`, preserving a custom path supplied by the caller. |
 | `destroy-infra` / `destroy-setup` | `playbooks/destroy-infra.yml` / `destroy-setup.yml` | `EXTRA_VARS`; teardown variables from the matching playbook/role. |
 | `destroy-caas` / `force-destroy-caas` | CaaS destroy playbooks | `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; `destroy-caas` deletes the named OSAC cluster and retains reusable BMaaS hosts, `force-destroy-caas` force-cleans stuck orders, removes worker BMHs, wipes worker VMs, and sweeps Netris orphans. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-bmaas` | `playbooks/destroy-bmaas.yml` | `EXTRA_VARS`; uses BMaaS and BMC variables. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
-| `prepare-suite` | Runs `setup-<DEPLOY_SUITE>` | `DEPLOY_SUITE`, `EXTRA_VARS`; the suite preparation that `make e2e` runs before pytest. Tenants are created by the pytest fixtures. |
+| `prepare-suite` | Runs `setup-<DEPLOY_SUITE>`, then `setup-storage` when the VAST appliance runs | `DEPLOY_SUITE`, `EXTRA_VARS`; the suite preparation that `make e2e` runs before pytest. Tenants are created by the pytest fixtures. The storage endpoint itself is not part of `make e2e`: deploy it between `deploy-osac` and `prepare-suite`. |
 | `deploy-suite` | `prepare-suite`, then the persistent deploy playbook | `DEPLOY_SUITE` (`caas`, `maas` or `bmaas`), `SUITE_STAGE`, `EXTRA_VARS`; prepares pytest tenants, Netris tenant networking and the persistent workloads on an installed lab. Unrelated to the `DEPLOY_SUITE` variable. |
 | `test-caas-networking`, `test-maas-networking` | Root `run-tests` with `TEST_SUITE=caas_networking` or `maas_networking` | Run dedicated OSAC suites when the OSAC path exists; fail otherwise. |
 | `gather-infra` | `playbooks/gather-infra.yml` | `DEPLOY_SUITE`, `KUBECONFIG`, `EXTRA_VARS`; collects backend and cluster diagnostics. |
@@ -319,6 +335,19 @@ The playbook shown is the direct backend Makefile entry point.
 | `connectivity` | `playbooks/connectivity.yml` | `EXTRA_VARS`; uses connectivity and Netris lab variables. |
 | `disk-setup` | `playbooks/disk-setup.yml` | `EXTRA_VARS`; use `disk_setup_enabled` with `setup-infra` to make this step automatic. |
 | `cleanup-dns` | `playbooks/cleanup-dns.yml` | `EXTRA_VARS`; uses `lab_name`, DNS zone, OCP identity, and AWS credentials. |
+| `deploy-storage` | `playbooks/deploy-storage.yml`, then `_storage-env` | `EXTRA_VARS`; deploys the VAST appliance from the base image or clones the golden one, and appends `OSAC_STORAGE_*` to `.env.infra`. Uses the `LAB_VAST_*` variables below and the `lab_vast_*` role defaults. |
+| `verify-storage` | `playbooks/verify-storage.yml` | `EXTRA_VARS`; read-only checks: cluster ONLINE, management DB ready, client observation active, NFSv4 lab-tenant export. |
+| `destroy-storage` | `playbooks/destroy-storage.yml` | `EXTRA_VARS`; reverts `deploy-storage` (domain, overlay, marker, UI unit, `br-vast`, `.env.infra` lines) and keeps the base and golden images. `destroy-full` runs it first. |
+| `capture-golden` | `playbooks/capture-golden.yml` | `EXTRA_VARS`; re-checks green, stops the VM and flattens the overlay into the golden image plus its `.meta`. |
+| `golden-info` | `scripts/vast-golden-info.py` | `LAB_VAST_GOLDEN_IMAGE`, `LAB_VAST_GOLDEN_LICENSE_MIN_DAYS`; prints build, capture date and license expiry; fails under the minimum. |
+| `build-golden` | `destroy-storage`, `deploy-storage` (`lab_vast_use_golden=false`), `verify-storage`, `capture-golden`, `push-golden` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`, `EXTRA_VARS`; the periodic rebuild. |
+| `push-golden` | `oras push` of the golden qcow2 and its `.meta` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`; publishes the artifact `deploy-storage` pulls. |
+| `vast-ui-forward` | `deploy-storage.yml --tags lab_vast_ui` | `EXTRA_VARS`; reinstalls the `:9445` socat forward to the appliance UI on the lab host. |
+| `vast-vip-routes` | `deploy-storage.yml --tags lab_vast_vip_routes` | `EXTRA_VARS`; re-aligns the VIP policy routes once; the host timer repeats it every 60 s. |
+| `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; registers the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and appends `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. Needs the running appliance and an installed OSAC; `prepare-suite` runs it when the VM is up. |
+| `clean-netris` | `scripts/netris-orphan-sweep.py --preserve-external-ip-pool` | `config` (`netris_password`) or `NETRIS_PASSWORD`, `NETRIS_K3S_KUBECONFIG`; deletes tenant `osac-*` Netris objects and keeps `osac-pool-*`, so the installed cluster stays usable. |
+| `netris-orphan-sweep` | `scripts/netris-orphan-sweep.py` | Same inputs; also deletes `osac-pool-*`. `destroy-ocp` runs it, because a fresh install otherwise collides with the previous ExternalIPPool CIDR. |
+| `clean-vast` | `scripts/vast-orphan-sweep.py` | `LAB_VAST_DOMAIN`, `LAB_VAST_MGMT_IP`, `LAB_VAST_ADMIN_USER`, `LAB_VAST_ADMIN_PASSWORD`, `DRY_RUN`; deletes the OSAC-owned VAST objects and keeps the lab's own. Skipped when the appliance is not running. `destroy-ocp` runs the same script. |
 | `destroy-full` | `playbooks/destroy-full.yml` | `EXTRA_VARS`; uses lab, DNS, and AWS settings. This tears down the complete lab. |
 | `access-doc` / `post-install` | Access-document playbook | `EXTRA_VARS`; uses OCP identity and OSAC namespace. `post-install` publishes the forwarded endpoints (see `ingress-forward`) and generates the access document. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `redeploy-fresh` / `redeploy-continue` | `scripts/redeploy-server.sh` | `DEPLOY_SUITE`, `EXTRA_VARS`; the script supports the `caas`, `maas`, and `bmaas` flows. `redeploy-fresh` destroys the lab and starts over; `redeploy-continue` resumes. |
@@ -376,6 +405,10 @@ catalog and `all.yml` list different keys.
 | `netris_k8s_manager_suites` | `[vmaas, full]` | `deploy-ocp playbook`, `prep-osac` |
 | `netris_private_allocation_cidr` | `10.0.0.0/8` | `prep-osac` |
 | `netris_extra_excluded_cidrs` | `[]` | `prep-osac` |
+| `netris_storage_endpoint_enabled` | `false` | `prep-osac`: adds the VAST CIDR to `global.networking.excludedIpv4Cidrs`, sets `operator.vendorControllers.vast`, and enables the `storageFulfillment` instance group with the VIP-pool supernet. Install-time only; `setup-storage` fails when the install lacked it. |
+| `netris_storage_endpoint_cidr` | `192.168.124.0/24` | `prep-osac` |
+| `netris_storage_vast_controller_endpoint` | `vast-csi-controller.osac-csi-backends.svc:50051` | `prep-osac` |
+| `netris_storage_vast_gateway` | `192.168.124.1` | `prep-osac` |
 
 ### VMaaS and CUDN EVPN
 
@@ -545,7 +578,9 @@ The VMaaS and stretched tests reach guests through a helper Pod, not `virtctl`. 
 `prep-osac` patches the cloned aap chart (`osac-aap/charts/aap/templates/config-as-code-secret.yaml`) to accept the lab's plain-HTTP Netris controller URL. There are no DNS settings: VMs use the cluster DNS that OVN-K DHCP gives, and bare metal uses the Netris default DHCP option set.
 
 `deploy-osac` writes `infra/netris/.env.infra` with `KUBECONFIG`, `OSAC_NAMESPACE`, `OSAC_VM_KUBECONFIG` and
-`OSAC_PULL_SECRET_PATH`. `setup-bmaas` appends the BMaaS keys (`OSAC_BMH_SSH_HOSTS`, `OSAC_BMI_INSTANCE_TYPE`,
+`OSAC_PULL_SECRET_PATH`. `deploy-storage` appends the `OSAC_STORAGE_*` endpoint keys while the VAST appliance runs
+(`deploy-osac` refreshes them too), and `setup-storage` adds `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`.
+`setup-bmaas` appends the BMaaS keys (`OSAC_BMH_SSH_HOSTS`, `OSAC_BMI_INSTANCE_TYPE`,
 `OSAC_BMI_NETWORK_INTERFACE`) that the contracts in `infra/netris/contracts/<test-suite>` require (`bmaas`,
 `stretched`, `full`; `vmaas` needs only `KUBECONFIG`, `OSAC_NAMESPACE`, `OSAC_VM_KUBECONFIG`). `setup-vmaas` adds `OSAC_NETRIS_VM_EXTERNAL_PATH_ENABLED=true` only when the `172.27.0.0/16`
 return path is acknowledged; only older osac checkouts read it.

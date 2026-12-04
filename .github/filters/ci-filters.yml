@@ -16,3 +16,13 @@ e2e-code:
 netris-infra:
   - 'infra/netris/**'
   - '!**/*.md'
+# The lab storage endpoint: the VAST role, its playbooks, scripts and the
+# storage targets. A change here can break the vmaas-netris-vast suite without
+# touching the rest of the Netris backend.
+vast-storage:
+  - 'infra/netris/roles/lab_vast_storage/**'
+  - 'infra/netris/roles/setup_osac_storage/**'
+  - 'infra/netris/playbooks/*storage*.yml'
+  - 'infra/netris/playbooks/capture-golden.yml'
+  - 'infra/netris/scripts/vast-*'
+  - 'infra/netris/vast-storage.md'

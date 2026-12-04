@@ -12,6 +12,16 @@ on:
         required: false
         type: string
         default: "vmaas"
+      storage-enabled:
+        description: "Deploy the lab VAST storage endpoint and register its tiers"
+        required: false
+        type: boolean
+        default: false
+      vast-golden-ref:
+        description: "Published VAST golden image (qcow2 + .meta OCI artifact) to pull"
+        required: false
+        type: string
+        default: "quay.io/osac-project/osac-vast-golden:latest"
       # Deprecated and ignored: osac main passes these until osac#2051 merges.
       # Delete both right after it does.
       suite:
@@ -320,7 +330,10 @@ jobs:
     env:
       ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
     outputs:
-      result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
+      result: >-
+        ${{ (steps.test.outcome == 'success'
+            && (inputs.storage-enabled == false || steps.storage_tests.outcome == 'success'))
+           && 'PASSED' || 'FAILED' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -373,6 +386,7 @@ jobs:
           OSAC_REPO: ${{ inputs.osac-repo }}
           OSAC_BRANCH: ${{ inputs.osac-branch }}
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          STORAGE_ENABLED: ${{ inputs.storage-enabled }}
         run: |
           case "${DEPLOY_SUITE}" in
             vmaas|full) ;;
@@ -382,6 +396,12 @@ jobs:
             sudo dnf install -y jq
           fi
           EXTRA_VARS='{"dns_server":"8.8.8.8","bare_metal_services":true}'
+          if [ "${STORAGE_ENABLED}" = "true" ]; then
+            # This suite is VMaaS-only, so it does not reserve bare-metal
+            # workers (the role's headroom check covers whatever runs).
+            EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c '. + {"netris_storage_endpoint_enabled": true, "bare_metal_services": false}')
+            echo "Storage endpoint enabled (bare_metal_services=false)"
+          fi
           declare -A OVERRIDES=(
             [osac_repo]="$OSAC_REPO"
             [osac_branch]="$OSAC_BRANCH"
@@ -508,14 +528,37 @@ jobs:
         run: |
           make deploy-osac INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}" OSAC_PREPARED=true
 
+      - name: Deploy the VAST storage endpoint
+        if: inputs.storage-enabled
+        timeout-minutes: 60
+        shell: bash
+        env:
+          VAST_GOLDEN_REF: ${{ inputs.vast-golden-ref }}
+        run: |
+          if ! command -v oras >/dev/null 2>&1; then
+            curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+              | sudo tar -xz -C /usr/local/bin oras
+          fi
+          oras version
+          make deploy-storage INFRA=netris EXTRA_VARS="{\"lab_vast_golden_ref\":\"${VAST_GOLDEN_REF}\"}"
+          make verify-storage INFRA=netris
+
       - name: Set up Netris test prerequisites
         shell: bash
         # setup-vmaas can spend up to 80 minutes in sequential readiness polling.
         timeout-minutes: 120
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
-          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
-        run: make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+          # The component image overrides from prepare-osac, like the other steps.
+          EXTRA_VARS: ${{ steps.prepare-osac.outputs.extra-vars }}
+          STORAGE_ENABLED: ${{ inputs.storage-enabled }}
+        run: |
+          if [ "${STORAGE_ENABLED}" = "true" ]; then
+            # prepare-suite is setup-<suite> plus setup-storage (backend + tiers).
+            make prepare-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+          else
+            make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+          fi
 
       - name: Run Netris E2E tests
         id: test
@@ -524,6 +567,17 @@ jobs:
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
         run: make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}"
+
+      # After the regular suite: a storage regression must not hide the VMaaS and
+      # billing results. The job result includes this step's outcome.
+      - name: Run storage-over-SNAT tests
+        id: storage_tests
+        if: inputs.storage-enabled
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -a && . infra/netris/.env.infra && set +a
+          make test-vmaas-storage
 
       - name: Gather infra diagnostics
         if: always()
@@ -576,13 +630,13 @@ jobs:
         with:
           namespace: osac-e2e-ci
           kubeconfig-path: ${{ steps.artifact-kubeconfig.outputs.path }}
-          artifact-name: ${{ inputs.deploy-suite }}-netris-artifacts
+          artifact-name: ${{ inputs.deploy-suite }}-netris-artifacts${{ inputs.storage-enabled && '-vast' || '' }}
 
       - name: Gather EC2 runner artifacts
         if: always()
         uses: ./.github/actions/gather-ec2-runner-artifacts
         with:
-          artifact-name: vmaas-netris-ec2-runner-logs  # one per suite: the merge queue runs both in one run
+          artifact-name: vmaas-netris-ec2-runner-logs${{ inputs.storage-enabled && '-vast' || '' }}  # one per suite: the merge queue runs both in one run
 
   teardown:
     needs: [provision, push-secrets, e2e]

@@ -1,0 +1,73 @@
+---
+# The VMaaS Netris suite with the lab VAST storage endpoint, started as its own run by the decision in e2e-pr.yml.
+# The policy maps `vmaas-netris-vast` to this workflow. Its run name and deepest job id must keep that suite id so
+# osac-ci can track this run and publish the result on the matching check line.
+#
+# It is the same deployment as vmaas-netris plus the storage endpoint: OSAC is
+# installed with netris_storage_endpoint_enabled=true, deploy-storage pulls the
+# published golden image (no local build), verify-storage gates on it, and
+# prepare-suite registers the vast-lab backend and its vast-nfs/vast-block tiers.
+name: E2E VMaaS Netris VAST PR suite
+run-name: "E2E suite · vmaas-netris-vast · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: The repository that holds the commit (a fork for a fork pull request), owner/name
+        required: true
+        type: string
+      sha:
+        description: The head commit to test
+        required: true
+        type: string
+      pr-number:
+        description: The pull request number
+        required: true
+        type: string
+      fork-pr-author:
+        description: Ignored (read from the pull request)
+        required: false
+        type: string
+        default: ""
+      fork-pr-author-association:
+        description: Ignored (read from the pull request)
+        required: false
+        type: string
+        default: ""
+      vast-golden-ref:
+        description: Published VAST golden image to pull
+        required: false
+        type: string
+        default: "quay.io/osac-project/osac-vast-golden:latest"
+
+permissions: {}
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: osac-project/osac-ci/.github/workflows/suite-inputs.yml@728d1b064cdbfa429c68ce5bc5a35b47b6c127d7  # v1.3.10
+    with:
+      repo: ${{ inputs.repo }}
+      sha: ${{ inputs.sha }}
+      pr-number: ${{ inputs.pr-number }}
+
+  vmaas-netris-vast:
+    needs: verify
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-vmaas-netris-full-install.yml
+    with:
+      deploy-suite: vmaas
+      storage-enabled: true
+      vast-golden-ref: ${{ inputs.vast-golden-ref }}
+      test-infra-repository: ${{ inputs.repo }}
+      test-infra-ref: ${{ inputs.sha }}
+      test-infra-sha: ${{ inputs.sha }}
+      pr-repository: ${{ inputs.repo }}
+      pr-sha: ${{ inputs.sha }}
+      pr-number: ${{ inputs.pr-number }}
+      fork-pr-author-association: ${{ needs.verify.outputs.fork-association }}
