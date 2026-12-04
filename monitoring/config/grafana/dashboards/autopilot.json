@@ -1609,15 +1609,15 @@
     {
       "id": 22,
       "type": "timeseries",
-      "title": "Merges per day, by how they were merged",
-      "description": "Pull requests merged, by verdict: queue (the merge queue merged it), clean (every required check had passed), forced (a person merged while a required check was missing, failed or still running) and unknown (the rules could not be read). Counted from when the service started: the history log has every merge.",
+      "title": "Merges in the last 24 hours, by how they were merged",
+      "description": "A rolling count of the pull requests merged in the last 24 hours, by verdict: queue (the merge queue merged it), clean (every required check had passed), forced (a person merged while a required check was missing, failed or still running) and unknown (the rules could not be read). Counted from the service's history.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 10,
         "x": 0,
         "y": 37
       },
@@ -1625,15 +1625,15 @@
         "defaults": {
           "unit": "none",
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 1,
-            "fillOpacity": 70,
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
             "showPoints": "never",
             "spanNulls": false,
             "axisPlacement": "auto",
             "axisSoftMin": 0,
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             },
             "barAlignment": 0,
@@ -1736,7 +1736,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (verdict) (increase(autopilot_merges_total[1d]))",
+          "expr": "sum by (verdict) (autopilot_merges_recent{window=\"24h\"})",
           "legendFormat": "{{verdict}}",
           "refId": "A"
         }
@@ -1746,15 +1746,15 @@
       "id": 23,
       "type": "table",
       "title": "Forced merges, last 30 days",
-      "description": "Who merged a pull request past a required check, and in which repository. The time, the pull request and the checks that were missing are in the history log (`osac-ci history ... show`) and in the service log as `merge` events.",
+      "description": "Each pull request that was merged past a required check: when, who, and the checks that were missing. The pull request number opens the pull request.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 14,
+        "x": 10,
         "y": 37
       },
       "fieldConfig": {
@@ -1766,7 +1766,6 @@
             },
             "filterable": true
           },
-          "decimals": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1783,12 +1782,46 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Forced merges"
+              "options": "Merged"
             },
             "properties": [
               {
+                "id": "unit",
+                "value": "dateTimeAsLocal"
+              },
+              {
                 "id": "custom.width",
-                "value": 130
+                "value": 210
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pull request"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 140
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the pull request",
+                    "targetBlank": true,
+                    "url": "https://github.com/${__data.fields.Repository}/pull/${__value.raw}"
+                  }
+                ]
               }
             ]
           }
@@ -1798,7 +1831,7 @@
         "showHeader": true,
         "sortBy": [
           {
-            "displayName": "Forced merges",
+            "displayName": "Merged",
             "desc": true
           }
         ],
@@ -1812,7 +1845,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sort_desc(sum by (repo, by) (increase(autopilot_forced_merges_total[30d])))",
+          "expr": "autopilot_forced_merge_timestamp_seconds * 1000",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1825,17 +1858,24 @@
           "id": "organize",
           "options": {
             "excludeByName": {
-              "Time": true
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true
             },
             "renameByName": {
+              "Value": "Merged",
+              "pr": "Pull request",
               "repo": "Repository",
               "by": "Merged by",
-              "Value": "Forced merges"
+              "missing": "Checks missing"
             },
             "indexByName": {
-              "repo": 0,
-              "by": 1,
-              "Value": 2
+              "Value": 0,
+              "pr": 1,
+              "repo": 2,
+              "by": 3,
+              "missing": 4
             }
           }
         }

@@ -25,8 +25,8 @@ METRICS = {
     "autopilot_github_requests_total",
     "autopilot_events_total",
     "autopilot_rate_remaining",
-    "autopilot_merges_total",
-    "autopilot_forced_merges_total",
+    "autopilot_merges_recent",
+    "autopilot_forced_merge_timestamp_seconds",
     "up",
 }
 KINDS = {
@@ -127,15 +127,29 @@ def test_the_restart_panel_does_not_claim_more_than_a_counter_reset_shows() -> N
     assert "missed" in panel["description"], "say that a restart can go unseen"
 
 
-def test_the_merges_row_shows_how_pull_requests_were_merged_and_who_forced_one() -> None:
+def test_the_merges_row_shows_how_pull_requests_were_merged_and_which_ones_were_forced() -> None:
     by_title = {p["title"]: p for p in panels()}
-    merges = by_title["Merges per day, by how they were merged"]
-    assert "autopilot_merges_total" in merges["targets"][0]["expr"] and "verdict" in merges["targets"][0]["expr"]
+    merges = by_title["Merges in the last 24 hours, by how they were merged"]
+    expr = merges["targets"][0]["expr"]
+    assert "autopilot_merges_recent" in expr and 'window="24h"' in expr and "by (verdict)" in expr
     colours = {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"] for o in merges["fieldConfig"]["overrides"]}
     assert colours["forced"] == "red", "a force merge is the one that stands out"
     forced = by_title["Forced merges, last 30 days"]
-    assert forced["type"] == "table" and "by (repo, by)" in forced["targets"][0]["expr"], "per person and repository"
-    assert forced["targets"][0].get("instant"), "a table of now, not a range"
+    assert forced["type"] == "table" and forced["targets"][0].get("instant"), "a table of now, not a range"
+    assert "autopilot_forced_merge_timestamp_seconds * 1000" in forced["targets"][0]["expr"], "the value is the time, in ms"
+
+
+def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:
+    forced = {p["title"]: p for p in panels()}["Forced merges, last 30 days"]
+    rename = forced["transformations"][0]["options"]["renameByName"]
+    assert rename == {"Value": "Merged", "pr": "Pull request", "repo": "Repository", "by": "Merged by",
+                      "missing": "Checks missing"}  # fmt: skip
+    overrides = {o["matcher"]["options"]: {p["id"]: p["value"] for p in o["properties"]} for o in forced["fieldConfig"]["overrides"]}
+    link = overrides["Pull request"]["links"][0]
+    assert link["url"] == "https://github.com/${__data.fields.Repository}/pull/${__value.raw}" and link["targetBlank"]
+    assert "Repository" in rename.values(), "the link is built from the column the table shows"
+    assert overrides["Merged"]["unit"] == "dateTimeAsLocal", "a time a person reads, not epoch milliseconds"
+    assert forced["options"]["sortBy"] == [{"displayName": "Merged", "desc": True}], "the latest first"
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
