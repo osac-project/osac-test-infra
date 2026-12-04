@@ -276,10 +276,15 @@ jobs:
 
       - name: Smoke check on the provisioned runner
         shell: bash
+        # The revision goes through the environment: GitHub substitutes the
+        # value literally, so a ref that contains shell syntax (a branch name
+        # may contain `$(`, backticks and `;`) is printed and never executed.
+        env:
+          REVISION_UNDER_TEST: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}
         run: |
           set -euo pipefail
           echo "Runner: $(hostname) ($(uname -m))"
-          echo "Runner under test: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}"
+          echo "Runner under test: ${REVISION_UNDER_TEST}"
           # One check per tool. `command -v a b c` exits 0 when only one of
           # them exists, so a single combined line would pass with a tool
           # missing.
