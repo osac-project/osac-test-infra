@@ -94,7 +94,7 @@ def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
 def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None:
     for title, expr in queries():
         names = set(re.findall(r"\b(autopilot_[a-z_]+|up)\b", expr))
-        assert names, title
+        assert names or "vector(" in expr, title  # a query reads a metric, or is a stated estimate (the cost row)
         assert names <= METRICS, f"{title}: {names - METRICS}"
         for matcher in re.findall(r'kind=~?"([^"]+)"', expr):
             assert set(matcher.split("|")) <= KINDS, f"{title}: {set(matcher.split('|')) - KINDS}"
@@ -115,7 +115,7 @@ def test_the_questions_asked_first_are_answered_by_words_and_by_colour() -> None
 
 def test_headline_stats_read_now_and_show_no_data_when_the_service_is_gone() -> None:
     """A stat over the range would keep showing the last value from before an outage."""
-    top = [p for p in panels() if p["type"] == "stat"]
+    top = [p for p in panels() if p["type"] == "stat" and p["gridPos"]["y"] == 1]  # the headline row
     assert len(top) == 8
     for panel in top:
         assert all(t.get("instant") for t in panel["targets"]), f"{panel['title']} must use an instant query"
@@ -160,6 +160,21 @@ def test_the_merges_are_shown_against_what_the_gate_said() -> None:
     assert panel["type"] == "table" and panel["targets"][0].get("instant")
     rename = panel["transformations"][0]["options"]["renameByName"]
     assert rename["gate"] == "Gate said" and rename["verdict"] == "How merged"
+
+
+def test_the_cost_row_is_a_stated_estimate_and_its_items_add_up_to_the_total() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    month = by_title["Estimated per month"]
+    assert "estimate" in month["description"].lower() and "Cost Explorer" in month["description"], "not a bill"
+    total = float(re.fullmatch(r"vector\(([0-9.]+)\)", month["targets"][0]["expr"]).group(1))  # type: ignore[union-attr]
+    items = by_title["Estimated cost per month, by item"]["targets"]
+    values = [float(re.match(r"label_replace\(vector\(([0-9.]+)\)", t["expr"]).group(1)) for t in items]  # type: ignore[union-attr]
+    assert abs(sum(values) - total) < 0.06, f"the items add up to {sum(values)}, the total says {total}"
+    day = by_title["Estimated per day"]["targets"][0]["expr"]
+    assert f"vector({total:g} / 30.4)" == day, "the day is the month over 30.4 days"
+    for panel in (month, by_title["Estimated per day"], by_title["Estimated cost per month, by item"]):
+        assert panel["fieldConfig"]["defaults"]["unit"] == "currencyUSD", panel["title"]
+    assert "About the cost" in by_title and "Name" in by_title["About the cost"]["options"]["content"]
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
