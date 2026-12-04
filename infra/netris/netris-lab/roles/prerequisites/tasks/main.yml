@@ -147,6 +147,13 @@
   changed_when: false
   failed_when: false
 
+# GitHub release downloads from the EC2 runners intermittently answer HTTP 618
+# within ~50ms. curl's plain --retry only retries 408/429/5xx, so one such
+# answer failed the whole job. --retry-all-errors retries it; when every
+# attempt fails, the headers of each redirect hop and the response body are
+# printed so the log shows which host answered and what it said. The redirect
+# target carries a signed query string, so the log names the requested URL and
+# strips the query from Location headers.
 - name: Install grpcurl
   ansible.builtin.shell:
     cmd: |
@@ -156,12 +163,27 @@
       grpcurl_url="https://github.com/fullstorydev/grpcurl/releases/download/v${grpcurl_version}"
       grpcurl_tmp="$(mktemp -d)"
       trap 'rm -rf "${grpcurl_tmp}"' EXIT
-      curl --fail --location --retry 5 --retry-delay 2 \
-        --output "${grpcurl_tmp}/${grpcurl_tarball}" \
-        "${grpcurl_url}/${grpcurl_tarball}"
-      curl --fail --location --retry 5 --retry-delay 2 \
-        --output "${grpcurl_tmp}/checksums.txt" \
-        "${grpcurl_url}/grpcurl_${grpcurl_version}_checksums.txt"
+      fetch() {
+        local url="$1" out="$2" rc
+        curl --fail-with-body --location \
+          --retry 5 --retry-all-errors --retry-delay 10 \
+          --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+          --dump-header "${grpcurl_tmp}/headers" \
+          --write-out "grpcurl-download: ${url} http=%{http_code} redirects=%{num_redirects} ip=%{remote_ip} time=%{time_total}s\n" \
+          --output "${out}" "${url}" && return 0
+        rc=$?
+        {
+          echo "grpcurl-download: FAILED ${url} (curl exit ${rc})"
+          echo "grpcurl-download: response headers of the last attempt, every redirect hop:"
+          sed -E 's/^([Ll]ocation: [^?]*)\?.*/\1?<query removed>/' "${grpcurl_tmp}/headers" 2>/dev/null || true
+          echo "grpcurl-download: first 2 KiB of the last response body:"
+          head -c 2048 "${out}" 2>/dev/null || true
+          echo
+        } >&2
+        return "${rc}"
+      }
+      fetch "${grpcurl_url}/${grpcurl_tarball}" "${grpcurl_tmp}/${grpcurl_tarball}"
+      fetch "${grpcurl_url}/grpcurl_${grpcurl_version}_checksums.txt" "${grpcurl_tmp}/checksums.txt"
       grep " ${grpcurl_tarball}$" "${grpcurl_tmp}/checksums.txt" \
         | sed "s|${grpcurl_tarball}|${grpcurl_tmp}/${grpcurl_tarball}|" \
         | sha256sum --check -

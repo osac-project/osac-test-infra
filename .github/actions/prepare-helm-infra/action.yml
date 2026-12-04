@@ -33,7 +33,18 @@ runs:
       run: |
         mkdir -p "$CACHE_DIR" charts/osac-infra/charts
         cp -a "$CACHE_DIR/." charts/osac-infra/charts/
-        make helm-infra-deps
+        # On a cache miss helm downloads the charts from GitHub releases, which
+        # intermittently answer HTTP 618 (jwt:expired). helm has no retry, so
+        # retry the target; archives already vendored are not fetched again.
+        for attempt in 1 2 3 4 5; do
+          make helm-infra-deps && break
+          if [ "$attempt" -eq 5 ]; then
+            echo "helm-infra-deps failed $attempt times" >&2
+            exit 1
+          fi
+          echo "helm-infra-deps failed (attempt $attempt of 5); retrying in 15s" >&2
+          sleep 15
+        done
         cp charts/osac-infra/charts/*.tgz "$CACHE_DIR/"
 
     - name: Save infrastructure Helm charts
