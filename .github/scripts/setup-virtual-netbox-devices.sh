@@ -36,8 +36,10 @@
 #                      `netbox` Route the osac-infra chart creates in
 #                      NETBOX_NAMESPACE, verified against the router's CA
 #                      chain (openshift-ingress/router-certs-default).
-#   NETBOX_TOKEN     — NetBox API token. Default: the api_token key of the
-#                      superuser Secret the NetBox chart pre-provisions.
+#   NETBOX_TOKEN     — NetBox API token. Default: the token key of the
+#                      netbox-api-token Secret in INSTALLER_NAMESPACE —
+#                      the one the osac-infra seed Job provisions and
+#                      keeps valid on every install.
 #
 # The raw inventory is written to
 #   ${HOME}/virtual-bmh-inventory-${CLONE_NAME}.json
@@ -50,7 +52,8 @@ BMH_COUNT="${BMH_COUNT:-2}"
 SUSHY_PORT="${SUSHY_PORT:-8000}"
 SUSHY_CACHE_PORT="${SUSHY_CACHE_PORT:-8080}"
 NETBOX_NAMESPACE="${NETBOX_NAMESPACE:-osac-infra}"
-NETBOX_SECRET="${NETBOX_SECRET:-osac-infra-netbox-superuser}"
+NETBOX_SECRET="${NETBOX_SECRET:-netbox-api-token}"
+TOKEN_NAMESPACE="${TOKEN_NAMESPACE:-${INSTALLER_NAMESPACE:-osac}}"
 
 CT_NETWORK="test-infra-net-${CLONE_NAME}"
 VM_DISK_DIR="/tmp/virtual-bmh-disks-${CLONE_NAME}"
@@ -127,16 +130,17 @@ uv --directory "${REPO_ROOT}" run --frozen \
   python3 "${SCRIPT_DIR}/manage-virtual-bmh-vms.py" create "${VM_ARGS[@]}"
 
 # --- Fetch the NetBox API token ---
-# The chart pre-provisions the superuser's token in the Secret's api_token
-# key. Never printed, never passed on a command line.
+# The osac-infra seed Job provisions this token and re-provisions it when
+# NetBox rejects it, so it is the one source that is always valid. Never
+# printed, never passed on a command line.
 if [[ -z "${NETBOX_TOKEN:-}" ]]; then
-  NETBOX_TOKEN="$(oc get secret "${NETBOX_SECRET}" -n "${NETBOX_NAMESPACE}" \
-    -o jsonpath='{.data.api_token}' | base64 -d)" || {
-    echo "ERROR: could not read the NetBox superuser Secret ${NETBOX_SECRET} (key api_token) in namespace ${NETBOX_NAMESPACE}." >&2
+  NETBOX_TOKEN="$(oc get secret "${NETBOX_SECRET}" -n "${TOKEN_NAMESPACE}" \
+    -o jsonpath='{.data.token}' | base64 -d)" || {
+    echo "ERROR: could not read the NetBox token Secret ${NETBOX_SECRET} (key token) in namespace ${TOKEN_NAMESPACE}." >&2
     exit 1
   }
   if [[ -z "${NETBOX_TOKEN}" ]]; then
-    echo "ERROR: Secret ${NETBOX_SECRET} in namespace ${NETBOX_NAMESPACE} has no api_token key." >&2
+    echo "ERROR: Secret ${NETBOX_SECRET} in namespace ${TOKEN_NAMESPACE} has no token key." >&2
     exit 1
   fi
 fi
