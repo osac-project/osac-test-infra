@@ -164,6 +164,12 @@ if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     add_split_image "${BMF_OPERATOR_IMAGE:-}" bmf.image.repository bmf.image.tag bmf.image.pullPolicy
     add_image "${OSAC_AAP_IMAGE:-}" aap.bootstrap.image
     add_image "${OSAC_AAP_IMAGE:-}" aap.configAsCode.eeImage
+    # The AAP worker runs on the SNO node, where build-osac-images.sh loaded
+    # this EE locally. Tell AAP to use that copy without trying an unreachable
+    # registry (the other three components use IfNotPresent above).
+    if [[ -n "${OSAC_AAP_IMAGE:-}" ]]; then
+        extra_helm+=" --set-string aap.configAsCode.eeImagePull=missing"
+    fi
     (cd "$INSTALLER_DIR" && \
         KUBECONFIG="$KUBECONFIG" \
         make install \

@@ -378,9 +378,8 @@ jobs:
         shell: bash
         env:
           GITHUB_RUN_ID: ${{ github.run_id }}
-          # The script appends the resolved commit and the four image tags to
-          # this file; the next step reads them as outputs.
-          GITHUB_OUTPUT: ${{ runner.temp }}/osac-images.out
+          # GitHub provides GITHUB_OUTPUT for this step. The build script writes
+          # the resolved commit and image tags there for the install step.
           OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
           OSAC_BRANCH: ${{ inputs.osac-ref }}
         run: |
@@ -388,7 +387,6 @@ jobs:
           : > "$GITHUB_OUTPUT"
           infra/agentless-net/scripts/build-osac-images.sh
           echo "--- images built at this commit ---"
-          cat "$GITHUB_OUTPUT"
 
       - name: Install OSAC (BMaaS profile)
         timeout-minutes: 90
