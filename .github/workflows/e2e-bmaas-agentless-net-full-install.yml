@@ -4,12 +4,14 @@ name: E2E BMaaS Agentless-Net Full Install
 permissions:
   contents: read
 
-# Phase 1 of the BMaaS Agentless-Net suite: the job wiring only.
-# It provisions the ephemeral EC2 runner, pushes the lab secrets and runs a
-# short smoke check on the box, then tears the runner down. No SNO, no OSAC,
-# no fabric and no BMI are deployed yet -- that arrives in a later change.
-# The point of this change is to show that the job starts, finishes in a
-# minute or two, and can be triggered from a pull request.
+# The BMaaS Agentless-Net suite, wired end to end but not yet deploying
+# anything. It provisions an ephemeral EC2 runner, stages the lab secrets on
+# it, runs a short check that the runner and the secrets are usable, and tears
+# the runner down. A run takes a few minutes.
+#
+# What it deliberately does not do: deploy SNO, install OSAC, stand up the
+# containerlab fabric, or create a BMI. Those arrive on top of this change,
+# which keeps to the wiring so it can be reviewed and proven green on its own.
 on:
   workflow_call:
     inputs:
@@ -166,14 +168,16 @@ jobs:
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds }}
 
-  # Vault stays on the orchestrator. The box only receives the staged files.
+  # Vault is reachable from the orchestrator, not from the box, so the
+  # secrets are fetched here and copied over. The box ends up with plain staged
+  # files and nothing else.
   #
-  # Shared fetcher by design: this job runs the existing agentless-net secrets
-  # script unchanged. Its filename says "caas", but its content is
-  # backend-neutral -- it only scp's the pull secret, AAP license and DNS config
-  # to the staging directory. Copying it or renaming it would duplicate the
-  # script (or touch the CaaS workflow) for a name-only difference, so BMaaS and
-  # CaaS share it. A later change can rename it once nothing is CaaS-only.
+  # The copy step reuses scripts/ec2-runner/push-caas-agentless-net-secrets.sh
+  # unchanged. The name says "caas" but the script is not CaaS-specific: it
+  # copies the pull secret, the AAP license and the DNS config into the staging
+  # directory, which is the same for both labs. Copying or renaming it would
+  # duplicate the script, or touch the CaaS workflow, for a name-only
+  # difference -- so the two labs share it.
   push-secrets:
     needs: provision
     runs-on: ${{ inputs.orchestrator-runner-label }}
@@ -235,9 +239,9 @@ jobs:
           role-id: ${{ steps.setup.outputs.role-id }}
           secret-id: ${{ steps.setup.outputs.secret-id }}
 
-      # Reuses the shared agentless-net fetcher (see the job comment above):
-      # the CaaS and BMaaS labs stage the same three files, so one script
-      # serves both. Nothing in this change edits that script or the CaaS suite.
+      # The shared agentless-net fetcher, explained above the job: both labs
+      # stage the same three files. Neither the script nor the CaaS suite is
+      # changed by this pull request.
       - name: Push secrets to ephemeral host
         shell: bash
         env:
@@ -253,8 +257,9 @@ jobs:
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-caas-agentless-net-secrets.sh
 
-  # Phase 1: prove the job runs on the provisioned box and can reach the
-  # staged secrets. No SNO, OSAC, fabric or BMI yet.
+  # Runs on the provisioned runner. For now it proves only what a wiring
+  # mistake would break: the runner has the tools the later steps need, and
+  # the orchestrator managed to stage the lab secrets on it.
   e2e:
     needs: [provision, push-secrets]
     runs-on: ${{ needs.provision.outputs.runner-label }}
@@ -275,8 +280,9 @@ jobs:
           set -euo pipefail
           echo "Runner: $(hostname) ($(uname -m))"
           echo "Runner under test: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}"
-          # One per tool: `command -v a b c` exits 0 when any one exists,
-          # so a combined check would pass with a required tool missing.
+          # One check per tool. `command -v a b c` exits 0 when only one of
+          # them exists, so a single combined line would pass with a tool
+          # missing.
           command -v ansible-playbook
           command -v make
           command -v podman
