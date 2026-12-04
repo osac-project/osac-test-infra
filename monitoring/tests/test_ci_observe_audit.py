@@ -910,6 +910,33 @@ def test_a_rate_limit_that_names_a_short_wait_is_waited_out(flaky):
     assert pauses == [7]
 
 
+def test_a_rate_limit_with_no_named_wait_backs_off_from_a_minute(flaky):
+    run, pauses, _ = flaky
+    assert run([_http_error(429), _http_error(429), _Answer({"ok": 1})]) == {"ok": 1}
+    assert pauses == [60, 120]
+
+
+def test_the_rate_limit_retries_are_bounded_too(flaky):
+    run, pauses, calls = flaky
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        run([_http_error(429)] * 10)
+    assert caught.value.code == 429
+    assert pauses == list(audit.RATE_LIMIT_PAUSES) and len(calls) == len(audit.RATE_LIMIT_PAUSES) + 1
+
+
+def test_a_429_that_names_a_short_wait_uses_it(flaky):
+    run, pauses, _ = flaky
+    assert run([_http_error(429, **{"Retry-After": "5"}), _Answer({"ok": 1})]) == {"ok": 1}
+    assert pauses == [5]
+
+
+def test_a_429_with_an_exhausted_primary_limit_fails_at_once(flaky):
+    run, pauses, calls = flaky
+    with pytest.raises(urllib.error.HTTPError):
+        run([_http_error(429, **{"X-RateLimit-Remaining": "0"}), _Answer({"ok": 1})])
+    assert pauses == [] and len(calls) == 1
+
+
 @pytest.mark.parametrize("headers", [{"Retry-After": "600"}, {"X-RateLimit-Remaining": "0"}, {}])
 def test_a_forbidden_answer_with_no_short_wait_fails_at_once(flaky, headers):
     run, pauses, calls = flaky

@@ -77,6 +77,9 @@ API = os.getenv("API_URL", "https://api.github.com")
 # used to end the whole run: the old JSON stayed and the "audit has not
 # completed" alert fired. A call is retried after these pauses, in seconds.
 RETRY_PAUSES = (2, 5, 15, 30)
+# A 429 that names no wait is a secondary rate limit: GitHub asks for at least
+# a minute, and for longer each time it comes back.
+RATE_LIMIT_PAUSES = (60, 120, 240, 480)
 TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_AFTER = 120  # a longer "Retry-After" is not waited out: the call fails
 ORG = os.getenv("GITHUB_ORG", "osac-project")
@@ -200,8 +203,12 @@ class GitHub:
             return None
         if retry_after and retry_after.isdigit():
             return int(retry_after) if int(retry_after) <= MAX_RETRY_AFTER else None
-        if error.code == 403 and not retry_after:
+        if headers and headers.get("X-RateLimit-Remaining") == "0":
             return None  # an exhausted primary limit resets at a fixed time, far beyond a pause
+        if error.code == 403:
+            return None  # forbidden with no wait named: a permission, not a limit
+        if error.code == 429:
+            return RATE_LIMIT_PAUSES[attempt]
         return RETRY_PAUSES[attempt]
 
     def get(self, path):
