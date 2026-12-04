@@ -300,28 +300,37 @@ jobs:
             echo "Building image from ${COMPONENT_FILE}..."
             podman build -t "${COMPONENT_TAG}" -f "${SRC}/${COMPONENT_FILE}" "${SRC}"
           fi
+          echo "COMPONENT_IMAGE=${COMPONENT_TAG}" >> "$GITHUB_ENV"
 
-          # Build OSAC CLI from source when the component is fulfillment-service
-          if [[ "${COMPONENT_REPO}" == *"fulfillment-service"* ]]; then
-            echo "Building osac CLI from source..."
-            (cd "${SRC}" && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/osac-cli-bin" ./cmd/osac)
+          # Test with the CLI from the fulfillment-service image under test,
+          # including when the image was built from the OSAC monorepo.
+          if [[ "${COMPONENT_IMAGE_KEY}" == service.images.service ||
+                "${COMPONENT_IMAGE_KEY}" == service.images.service.repository ]]; then
+            cli_container=$(podman create "${COMPONENT_TAG}")
+            trap 'podman rm -f "${cli_container}" >/dev/null 2>&1 || true' EXIT
+            podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
+            podman rm "${cli_container}" >/dev/null
+            trap - EXIT
+            chmod +x "$RUNNER_TEMP/osac-cli-bin"
             echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
           fi
 
-          # Load image onto the cluster node so CRI-O can use it locally.
+          # Load the image onto every cluster node so CRI-O can use it locally.
           # On RHCOS, root podman and CRI-O share /var/lib/containers/storage,
           # so 'podman load' via oc debug makes the image available to the kubelet.
-          NODE_NAME=$(oc get nodes -o jsonpath='{.items[0].metadata.name}')
+          mapfile -t NODE_NAMES < <(oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+          (( ${#NODE_NAMES[@]} > 0 )) || { echo "No cluster nodes found" >&2; exit 1; }
+          for NODE_NAME in "${NODE_NAMES[@]}"; do
+            echo "Loading image onto node ${NODE_NAME}..."
+            podman save "${COMPONENT_TAG}" | \
+              oc debug "node/${NODE_NAME}" -t=false -- \
+                chroot /host podman load
+          done
 
-          echo "Loading image onto node ${NODE_NAME}..."
-          podman save "${COMPONENT_TAG}" | \
-            oc debug "node/${NODE_NAME}" -t=false -- \
-              chroot /host podman load
-
-          # Pass image tag and component metadata for teardown and downstream steps
-          echo "COMPONENT_IMAGE=${COMPONENT_TAG}" >> "$GITHUB_ENV"
+          # Pass component metadata for downstream steps
           echo "COMPONENT_REPO_NAME=${COMPONENT_REPO}" >> "$GITHUB_ENV"
           echo "COMPONENT_REF_NAME=${COMPONENT_REF}" >> "$GITHUB_ENV"
+          echo "COMPONENT_SHA=$(git -C "${SRC}" rev-parse HEAD)" >> "$GITHUB_ENV"
 
           rm -rf "$RUNNER_TEMP/component-src"
 
@@ -371,6 +380,8 @@ jobs:
 
           # 3. Apply KubeletConfig to increase maxPods to 500
           echo "Applying KubeletConfig (maxPods: 500)..."
+          PREVIOUS_MASTER_CONFIG=$(oc get mcp/master -o jsonpath='{.spec.configuration.name}')
+          [[ -n "${PREVIOUS_MASTER_CONFIG}" ]] || { echo "Master MCP has no rendered configuration" >&2; exit 1; }
           cat <<'KUBELET_EOF' | oc apply -f -
           apiVersion: machineconfiguration.openshift.io/v1
           kind: KubeletConfig
@@ -383,8 +394,17 @@ jobs:
             kubeletConfig:
               maxPods: 500
           KUBELET_EOF
-          echo "Waiting for MCP master to finish updating (node will reboot on SNO)..."
-          oc wait --for=condition=Updated mcp/master --timeout=1800s
+          echo "Waiting for a new master configuration to finish updating (node will reboot on SNO)..."
+          deadline=$((SECONDS + 1800))
+          until oc get mcp/master -o json | jq -e --arg previous "${PREVIOUS_MASTER_CONFIG}" '
+            .spec.configuration.name != "" and
+            .spec.configuration.name != $previous and
+            .status.configuration.name == .spec.configuration.name and
+            any(.status.conditions[]?; .type == "Updated" and .status == "True")
+          ' >/dev/null; do
+            (( SECONDS < deadline )) || { echo "New master configuration did not finish within 30 minutes" >&2; exit 1; }
+            sleep 15
+          done
           echo "Waiting 180s for MCP to settle..."
           sleep 180
           # On SNO the node can reboot after the first MCP wait has already
@@ -466,10 +486,40 @@ jobs:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           AAP_LICENSE_FILE: ${{ runner.temp }}/aap-license.zip
           OSAC_NAMESPACE: ${{ inputs.namespace }}
+          COMPONENT_IMAGE_KEY: ${{ inputs.component-image-key }}
         run: |
           cd "$INSTALLER_DIR"
+          SET_ARGS=()
+          if [[ -n "${COMPONENT_IMAGE:-}" ]]; then
+            [[ "${COMPONENT_IMAGE_KEY}" =~ ^[A-Za-z][A-Za-z0-9._-]*$ ]] || {
+              echo "Invalid component image key" >&2
+              exit 2
+            }
+            # The current chart models fulfillment-service as repository/tag;
+            # accept the legacy scalar key as an alias for that image.
+            if [[ "${COMPONENT_IMAGE_KEY}" == service.images.service ]]; then
+              COMPONENT_IMAGE_KEY=service.images.service.repository
+            fi
+            if [[ "${COMPONENT_IMAGE_KEY}" == *.repository ]]; then
+              IMAGE_REPOSITORY="${COMPONENT_IMAGE%:*}"
+              IMAGE_TAG="${COMPONENT_IMAGE##*:}"
+              IMAGE_PREFIX="${COMPONENT_IMAGE_KEY%.repository}"
+              SET_ARGS+=(--set-string "${COMPONENT_IMAGE_KEY}=${IMAGE_REPOSITORY}")
+              SET_ARGS+=(--set-string "${IMAGE_PREFIX}.tag=${IMAGE_TAG}")
+              SET_ARGS+=(--set-string "${IMAGE_PREFIX}.pullPolicy=IfNotPresent")
+            else
+              SET_ARGS+=(--set-string "${COMPONENT_IMAGE_KEY}=${COMPONENT_IMAGE}")
+            fi
+            if [[ "${COMPONENT_IMAGE_KEY}" == aap.bootstrap.image ]]; then
+              SET_ARGS+=(--set-string "aap.configAsCode.projectGitUri=https://github.com/${COMPONENT_REPO_NAME}")
+              SET_ARGS+=(--set-string "aap.configAsCode.projectGitBranch=${COMPONENT_SHA}")
+            elif [[ "${COMPONENT_IMAGE_KEY}" == aap.configAsCode.eeImage ]]; then
+              SET_ARGS+=(--set-string "aap.configAsCode.eeImagePull=missing")
+            fi
+          fi
           make install-osac AAP_LICENSE_FILE="$AAP_LICENSE_FILE" \
-            PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}"
+            PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}" \
+            EXTRA_HELM_ARGS="${SET_ARGS[*]}"
           for tenant in "${OSAC_NAMESPACE}" shared; do
             oc apply -f - <<EOF
           apiVersion: osac.openshift.io/v1alpha1
