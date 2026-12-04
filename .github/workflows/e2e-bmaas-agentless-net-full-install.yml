@@ -4,14 +4,19 @@ name: E2E BMaaS Agentless-Net Full Install
 permissions:
   contents: read
 
-# The BMaaS Agentless-Net suite, wired end to end but not yet deploying
-# anything. It provisions an ephemeral EC2 runner, stages the lab secrets on
-# it, runs a short check that the runner and the secrets are usable, and tears
-# the runner down. A run takes a few minutes.
+# The BMaaS Agentless-Net suite. It provisions an ephemeral EC2 runner, stages
+# the lab secrets on it, deploys the lab (SNO from the cached snapshot, OSAC
+# with the agentless-net values, then the containerlab fabric), and tears the
+# runner down.
 #
-# What it deliberately does not do: deploy SNO, install OSAC, stand up the
-# containerlab fabric, or create a BMI. Those arrive on top of this change,
-# which keeps to the wiring so it can be reviewed and proven green on its own.
+# It deliberately stops after the lab is deployed. It does not create a BMI or
+# run any BMaaS test: the BMaaS flow (BMI, networking checks) arrives on top
+# of this change, so the deploy can be reviewed and proven green on its own.
+#
+# Every deploy stage is a separate step with its own time limit, so a failed
+# run shows in the step list which stage stopped it. A failing stage also
+# prints the last lines of its own output next to its error, instead of leaving
+# them only inside the log file that drives the step.
 on:
   workflow_call:
     inputs:
@@ -20,6 +25,16 @@ on:
         required: false
         type: string
         default: "bmaas"
+      osac-repository:
+        description: "osac mono-repo to clone for the OSAC install (owner/name; empty means upstream)"
+        required: false
+        type: string
+        default: "osac-project/osac"
+      osac-ref:
+        description: "Branch, tag, or commit of the osac mono-repo to install (empty means main)"
+        required: false
+        type: string
+        default: ""
       instance-type:
         description: "EC2 instance type"
         required: false
@@ -257,15 +272,30 @@ jobs:
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-caas-agentless-net-secrets.sh
 
-  # Runs on the provisioned runner. For now it proves only what a wiring
-  # mistake would break: the runner has the tools the later steps need, and
-  # the orchestrator managed to stage the lab secrets on it.
+  # Runs on the provisioned runner, and it is the job that owns the lab: it
+  # stages the secrets where the backend scripts read them, then deploys SNO,
+  # OSAC and the fabric one step at a time.
+  #
+  # The job is named `e2e` because the pull-request check line is built from
+  # the suite id (`.github/e2e-policy.yml`) and that id must stay in the
+  # workflow's deepest job for osac-ci to attribute the run. Renaming it would
+  # break the check line.
   e2e:
     needs: [provision, push-secrets]
     runs-on: ${{ needs.provision.outputs.runner-label }}
-    timeout-minutes: 10
+    # 360 minutes. The worst case is the snapshot boot (SNO from the cached
+    # image), the OSAC Helm install, and the fabric bring-up in sequence. Each
+    # individual step has its own, shorter limit below.
+    timeout-minutes: 360
     permissions:
       contents: read
+
+    env:
+      # Every deploy stage streams its output into this file. A stage that
+      # fails prints the tail of it beside its error, so the cause is in the
+      # step log and in the build output, not only in a file to download.
+      DEPLOY_LOG: /tmp/agentless-net-deploy.log
+
     steps:
       - name: Checkout the revision under test
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -274,27 +304,135 @@ jobs:
           ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
           persist-credentials: false
 
-      - name: Smoke check on the provisioned runner
+      # push-secrets already copied the files to /root/agentless-net-secrets on
+      # the box, because the box cannot reach Vault itself. This step copies
+      # them from there to the paths the backend scripts read:
+      #   /root/pull-secret        deploy-ocp.sh and deploy-osac.sh
+      #   /root/.config/containers/auth.json  podman, for the image pulls
+      #   /root/aap-license.zip    deploy-osac.sh
+      #   infra/agentless-net/config  the Route 53 credentials deploy-osac.sh
+      #                               patches into cluster-fulfillment-ig
+      - name: Stage secrets into place
         shell: bash
-        # The revision goes through the environment: GitHub substitutes the
-        # value literally, so a ref that contains shell syntax (a branch name
-        # may contain `$(`, backticks and `;`) is printed and never executed.
-        env:
-          REVISION_UNDER_TEST: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}
         run: |
           set -euo pipefail
-          echo "Runner: $(hostname) ($(uname -m))"
-          echo "Runner under test: ${REVISION_UNDER_TEST}"
-          # One check per tool. `command -v a b c` exits 0 when only one of
-          # them exists, so a single combined line would pass with a tool
-          # missing.
-          command -v ansible-playbook
-          command -v make
-          command -v podman
-          test -f /root/agentless-net-secrets/pull-secret
-          test -f /root/agentless-net-secrets/license.zip
-          test -f /root/agentless-net-secrets/config
-          echo "Staged lab secrets are present; job wiring is OK."
+          staging=/root/agentless-net-secrets
+          for file in pull-secret license.zip config; do
+            if [ ! -f "${staging}/${file}" ]; then
+              echo "::error::${staging}/${file} was not staged by push-secrets; cannot deploy the lab."
+              exit 1
+            fi
+          done
+          cp "${staging}/pull-secret" /root/pull-secret
+          chmod 600 /root/pull-secret
+          mkdir -p /root/.config/containers
+          cp /root/pull-secret /root/.config/containers/auth.json
+          chmod 600 /root/.config/containers/auth.json
+          cp "${staging}/license.zip" /root/aap-license.zip
+          chmod 600 /root/aap-license.zip
+          cp "${staging}/config" infra/agentless-net/config
+          chmod 600 infra/agentless-net/config
+          echo "Lab secrets are in place."
+
+      - name: Install agentless-net prerequisites
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make -C infra/agentless-net setup-infra 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::setup-infra failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      - name: Boot SNO and fix DNS
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make -C infra/agentless-net deploy-ocp 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-ocp failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      - name: Install OSAC
+        timeout-minutes: 90
+        shell: bash
+        env:
+          # The backend script takes a git URL and a ref. The input is
+          # owner/name so a reviewer can see where the images come from; the
+          # default is the upstream repository the install always used.
+          OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
+          OSAC_BRANCH: ${{ inputs.osac-ref }}
+        run: |
+          set -euo pipefail
+          if ! make -C infra/agentless-net deploy-osac 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-osac failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+          # deploy-osac writes .env.infra; the fabric stage reads the management
+          # network and the kubeconfig from it. Print it so those values are in
+          # the log before the stage that uses them.
+          echo "=== infra/agentless-net/.env.infra ==="
+          cat infra/agentless-net/.env.infra
+
+      - name: Deploy the containerlab fabric
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-fabric failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      # The lab is up. Fail here if it is not, so this PR proves the deploy
+      # and the BMaaS flow (next PR) starts from a lab the job already
+      # confirmed. Nothing is created on the cluster yet.
+      - name: Confirm the lab is up
+        timeout-minutes: 10
+        shell: bash
+        env:
+          OSAC_NAMESPACE: osac-e2e-ci
+        run: |
+          set -euo pipefail
+          if [ ! -f infra/agentless-net/.mgmt-network ]; then
+            echo "::error::deploy-ocp did not record infra/agentless-net/.mgmt-network."
+            exit 1
+          fi
+          # shellcheck source=/dev/null
+          source infra/agentless-net/.mgmt-network
+          export KUBECONFIG
+          echo "--- OSAC pods in ${OSAC_NAMESPACE} ---"
+          oc get pods -n "$OSAC_NAMESPACE" --no-headers | awk '{print $3}' | sort | uniq -c
+          # The deploy waits for these two before it returns; this checks they
+          # still are.
+          oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" \
+            --for=condition=Available --timeout=120s
+          oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
+            --for=condition=Available --timeout=120s
+          echo "--- fabric containers ---"
+          docker ps --format '{{.Names}}' | grep '^clab-agentless-net-lab-' | sort
+          echo "Lab deployed; no BMI was created."
+
+      # Diagnostics of both kinds run before the box goes away: gather-infra
+      # collects host, containerlab, switch and cluster state, gather-e2e
+      # collects hosted-cluster state. Both are best-effort, so a problem in
+      # gathering a post-mortem cannot mark a deploy that worked as failed.
+      - name: Gather infra diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        run: make -C infra/agentless-net gather-infra
+
+      - name: Gather e2e diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        run: make -C infra/agentless-net gather-e2e
 
       - name: Gather EC2 runner artifacts
         if: always()
