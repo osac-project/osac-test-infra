@@ -716,7 +716,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_templates/{{ bmaas_bmi_template }}"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_templates/{{ bmaas_bmi_template }}"
     method: GET
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -731,7 +731,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -761,7 +761,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"

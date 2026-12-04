@@ -39,7 +39,7 @@
     # or BMHs. Let the controller finish deprovisioning and Ironic deregistration.
     - name: List BMIs before BMaaS teardown
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instances"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instances"
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
         validate_certs: false
@@ -48,7 +48,7 @@
 
     - name: Delete persistent BMIs from each test tenant
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instances/{{ item.id }}"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instances/{{ item.id }}"
         method: DELETE
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -61,7 +61,7 @@
 
     - name: Wait for persistent BMIs to release their BMHs
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instances"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instances"
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
         validate_certs: false
@@ -86,7 +86,7 @@
     # resolve the id from the list first.
     - name: List BMI catalog items
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
         method: GET
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -103,7 +103,7 @@
 
     - name: Delete BMI catalog item
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items/{{ _ci_id }}"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items/{{ _ci_id }}"
         method: DELETE
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -120,7 +120,7 @@
 
     - name: Delete auto-EIP BMI catalog item
       ansible.builtin.uri:
-        url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items/{{ _auto_eip_ci_id }}"
+        url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items/{{ _auto_eip_ci_id }}"
         method: DELETE
         headers:
           Authorization: "Bearer {{ _sa_token.stdout }}"
