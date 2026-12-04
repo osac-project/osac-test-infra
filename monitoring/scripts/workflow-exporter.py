@@ -214,6 +214,11 @@ in_progress_by_category = Gauge(
     "In-progress workflow runs by category (e2e, ai, lint, ci, automation, release)",
     ["org", "category"],
 )
+oldest_queued_age = Gauge(
+    "github_actions_oldest_queued_run_age_seconds",
+    "Seconds the longest-waiting queued run (zombies excluded) has been waiting for a runner; 0 when nothing is queued",
+    ["org"],
+)
 completed_runs = Counter(
     "github_actions_completed_runs_total",
     "Completed workflow runs",
@@ -3195,6 +3200,10 @@ class WorkflowExporter:
                     if run.get("event") in WorkflowExporter.IGNORED_EVENTS:
                         continue
                     record = self._make_job_record(run, repo)
+                    if status == "queued":
+                        # When this attempt started waiting (run_started_at is
+                        # reset by a re-run; created_at is not).
+                        record["queued_since"] = run.get("run_started_at") or run.get("created_at", "")
                     if status == "queued" and self._is_zombie_run(repo, run):
                         record["zombie"] = True
                     suites = []
@@ -3209,21 +3218,22 @@ class WorkflowExporter:
                             record["runner_name"] = self._extract_runner_names(jobs)
                             self._refine_run_record(record, jobs, active=True)
                             suites = self._suite_records(record, jobs, active=True)
-                        elif jobs is None and record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES:
-                            # The category of a pull-request-flow run comes from
-                            # its jobs: without them the record stays
-                            # "automation" and the by-category gauges would
-                            # undercount e2e, so keep the previous values.
-                            complete = False
-                        elif jobs is None and WorkflowExporter._is_integration_leg_run(record):
-                            # The integration legs of a CI / Integration Tests /
-                            # Flake detection run are e2e rows that only its jobs
-                            # can produce: unread, the e2e count and the in-progress
-                            # total derived from the categories would undercount.
-                            # The run LIST is still complete, so this is recorded
-                            # apart from `complete`: it holds back only those
-                            # gauges, not zombie counting or the dropped-run
-                            # catch-up.
+                        elif jobs is None and (
+                            record["workflow"] in WorkflowExporter.PIPELINE_WORKFLOW_NAMES
+                            or WorkflowExporter._is_integration_leg_run(record)
+                        ):
+                            # The category of a pull-request-flow run, and the
+                            # integration legs of a CI / Integration Tests /
+                            # Flake detection run, come from the run's jobs:
+                            # unread, the e2e count and the in-progress total
+                            # derived from the categories would undercount.
+                            # The run LIST is still complete, so this is
+                            # recorded apart from `complete`: it holds back only
+                            # those gauges. Zombie counting and the dropped-run
+                            # catch-up depend on the run list alone -- tying
+                            # them to one run's transient jobs failure let the
+                            # stuck zombies count as queued and fire the queue
+                            # alerts.
                             self._active_jobs_unread.add(run["id"])
                     runs.append(record)
                     runs.extend(suites)
@@ -4285,6 +4295,22 @@ class WorkflowExporter:
             # The per-repo gauges already keep their last values; the org
             # totals must too, or a partial failure reads as a real drop.
             logger.warning("Org-wide queue totals keep their previous values: a repo's count failed")
+
+        # Age of the longest-waiting queued run: what the queue alert cares
+        # about is how long work waits, not how many runs are queued. Needs
+        # only the run list, so it does not wait for the jobs of every run.
+        if active_runs_complete:
+            now_utc = datetime.now(timezone.utc)
+            oldest = 0.0
+            for run in current_active:
+                if run.get("status") != "queued" or run.get("zombie") or not run.get("queued_since"):
+                    continue
+                try:
+                    since = datetime.fromisoformat(run["queued_since"].replace("Z", "+00:00"))
+                except (ValueError, TypeError):
+                    continue
+                oldest = max(oldest, (now_utc - since).total_seconds())
+            oldest_queued_age.labels(org=ORG).set(round(oldest))
 
         # By-category breakdown of the same org-wide totals above -- e2e
         # runs on self-hosted runners, a completely different resource

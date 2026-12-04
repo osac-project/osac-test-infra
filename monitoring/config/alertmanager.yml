@@ -26,6 +26,13 @@ route:
   repeat_interval: 4h
 
   routes:
+    # The Autopilot service is not released yet: its alerts are still evaluated (Prometheus and the Autopilot
+    # dashboard show them) but notify nobody. Delete this route, and the autopilot-silent receiver, at the release.
+    # This route must stay first: the severity routes below would otherwise send them to Slack.
+    - match_re:
+        alertname: Autopilot.*
+      receiver: autopilot-silent
+
     # Critical alerts go to Slack + email
     - match:
         severity: critical
@@ -39,6 +46,9 @@ route:
       repeat_interval: 4h
 
 receivers:
+  # No notification: for alerts of something not released yet.
+  - name: autopilot-silent
+
   - name: slack-critical
     slack_configs:
       - api_url: 'SLACK_WEBHOOK_URL'

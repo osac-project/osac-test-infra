@@ -489,8 +489,9 @@ firing critical alert inhibits warnings for the same `instance`.
 | `DiskAlmostFull` | critical | Root filesystem >80% full for 5m |
 | `HighMemoryUsage` | warning | Available memory <10% for 5m |
 | `GitHubRunnerOffline` | critical | A registered GitHub Actions runner shows offline for 5m |
-| `SustainedQueueBacklog` | warning | Any queued workflow runs for 10m |
-| `HighQueueDepth` | critical | 5+ queued workflow runs for 5m |
+| `SustainedQueueBacklog` | warning | Organization workflow queue depth stays at or above 15 runs for 30m |
+| `HighQueueDepth` | critical | Organization workflow queue depth stays at or above 30 runs for 30m |
+| `QueuedRunWaitingTooLong` | warning | The longest-waiting queued run (zombies excluded) has waited more than 1h, for 10m |
 | `ExporterDown` | warning | Any scrape target down for 5m |
 | `ServiceDown` | critical | A textfile-collector-tracked service (haproxy, podman, libvirt, runner agent) inactive for 5m |
 
@@ -503,6 +504,13 @@ and subtracts them from `github_actions_queued_runs*`. A confirmed zombie is
 re-checked for jobs every `ZOMBIE_RECHECK_MINUTES` (default 15). No alert fires on them;
 the cancel/force-cancel APIs reject them (409), and they do not expire on
 their own, so they stay until deleted.
+
+`github_actions_oldest_queued_run_age_seconds{org}` is the age of the
+longest-waiting queued run that is not a zombie (0 when nothing is queued); the
+`QueuedRunWaitingTooLong` alert reads it. It is computed from the run list alone, so
+a transient failure to read one run's jobs does not affect it, and that failure no
+longer makes the zombies count as queued (only the by-category gauges and the
+in-progress total keep their previous values for that cycle).
 
 ## Grafana access
 
