@@ -5,13 +5,15 @@ permissions:
   contents: read
 
 # The BMaaS Agentless-Net suite. It provisions an ephemeral EC2 runner, stages
-# the lab secrets on it, deploys the lab (SNO from the cached snapshot, OSAC
-# with the agentless-net values, then the containerlab fabric), and tears the
-# runner down.
+# the lab secrets on it, and deploys the lab in the BMaaS shape: one SNO
+# management cluster running OSAC with the bmaas-ci profile and the bare-metal
+# fulfillment operator, plus the containerlab fabric (Cumulus leaf-1, Cumulus
+# leaf-2, the Linux net-node and the upstream-router). It then tears the runner
+# down.
 #
-# It deliberately stops after the lab is deployed. It does not create a BMI or
-# run any BMaaS test: the BMaaS flow (BMI, networking checks) arrives on top
-# of this change, so the deploy can be reviewed and proven green on its own.
+# It deliberately stops after the lab is up. It does not create a virtual BMH
+# or a BMI: that is the next change, on top of this one, so the deploy can be
+# reviewed and proven green on its own.
 #
 # Every deploy stage is a separate step with its own time limit, so a failed
 # run shows in the step list which stage stopped it. A failing stage also
@@ -334,9 +336,17 @@ jobs:
           chmod 600 infra/agentless-net/config
           echo "Lab secrets are in place."
 
+      # Each stage below is one `make` target of infra/agentless-net, in the
+      # order the flow needs. They all run with DEPLOY_SUITE=bmaas so the
+      # deploy installs the bmaas-ci OSAC profile and builds the fabric in
+      # BMaaS mode (host bridges, dnsmasq/supervisor on the net-node), not the
+      # CaaS shape.
       - name: Install agentless-net prerequisites
         timeout-minutes: 30
         shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
+          # bmaas installs grpcurl for the BMI step later; it is fetched here.
         run: |
           set -euo pipefail
           if ! make -C infra/agentless-net setup-infra 2>&1 | tee "$DEPLOY_LOG"; then
@@ -348,6 +358,8 @@ jobs:
       - name: Boot SNO and fix DNS
         timeout-minutes: 60
         shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
         run: |
           set -euo pipefail
           if ! make -C infra/agentless-net deploy-ocp 2>&1 | tee "$DEPLOY_LOG"; then
@@ -356,15 +368,44 @@ jobs:
             exit 1
           fi
 
-      - name: Install OSAC
+      # The BMaaS profile installs OSAC from the component images built at this
+      # commit, not from published tags. The script resolves the ref once, so
+      # the images and the chart are the same commit even if the branch moves
+      # during the run, and writes the four image names for the next step.
+      - name: Build and load OSAC component images
+        id: images
+        timeout-minutes: 30
+        shell: bash
+        env:
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          # The script appends the resolved commit and the four image tags to
+          # this file; the next step reads them as outputs.
+          GITHUB_OUTPUT: ${{ runner.temp }}/osac-images.out
+          OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
+          OSAC_BRANCH: ${{ inputs.osac-ref }}
+        run: |
+          set -euo pipefail
+          : > "$GITHUB_OUTPUT"
+          infra/agentless-net/scripts/build-osac-images.sh
+          echo "--- images built at this commit ---"
+          cat "$GITHUB_OUTPUT"
+
+      - name: Install OSAC (BMaaS profile)
         timeout-minutes: 90
         shell: bash
         env:
-          # The backend script takes a git URL and a ref. The input is
-          # owner/name so a reviewer can see where the images come from; the
-          # default is the upstream repository the install always used.
+          DEPLOY_SUITE: bmaas
+          # Use the exact commit the images were built from, so the chart and
+          # the running images cannot drift apart.
           OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
-          OSAC_BRANCH: ${{ inputs.osac-ref }}
+          OSAC_BRANCH: ${{ steps.images.outputs.osac_sha }}
+          # These four are the image tags build-osac-images.sh loaded onto the
+          # node; deploy-osac passes them into Helm so nothing is pulled from a
+          # registry.
+          FULFILLMENT_SERVICE_IMAGE: ${{ steps.images.outputs.fulfillment_service_image }}
+          OSAC_OPERATOR_IMAGE: ${{ steps.images.outputs.osac_operator_image }}
+          OSAC_AAP_IMAGE: ${{ steps.images.outputs.osac_aap_image }}
+          BMF_OPERATOR_IMAGE: ${{ steps.images.outputs.bmf_operator_image }}
         run: |
           set -euo pipefail
           if ! make -C infra/agentless-net deploy-osac 2>&1 | tee "$DEPLOY_LOG"; then
@@ -372,15 +413,19 @@ jobs:
             tail -n 60 "$DEPLOY_LOG" || true
             exit 1
           fi
-          # deploy-osac writes .env.infra; the fabric stage reads the management
-          # network and the kubeconfig from it. Print it so those values are in
-          # the log before the stage that uses them.
+          # deploy-osac writes .env.infra, which the fabric stage sources. Print
+          # it so a later failure that depends on these values is visible here.
           echo "=== infra/agentless-net/.env.infra ==="
           cat infra/agentless-net/.env.infra
 
+      # The containerlab fabric: leaf-1, leaf-2, net-node and upstream-router.
+      # In bmaas mode deploy-fabric also prepares the host bridges the virtual
+      # BMH NICs attach to and puts the DHCP supervisor on the net-node.
       - name: Deploy the containerlab fabric
         timeout-minutes: 30
         shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
         run: |
           set -euo pipefail
           if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
@@ -389,9 +434,29 @@ jobs:
             exit 1
           fi
 
-      # The lab is up. Fail here if it is not, so the BMaaS flow (next PR)
-      # starts from a lab the job already confirmed. Nothing is created on the
-      # cluster yet.
+      # QEMU runs as its own unprivileged user on this kind of host, and the
+      # virtual BMH VMs use seclabel type='none' (OSAC-1825), so they do not
+      # chown their disks. A fresh snapshot leaves the disk directory owned by
+      # root, which the next stage's VM start cannot open. Give the directory
+      # to the qemu user and label it as an image directory, so the virtual BMH
+      # step starts cleanly. This is a no-op when the files are already right.
+      - name: Make the BMH disk directory usable by QEMU
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /tmp/virtual-bmh-disks-agentless-lab-mgmt
+          sudo chown qemu:qemu /tmp/virtual-bmh-disks-agentless-lab-mgmt
+          sudo chmod 0755 /tmp/virtual-bmh-disks-agentless-lab-mgmt
+          # virt_image_t is the label QEMU is allowed to write; /tmp defaults
+          # to a different one.
+          if command -v chcon >/dev/null 2>&1; then
+            sudo chcon -t virt_image_t /tmp/virtual-bmh-disks-agentless-lab-mgmt || true
+          fi
+
+      # Fails the run if the lab is not actually up, so the BMI step (next
+      # PR) starts from something this job already proved. Nothing is created
+      # on the cluster here.
       - name: Confirm the lab is up
         timeout-minutes: 10
         shell: bash
@@ -403,24 +468,32 @@ jobs:
             echo "::error::deploy-ocp did not record infra/agentless-net/.mgmt-network."
             exit 1
           fi
-          # shellcheck source=/dev/null
-          source infra/agentless-net/.mgmt-network
-          export KUBECONFIG
+          # shellcheck source=infra/agentless-net/scripts/use-kubeconfig.sh
+          source infra/agentless-net/scripts/use-kubeconfig.sh
+          use_kubeconfig infra/agentless-net/.mgmt-network
           echo "--- OSAC pods in ${OSAC_NAMESPACE} ---"
           oc get pods -n "$OSAC_NAMESPACE" --no-headers | awk '{print $3}' | sort | uniq -c
-          # deploy-osac waits for these two before it returns; this checks they
-          # still are.
+          # The BMaaS profile installs the bare-metal fulfillment operator. It
+          # is what creates a BMaaS instance, so a lab without it cannot host
+          # the BMI step. An empty match is a failure, not a skip.
           oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" \
             --for=condition=Available --timeout=120s
           oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
             --for=condition=Available --timeout=120s
-          # This is the CaaS/agentless install, so only what deploy-osac waits
-          # for is checked. A bare-metal fulfillment (bmf) deployment is not
-          # guaranteed on this values set; the BMaaS profile and its bmf check
-          # come with the BMI step added next.
+          bmf_deploys="$(oc get deploy -n "$OSAC_NAMESPACE" -o name | grep -i bmf || true)"
+          if [ -z "$bmf_deploys" ]; then
+            echo "::error::no bare-metal fulfillment (bmf) deployment in ${OSAC_NAMESPACE}; the bmaas profile did not install."
+            exit 1
+          fi
+          # shellcheck disable=SC2086  # one deployment name per word, on purpose
+          oc wait $bmf_deploys -n "$OSAC_NAMESPACE" --for=condition=Available --timeout=120s
           echo "--- fabric containers ---"
           docker ps --format '{{.Names}}' | grep '^clab-agentless-net-lab-' | sort
-          echo "Lab deployed; no BMI was created."
+          for c in leaf-1 leaf-2 net-node upstream-router; do
+            docker ps --format '{{.Names}}' | grep -qx "clab-agentless-net-lab-$c" \
+              || { echo "::error::fabric container clab-agentless-net-lab-$c is not running"; exit 1; }
+          done
+          echo "Lab deployed: SNO with OSAC + BMaaS, and the containerlab fabric."
 
       # Diagnostics of both kinds run before the box goes away: gather-infra
       # collects host, containerlab, switch and cluster state, gather-e2e
