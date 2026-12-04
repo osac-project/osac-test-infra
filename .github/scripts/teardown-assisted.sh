@@ -8,9 +8,9 @@ set -euo pipefail
 : "${E2E_IMAGE:?E2E_IMAGE is required}"
 
 # --- Destroy cluster clone ---
+clone_destroyed=false
 if [[ -n "${CLONE_NAME:-}" ]]; then
   echo "Destroying clone '${CLONE_NAME}'..."
-  clone_destroyed=false
   if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>&1; then
     clone_destroyed=true
   else
@@ -71,5 +71,9 @@ fi
 
 if [[ "${auth_cleaned}" != true ]]; then
   echo "ERROR: Job-scoped registry auth was not removed from the runner." >&2
+  exit 1
+fi
+if [[ "${CLONE_BOOTED:-false}" == true && "${clone_destroyed}" != true ]]; then
+  echo "ERROR: Booted clone '${CLONE_NAME}' remains on the runner." >&2
   exit 1
 fi

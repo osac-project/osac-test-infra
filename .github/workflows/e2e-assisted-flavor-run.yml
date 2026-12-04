@@ -115,7 +115,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
+      result: ${{ steps.test.outcome == 'success' && steps.gather.outcome == 'success' && steps.teardown.outcome == 'success' && 'PASSED' || 'FAILED' }}
 
     env:
       FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
@@ -602,6 +602,7 @@ jobs:
           fi
 
       - name: Gather artifacts
+        id: gather
         if: always()
         uses: ./.github/actions/gather-artifacts
         with:
@@ -611,6 +612,7 @@ jobs:
           junit-path: ${{ runner.temp }}/test-output/junit.xml
 
       - name: Teardown
+        id: teardown
         if: always()
         env:
           CLONE_NAME: ${{ steps.setup.outputs.clone-name }}
@@ -618,6 +620,7 @@ jobs:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
           FLAVOR_NAME: ${{ inputs.flavor-name }}
           DELETE_LOCAL_FLAVOR: "false"
+          CLONE_BOOTED: ${{ steps.boot.outcome == 'success' }}
           # COMPONENT_IMAGE is set by the build step via GITHUB_ENV;
           # it will be empty if no component was built.
         run: bash .github/scripts/teardown-assisted.sh
