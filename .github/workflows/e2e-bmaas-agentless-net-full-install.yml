@@ -22,11 +22,6 @@ permissions:
 on:
   workflow_call:
     inputs:
-      deploy-suite:
-        description: "Deployment scenario recorded on the diagnostics artifact"
-        required: false
-        type: string
-        default: "bmaas"
       osac-repository:
         description: "osac mono-repo to clone for the OSAC install (owner/name; empty means upstream)"
         required: false
@@ -134,6 +129,7 @@ jobs:
         if: (inputs.pr-number == '' && inputs.pr-sha != '') || (inputs.pr-number != '' && inputs.pr-sha == '') || (inputs.pr-repository != '' && (inputs.pr-number == '' || inputs.pr-sha == ''))
         shell: bash
         run: |
+          # Reject incomplete pull request details before allocating lab resources.
           echo "::error::pr-number and pr-sha must be supplied together, and pr-repository requires both."
           exit 1
 
@@ -157,6 +153,7 @@ jobs:
           EXPECTED_REPOSITORY: ${{ inputs.pr-repository }}
         run: |
           set -euo pipefail
+          # Refuse to provision if the PR moved or changed source after this run was requested.
           pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
           actual_sha=$(jq -r '.head.sha' <<<"${pr_json}")
           actual_ref=$(jq -r '.head.ref' <<<"${pr_json}")
@@ -241,6 +238,7 @@ jobs:
           QUAY_USER: ${{ steps.vault-secrets.outputs.QUAY_USER }}
           QUAY_PASSWORD: ${{ steps.vault-secrets.outputs.QUAY_PASSWORD }}
         run: |
+          # Write the pull secret and license to private files without printing their contents.
           jq -s \
             '.[0].auths * {"quay.io/osac-project": {"auth": ((env.QUAY_USER + ":" + env.QUAY_PASSWORD) | @base64)}} | {auths: .}' \
             <(printf '%s' "${PULL_SECRET}") \
@@ -271,6 +269,7 @@ jobs:
           LAB_NAME: ci-${{ github.run_id }}
           AWS_REGION: ${{ inputs.aws-region || 'us-east-1' }}
         run: |
+          # Send only the staged files and the lab configuration to the temporary host.
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-caas-agentless-net-secrets.sh
 
@@ -318,6 +317,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Fail early if Vault staging did not provide every file the backend needs.
           staging=/root/agentless-net-secrets
           for file in pull-secret license.zip config; do
             if [ ! -f "${staging}/${file}" ]; then
@@ -336,19 +336,15 @@ jobs:
           chmod 600 infra/agentless-net/config
           echo "Lab secrets are in place."
 
-      # Each stage below is one `make` target of infra/agentless-net, in the
-      # order the flow needs. They all run with DEPLOY_SUITE=bmaas so the
-      # deploy installs the bmaas-ci OSAC profile and builds the fabric in
-      # BMaaS mode (host bridges, dnsmasq/supervisor on the net-node), not the
-      # CaaS shape.
+      # These steps install shared prerequisites and boot the management SNO.
+      # The OSAC and fabric targets use DEPLOY_SUITE=bmaas to select the BMaaS
+      # profile and prepare AgentlessNet host bridges and DHCP services.
       - name: Install agentless-net prerequisites
         timeout-minutes: 30
         shell: bash
-        env:
-          DEPLOY_SUITE: bmaas
-          # bmaas installs grpcurl for the BMI step later; it is fetched here.
         run: |
           set -euo pipefail
+          # Install host tools and cache the SNO image used by the next step.
           if ! make -C infra/agentless-net setup-infra 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::setup-infra failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
@@ -358,10 +354,9 @@ jobs:
       - name: Boot SNO and fix DNS
         timeout-minutes: 60
         shell: bash
-        env:
-          DEPLOY_SUITE: bmaas
         run: |
           set -euo pipefail
+          # Boot the management SNO from its cached image and configure DNS.
           if ! make -C infra/agentless-net deploy-ocp 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::deploy-ocp failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
@@ -384,6 +379,7 @@ jobs:
           OSAC_BRANCH: ${{ inputs.osac-ref }}
         run: |
           set -euo pipefail
+          # Build the four components and record their exact image refs for installation.
           : > "$GITHUB_OUTPUT"
           infra/agentless-net/scripts/build-osac-images.sh
           echo "--- images built at this commit ---"
@@ -406,6 +402,7 @@ jobs:
           BMF_OPERATOR_IMAGE: ${{ steps.images.outputs.bmf_operator_image }}
         run: |
           set -euo pipefail
+          # Install the BMaaS profile using the image refs from the previous step.
           if ! make -C infra/agentless-net deploy-osac 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::deploy-osac failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
@@ -426,6 +423,7 @@ jobs:
           DEPLOY_SUITE: bmaas
         run: |
           set -euo pipefail
+          # Configure the AgentlessNet switches, host bridges, and net-node DHCP service.
           if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::deploy-fabric failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
@@ -442,6 +440,7 @@ jobs:
           OSAC_NAMESPACE: osac-e2e-ci
         run: |
           set -euo pipefail
+          # Use the kubeconfig recorded during boot, then verify OSAC and every fabric node.
           if [ ! -f infra/agentless-net/.mgmt-network ]; then
             echo "::error::deploy-ocp did not record infra/agentless-net/.mgmt-network."
             exit 1
@@ -481,13 +480,17 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 10
-        run: make -C infra/agentless-net gather-infra
+        run: |
+          # Capture host and containerlab state before the temporary runner is removed.
+          make -C infra/agentless-net gather-infra
 
       - name: Gather e2e diagnostics
         if: always()
         continue-on-error: true
         timeout-minutes: 10
-        run: make -C infra/agentless-net gather-e2e
+        run: |
+          # Capture cluster diagnostics while the management SNO is still available.
+          make -C infra/agentless-net gather-e2e
 
       - name: Gather EC2 runner artifacts
         if: always()
