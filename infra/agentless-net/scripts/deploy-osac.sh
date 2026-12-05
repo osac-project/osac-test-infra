@@ -2,7 +2,8 @@
 #
 # Install OSAC on the snapshot cluster for the selected AgentlessNet scenario.
 # The CaaS path merges caas-ci values with the CaaS overlay. The BMaaS path
-# installs bmaas-ci with the AgentlessNet overlay and any supplied local images.
+# installs bmaas-ci with values-bmaas-overlay.yaml. The workflow passes the
+# images it builds at the selected OSAC commit into Helm.
 # Corresponds to setup-lab.sh steps 7-10.
 # Idempotent — safe to re-run.
 #

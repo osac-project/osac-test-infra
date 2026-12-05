@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# Boot SNO from snapshot via cluster-tool and fix DNS forwarding.
+# Boot the SNO management cluster from its snapshot and fix DNS forwarding.
+# OSAC is installed by deploy-osac.sh; its BMaaS run uses bmaas-ci with the
+# AgentlessNet overlay.
 # Corresponds to setup-lab.sh steps 3-5.
 # Idempotent — safe to re-run.
 #
