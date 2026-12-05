@@ -121,7 +121,7 @@ fi
 # Roll back only sysctls this attempt changed. A retry that fails before
 # those writes must not restore the original checkpoint over a running lab.
 changed_sysctls=0
-checkpoint_existed=0
+checkpoint_created=0
 attempt_ipt=0
 attempt_ip6=0
 sysctl_file_written=0
@@ -162,7 +162,7 @@ prepare_failed() {
     # Remove a checkpoint created by this failed attempt only after its host
     # settings are known to be back at their original values. Preserve an
     # older checkpoint and any new one still needed for recovery.
-    if [[ "$checkpoint_existed" -ne 1 && "$persistent_restored" -eq 1 ]]; then
+    if [[ "$checkpoint_created" -eq 1 && "$persistent_restored" -eq 1 ]]; then
         if [[ "$changed_sysctls" -eq 0 || ( "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 ) ]]; then
             sudo rm -f "$STATE_FILE" || true
         fi
@@ -198,7 +198,6 @@ done
 info "Disabling bridge netfilter so DHCP discovers are forwarded"
 ensure_private_state_dir
 if sudo test -e "$STATE_FILE" || sudo test -L "$STATE_FILE"; then
-    checkpoint_existed=1
     state_file_is_trusted
 else
     ipt="$(sudo sysctl -n net.bridge.bridge-nf-call-iptables)"
@@ -210,6 +209,7 @@ else
     state_tmp="$(mktemp)"
     printf 'net.bridge.bridge-nf-call-iptables=%s\nnet.bridge.bridge-nf-call-ip6tables=%s\n' "$ipt" "$ip6" >"$state_tmp"
     sudo install -m 600 -o root -g root "$state_tmp" "$STATE_FILE"
+    checkpoint_created=1
     rm -f "$state_tmp"
 fi
 if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
