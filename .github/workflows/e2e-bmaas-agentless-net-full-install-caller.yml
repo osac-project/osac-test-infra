@@ -8,9 +8,11 @@ permissions:
 
 on:
   schedule:
-    # 03:15 UTC. The Netris suites run at 00:00 (VMaaS Netris) and 00:30 (BMaaS
-    # Netris), and 01:15 would start inside those long runs. 03:15 leaves that
-    # window clear (and is also clear of the 12:00/12:30 second window).
+    # 03:15 UTC. The Netris suites run ten times a day: VMaaS starts at 00:00
+    # and BMaaS at 00:30, each for about 2h15m. This starts while the 02:24 and
+    # 02:54 runs are still going; that overlap is accepted. Starting later
+    # would push this c5n.metal run into the daytime testing window. During the
+    # overlap, this is the third concurrent c5n.metal box.
     - cron: "15 3 * * *"
   workflow_dispatch:
     inputs:
@@ -45,6 +47,14 @@ on:
         description: "Semicolon-separated commands to verify on the box before JIT registration."
         required: false
         default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
+      osac-repository:
+        description: "osac mono-repo to install (owner/name; empty means upstream osac-project/osac)"
+        required: false
+        default: ""
+      osac-ref:
+        description: "Branch, tag, or commit of the osac mono-repo to install (empty means main)"
+        required: false
+        default: ""
 
 concurrency:
   # Every run of this workflow gets a group of its own, from the run id.
@@ -81,10 +91,11 @@ jobs:
     if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
     uses: ./.github/workflows/e2e-bmaas-agentless-net-full-install.yml
     with:
-      deploy-suite: bmaas
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}
+      osac-repository: ${{ inputs.osac-repository || 'osac-project/osac' }}
+      osac-ref: ${{ inputs.osac-ref || '' }}
       test-infra-repository: ${{ inputs.pr-repository || github.repository }}
       test-infra-ref: ${{ inputs.pr-ref || github.ref }}
       test-infra-sha: ${{ inputs.pr-sha || github.sha }}

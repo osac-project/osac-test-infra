@@ -4,22 +4,34 @@ name: E2E BMaaS Agentless-Net Full Install
 permissions:
   contents: read
 
-# The BMaaS Agentless-Net suite, wired end to end but not yet deploying
-# anything. It provisions an ephemeral EC2 runner, stages the lab secrets on
-# it, runs a short check that the runner and the secrets are usable, and tears
-# the runner down. A run takes a few minutes.
+# The BMaaS Agentless-Net suite. It provisions an ephemeral EC2 runner, stages
+# the lab secrets on it, and deploys the lab in the BMaaS shape: one SNO
+# management cluster running OSAC with the bmaas-ci profile and the bare-metal
+# fulfillment operator, plus the containerlab fabric (Cumulus leaf-1, Cumulus
+# leaf-2, the Linux net-node and the upstream-router). It then tears the runner
+# down.
 #
-# What it deliberately does not do: deploy SNO, install OSAC, stand up the
-# containerlab fabric, or create a BMI. Those arrive on top of this change,
-# which keeps to the wiring so it can be reviewed and proven green on its own.
+# It deliberately stops after the lab is up. It does not create a virtual BMH
+# or a BMI: that is the next change, on top of this one, so the deploy can be
+# reviewed and proven green on its own.
+#
+# Every deploy stage is a separate step with its own time limit, so a failed
+# run shows in the step list which stage stopped it. A failing stage also
+# prints the last lines of its own output next to its error, instead of leaving
+# them only inside the log file that drives the step.
 on:
   workflow_call:
     inputs:
-      deploy-suite:
-        description: "Deployment scenario recorded on the diagnostics artifact"
+      osac-repository:
+        description: "osac mono-repo to clone for the OSAC install (owner/name; empty means upstream)"
         required: false
         type: string
-        default: "bmaas"
+        default: "osac-project/osac"
+      osac-ref:
+        description: "Branch, tag, or commit of the osac mono-repo to install (empty means main)"
+        required: false
+        type: string
+        default: ""
       instance-type:
         description: "EC2 instance type"
         required: false
@@ -117,6 +129,7 @@ jobs:
         if: (inputs.pr-number == '' && inputs.pr-sha != '') || (inputs.pr-number != '' && inputs.pr-sha == '') || (inputs.pr-repository != '' && (inputs.pr-number == '' || inputs.pr-sha == ''))
         shell: bash
         run: |
+          # Reject incomplete pull request details before allocating lab resources.
           echo "::error::pr-number and pr-sha must be supplied together, and pr-repository requires both."
           exit 1
 
@@ -140,6 +153,7 @@ jobs:
           EXPECTED_REPOSITORY: ${{ inputs.pr-repository }}
         run: |
           set -euo pipefail
+          # Refuse to provision if the PR moved or changed source after this run was requested.
           pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
           actual_sha=$(jq -r '.head.sha' <<<"${pr_json}")
           actual_ref=$(jq -r '.head.ref' <<<"${pr_json}")
@@ -224,6 +238,7 @@ jobs:
           QUAY_USER: ${{ steps.vault-secrets.outputs.QUAY_USER }}
           QUAY_PASSWORD: ${{ steps.vault-secrets.outputs.QUAY_PASSWORD }}
         run: |
+          # Write the pull secret and license to private files without printing their contents.
           jq -s \
             '.[0].auths * {"quay.io/osac-project": {"auth": ((env.QUAY_USER + ":" + env.QUAY_PASSWORD) | @base64)}} | {auths: .}' \
             <(printf '%s' "${PULL_SECRET}") \
@@ -254,18 +269,34 @@ jobs:
           LAB_NAME: ci-${{ github.run_id }}
           AWS_REGION: ${{ inputs.aws-region || 'us-east-1' }}
         run: |
+          # Send only the staged files and the lab configuration to the temporary host.
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-caas-agentless-net-secrets.sh
 
-  # Runs on the provisioned runner. For now it proves only what a wiring
-  # mistake would break: the runner has the tools the later steps need, and
-  # the orchestrator managed to stage the lab secrets on it.
+  # Runs on the provisioned runner, and it is the job that owns the lab: it
+  # stages the secrets where the backend scripts read them, then deploys SNO,
+  # OSAC and the fabric one step at a time.
+  #
+  # The job is named `e2e` because the pull-request check line is built from
+  # the suite id (`.github/e2e-policy.yml`) and that id must stay in the
+  # workflow's deepest job for osac-ci to attribute the run. Renaming it would
+  # break the check line.
   e2e:
     needs: [provision, push-secrets]
     runs-on: ${{ needs.provision.outputs.runner-label }}
-    timeout-minutes: 10
+    # 360 minutes. The worst case is the snapshot boot (SNO from the cached
+    # image), the OSAC Helm install, and the fabric bring-up in sequence. Each
+    # individual step has its own, shorter limit below.
+    timeout-minutes: 360
     permissions:
       contents: read
+
+    env:
+      # Every deploy stage streams its output into this file. A stage that
+      # fails prints the tail of it beside its error, so the cause is in the
+      # step log and in the build output, not only in a file to download.
+      DEPLOY_LOG: /tmp/agentless-net-deploy.log
+
     steps:
       - name: Checkout the revision under test
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -274,27 +305,326 @@ jobs:
           ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
           persist-credentials: false
 
-      - name: Smoke check on the provisioned runner
+      # push-secrets already copied the files to /root/agentless-net-secrets on
+      # the box, because the box cannot reach Vault itself. This step copies
+      # them from there to the paths the backend scripts read:
+      #   /root/pull-secret        deploy-ocp.sh and deploy-osac.sh
+      #   /root/.config/containers/auth.json  podman, for the image pulls
+      #   /root/aap-license.zip    deploy-osac.sh
+      #   infra/agentless-net/config  the Route 53 credentials deploy-osac.sh
+      #                               patches into cluster-fulfillment-ig
+      - name: Stage secrets into place
         shell: bash
-        # The revision goes through the environment: GitHub substitutes the
-        # value literally, so a ref that contains shell syntax (a branch name
-        # may contain `$(`, backticks and `;`) is printed and never executed.
-        env:
-          REVISION_UNDER_TEST: ${{ inputs.test-infra-sha || inputs.test-infra-ref || job.workflow_sha }}
         run: |
           set -euo pipefail
-          echo "Runner: $(hostname) ($(uname -m))"
-          echo "Runner under test: ${REVISION_UNDER_TEST}"
-          # One check per tool. `command -v a b c` exits 0 when only one of
-          # them exists, so a single combined line would pass with a tool
-          # missing.
-          command -v ansible-playbook
-          command -v make
-          command -v podman
-          test -f /root/agentless-net-secrets/pull-secret
-          test -f /root/agentless-net-secrets/license.zip
-          test -f /root/agentless-net-secrets/config
-          echo "Staged lab secrets are present; job wiring is OK."
+          # Fail early if Vault staging did not provide every file the backend needs.
+          staging=/root/agentless-net-secrets
+          for file in pull-secret license.zip config; do
+            if [ ! -f "${staging}/${file}" ]; then
+              echo "::error::${staging}/${file} was not staged by push-secrets; cannot deploy the lab."
+              exit 1
+            fi
+          done
+          cp "${staging}/pull-secret" /root/pull-secret
+          chmod 600 /root/pull-secret
+          mkdir -p /root/.config/containers
+          cp /root/pull-secret /root/.config/containers/auth.json
+          chmod 600 /root/.config/containers/auth.json
+          cp "${staging}/license.zip" /root/aap-license.zip
+          chmod 600 /root/aap-license.zip
+          cp "${staging}/config" infra/agentless-net/config
+          chmod 600 infra/agentless-net/config
+          echo "Lab secrets are in place."
+
+      # These steps install shared prerequisites and boot the management SNO.
+      # The OSAC and fabric targets use DEPLOY_SUITE=bmaas to select the BMaaS
+      # profile and prepare AgentlessNet host bridges and DHCP services.
+      - name: Install agentless-net prerequisites
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Install host tools and cache the SNO image used by the next step.
+          if ! make -C infra/agentless-net setup-infra 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::setup-infra failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      - name: Boot SNO and fix DNS
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Boot the management SNO from its cached image and configure DNS.
+          if ! make -C infra/agentless-net deploy-ocp 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-ocp failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      # The BMaaS profile installs OSAC from the component images built at this
+      # commit, not from published tags. The script resolves the ref once, so
+      # the images and the chart are the same commit even if the branch moves
+      # during the run, and writes the four image names for the next step.
+      - name: Build and load OSAC component images
+        id: images
+        timeout-minutes: 30
+        shell: bash
+        env:
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          # GitHub provides GITHUB_OUTPUT for this step. The build script writes
+          # the resolved commit and image tags there for the install step.
+          OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
+          OSAC_BRANCH: ${{ inputs.osac-ref }}
+        run: |
+          set -euo pipefail
+          # Build the four components and record their exact image refs for installation.
+          : > "$GITHUB_OUTPUT"
+          infra/agentless-net/scripts/build-osac-images.sh
+          echo "--- images built at this commit ---"
+
+      - name: Install OSAC (BMaaS profile)
+        timeout-minutes: 90
+        shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
+          # Use the exact commit the images were built from, so the chart and
+          # the running images cannot drift apart.
+          OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
+          OSAC_BRANCH: ${{ steps.images.outputs.osac_sha }}
+          # These four are the image tags build-osac-images.sh loaded onto the
+          # node; deploy-osac passes them into Helm so nothing is pulled from a
+          # registry.
+          FULFILLMENT_SERVICE_IMAGE: ${{ steps.images.outputs.fulfillment_service_image }}
+          OSAC_OPERATOR_IMAGE: ${{ steps.images.outputs.osac_operator_image }}
+          OSAC_AAP_IMAGE: ${{ steps.images.outputs.osac_aap_image }}
+          BMF_OPERATOR_IMAGE: ${{ steps.images.outputs.bmf_operator_image }}
+        run: |
+          set -euo pipefail
+          # Install the BMaaS profile using the image refs from the previous step.
+          if ! make -C infra/agentless-net deploy-osac 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-osac failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+          # deploy-osac writes .env.infra, which the fabric stage sources. Print
+          # it so a later failure that depends on these values is visible here.
+          echo "=== infra/agentless-net/.env.infra ==="
+          cat infra/agentless-net/.env.infra
+
+      # The containerlab fabric: leaf-1, leaf-2, net-node and upstream-router.
+      # In bmaas mode deploy-fabric also prepares the host bridges the virtual
+      # BMH NICs attach to and puts the DHCP supervisor on the net-node.
+      - name: Deploy the containerlab fabric
+        timeout-minutes: 30
+        shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
+        run: |
+          set -euo pipefail
+          # Configure the AgentlessNet switches, host bridges, and net-node DHCP service.
+          if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::deploy-fabric failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      # Fails the run if the lab is not actually up, so the BMI step (next
+      # PR) starts from something this job already proved. Nothing is created
+      # on the cluster here.
+      - name: Confirm the lab is up
+        timeout-minutes: 10
+        shell: bash
+        env:
+          OSAC_NAMESPACE: osac-e2e-ci
+        run: |
+          set -euo pipefail
+          # Use the kubeconfig recorded during boot, then verify OSAC and every fabric node.
+          if [ ! -f infra/agentless-net/.mgmt-network ]; then
+            echo "::error::deploy-ocp did not record infra/agentless-net/.mgmt-network."
+            exit 1
+          fi
+          # shellcheck source=infra/agentless-net/scripts/use-kubeconfig.sh
+          source infra/agentless-net/scripts/use-kubeconfig.sh
+          use_kubeconfig infra/agentless-net/.mgmt-network
+          echo "--- OSAC pods in ${OSAC_NAMESPACE} ---"
+          oc get pods -n "$OSAC_NAMESPACE" --no-headers | awk '{print $3}' | sort | uniq -c
+          # The BMaaS profile installs the bare-metal fulfillment operator. It
+          # is what creates a BMaaS instance, so a lab without it cannot host
+          # the BMI step. An empty match is a failure, not a skip.
+          oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" \
+            --for=condition=Available --timeout=120s
+          oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
+            --for=condition=Available --timeout=120s
+          bmf_deploys="$(oc get deploy -n "$OSAC_NAMESPACE" -o name | grep -i bmf || true)"
+          if [ -z "$bmf_deploys" ]; then
+            echo "::error::no bare-metal fulfillment (bmf) deployment in ${OSAC_NAMESPACE}; the bmaas profile did not install."
+            exit 1
+          fi
+          # shellcheck disable=SC2086  # one deployment name per word, on purpose
+          oc wait $bmf_deploys -n "$OSAC_NAMESPACE" --for=condition=Available --timeout=120s
+          echo "--- fabric containers ---"
+          docker ps --format '{{.Names}}' | grep '^clab-agentless-net-lab-' | sort
+          for c in leaf-1 leaf-2 net-node upstream-router; do
+            docker ps --format '{{.Names}}' | grep -qx "clab-agentless-net-lab-$c" \
+              || { echo "::error::fabric container clab-agentless-net-lab-$c is not running"; exit 1; }
+          done
+          echo "Lab deployed: SNO with OSAC + BMaaS, and the containerlab fabric."
+
+      # Diagnostics of both kinds run before the box goes away: gather-infra
+      # collects host, containerlab, switch and cluster state, gather-e2e
+      # collects hosted-cluster state. Both are best-effort, so a problem in
+      # gathering a post-mortem cannot mark a deploy that worked as failed.
+      - name: Gather infra diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          # Capture host and containerlab state before the temporary runner is removed.
+          make -C infra/agentless-net gather-infra
+
+      - name: Gather e2e diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          # Capture cluster diagnostics while the management SNO is still available.
+          make -C infra/agentless-net gather-e2e
+
+      - name: Select kubeconfig for artifact collection
+        id: artifact-kubeconfig
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the kubeconfig recorded for this SNO, or a placeholder if boot never completed.
+          recorded="infra/agentless-net/.mgmt-network"
+          if [ -f "$recorded" ]; then
+            unset KUBECONFIG
+            # shellcheck source=infra/agentless-net/.mgmt-network
+            source "$recorded"
+            if [[ -n "${KUBECONFIG:-}" && -s "$KUBECONFIG" ]]; then
+              echo "path=$KUBECONFIG" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          placeholder="${RUNNER_TEMP}/agentless-empty-kubeconfig"
+          umask 077
+          : > "$placeholder"
+          echo "path=$placeholder" >> "$GITHUB_OUTPUT"
+
+      - name: Collect and redact management-cluster artifacts
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/collect-artifacts
+        with:
+          namespace: osac-e2e-ci
+          kubeconfig-path: ${{ steps.artifact-kubeconfig.outputs.path }}
+
+      - name: Scan and upload management-cluster artifacts
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: bmaas-agentless-net-cluster-${{ github.run_id }}-${{ github.run_attempt }}
+          known-secret-files: /root/pull-secret
+
+      - name: Stage and redact AgentlessNet diagnostics
+        id: lab-artifacts
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the lab bundle independent so a cluster-collection timeout cannot discard it.
+          artifact_root="${RUNNER_TEMP}/osac-artifacts"
+          rm -rf "$artifact_root"
+          artifact_dir="${artifact_root}/agentless-net"
+          mkdir -p "$artifact_dir"
+          if [ -d infra/agentless-net/logs ]; then
+            cp -a infra/agentless-net/logs/. "$artifact_dir/"
+          else
+            printf '%s\n' 'No infra/agentless-net/logs directory was created.' > "$artifact_dir/collection-status.txt"
+          fi
+
+          # Store Route 53 values as a private JSON inventory so the release gate can redact them.
+          umask 077
+          secret_values="${RUNNER_TEMP}/agentless-config-secret-values.json"
+          rm -f "$secret_values"
+          secret_paths=()
+          secret_args=()
+          config_file="${GITHUB_WORKSPACE}/infra/agentless-net/config"
+          if [ -f "$config_file" ]; then
+            # This file was staged from Vault by the trusted caller job.
+            # shellcheck source=/dev/null
+            source "$config_file"
+            export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+            export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+          fi
+          python3 - /root/pull-secret "$secret_values" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          values = []
+
+          def collect_strings(value):
+              if isinstance(value, dict):
+                  for item in value.values():
+                      collect_strings(item)
+              elif isinstance(value, list):
+                  for item in value:
+                      collect_strings(item)
+              elif isinstance(value, str) and len(value) >= 16:
+                  values.append(value)
+
+          pull_secret = Path(sys.argv[1])
+          if pull_secret.is_file():
+              collect_strings(json.loads(pull_secret.read_text(encoding="utf-8")))
+          for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+              value = os.environ.get(name, "")
+              if len(value) >= 16:
+                  values.append(value)
+          if values:
+              with open(sys.argv[2], "w", encoding="utf-8") as output:
+                  json.dump({"credentials": values}, output)
+          PY
+          if [ -s "$secret_values" ]; then
+            secret_paths+=("$secret_values")
+            secret_args+=(--secret-file "$secret_values")
+          fi
+          {
+            echo "secret-files<<EOF"
+            printf '%s\n' "${secret_paths[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [[ ${#secret_args[@]} -gt 0 ]]; then
+            python3 -I .github/scripts/release_gate.py "$artifact_root" "${secret_args[@]}"
+          else
+            python3 -I .github/scripts/release_gate.py "$artifact_root"
+          fi
+          touch "${artifact_root}/.redaction-complete"
+
+      - name: Upload redacted AgentlessNet diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: bmaas-agentless-net-lab-${{ github.run_id }}-${{ github.run_attempt }}
+          known-secret-files: ${{ steps.lab-artifacts.outputs.secret-files }}
+
+      - name: Remove temporary AgentlessNet secret inventory
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          # This file contains the Route 53 secret values used by the redaction gate.
+          rm -f "${RUNNER_TEMP}/agentless-config-secret-values.json"
 
       - name: Gather EC2 runner artifacts
         if: always()
