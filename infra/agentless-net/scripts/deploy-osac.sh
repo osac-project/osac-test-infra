@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Refresh OSAC on the snapshot cluster with agentless-net values.
-# Clones the osac mono-repo, merges caas-ci base values with the
-# agentless-net overlay, and runs refresh-after-snapshot.py.
+# Install OSAC on the snapshot cluster for the selected AgentlessNet scenario.
+# The CaaS path merges caas-ci values with the CaaS overlay. The BMaaS path
+# installs bmaas-ci with the AgentlessNet overlay and any supplied local images.
 # Corresponds to setup-lab.sh steps 7-10.
 # Idempotent — safe to re-run.
 #
