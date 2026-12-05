@@ -68,8 +68,34 @@ require_recorded_cluster() {
     local recorded="${OSAC_RECORDED_KUBECONFIG:-}"
     local recorded_server=""
     local current_server=""
+    local clone="${MGMT_CLONE_NAME:-agentless-lab-mgmt}"
+    local expected_network="test-infra-net-${clone}"
+    local live_cidr=""
+    local live_bridge=""
     if ! recorded_kubeconfig_exists "$recorded"; then
         echo "ERROR: refusing to change the cluster; the lab kubeconfig was not recorded" >&2
+        return 1
+    fi
+    # A same-name cluster can reuse its kubeconfig path and API hostname after
+    # replacement. Check the recorded network against cluster-tool and libvirt too.
+    if [[ -z "${MGMT_CIDR:-}" || -z "${MGMT_BRIDGE:-}" || "${MGMT_LIBVIRT_NET:-}" != "$expected_network" ]]; then
+        echo "ERROR: refusing to change the cluster; recorded management network details are incomplete or name a different clone" >&2
+        return 1
+    fi
+    if ! live_cidr="$(cluster-tool list 2>/dev/null | awk -v name="$clone" '$1 == name { print $3; exit }')"; then
+        echo "ERROR: refusing to change the cluster; cluster-tool could not read the live management network" >&2
+        return 1
+    fi
+    if [[ -z "$live_cidr" || "$live_cidr" != "$MGMT_CIDR" ]]; then
+        echo "ERROR: refusing to change the cluster; recorded CIDR ${MGMT_CIDR} does not match the live CIDR ${live_cidr:-missing}" >&2
+        return 1
+    fi
+    if ! live_bridge="$(virsh net-info "$expected_network" 2>/dev/null | awk '/^Bridge:/ { print $2; exit }')"; then
+        echo "ERROR: refusing to change the cluster; libvirt could not read ${expected_network}" >&2
+        return 1
+    fi
+    if [[ -z "$live_bridge" || "$live_bridge" != "$MGMT_BRIDGE" ]]; then
+        echo "ERROR: refusing to change the cluster; recorded bridge ${MGMT_BRIDGE} does not match the live bridge ${live_bridge:-missing}" >&2
         return 1
     fi
     recorded_server="$(KUBECONFIG="$recorded" oc config view --minify --raw -o jsonpath='{.clusters[0].cluster.server}')"

@@ -17,6 +17,8 @@ checkout_osac_ref() {
     local dir="$1"
     local repo="$2"
     local branch="$3"
+    local requested_sha=""
+    local resolved_sha=""
     if [[ ! -d "${dir}/.git" ]]; then
         info "Cloning osac mono-repo (${repo})..."
         git clone "$repo" "$dir"
@@ -24,7 +26,19 @@ checkout_osac_ref() {
     info "Checking out osac ${branch}"
     git -C "$dir" remote set-url origin "$repo"
     git -C "$dir" fetch --prune --no-tags origin
-    if git -C "$dir" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+    if [[ "$branch" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        requested_sha="${branch,,}"
+        if ! git -C "$dir" fetch --force --no-tags origin "$requested_sha"; then
+            echo "ERROR: ${repo} cannot fetch commit ${requested_sha}" >&2
+            return 1
+        fi
+        resolved_sha="$(git -C "$dir" rev-parse FETCH_HEAD)"
+        if [[ "$resolved_sha" != "$requested_sha" ]]; then
+            echo "ERROR: ${repo} resolved ${requested_sha} to unexpected commit ${resolved_sha}" >&2
+            return 1
+        fi
+        git -C "$dir" checkout --detach FETCH_HEAD
+    elif git -C "$dir" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
         git -C "$dir" checkout --detach "refs/remotes/origin/${branch}"
     elif git -C "$dir" ls-remote --exit-code --tags origin "refs/tags/${branch}" >/dev/null; then
         git -C "$dir" fetch --force origin "refs/tags/${branch}:refs/tags/${branch}"

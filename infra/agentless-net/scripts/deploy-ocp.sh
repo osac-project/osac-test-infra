@@ -42,8 +42,8 @@ MGMT_BRIDGE=$(virsh net-info "$MGMT_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')
 
 info "Management network: ${MGMT_CIDR} on bridge ${MGMT_BRIDGE}"
 
-# Export for later scripts (deploy-fabric needs these). KUBECONFIG was
-# resolved before this boot so a recorded path is not replaced by the default.
+# Record the kubeconfig for the clone requested by this run. Later scripts use
+# this path together with the matching management network and VM details.
 {
     printf 'MGMT_CIDR=%s\n' "$MGMT_CIDR"
     printf 'MGMT_PREFIX=%s\n' "$MGMT_PREFIX"
