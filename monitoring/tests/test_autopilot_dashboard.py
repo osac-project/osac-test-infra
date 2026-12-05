@@ -28,6 +28,8 @@ METRICS = {
     "autopilot_merges_recent",
     "autopilot_forced_merge_timestamp_seconds",
     "autopilot_merges_by_gate",
+    "autopilot_cost_usd",
+    "autopilot_cost_updated_timestamp_seconds",
     "up",
 }
 KINDS = {
@@ -106,7 +108,7 @@ def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None
             continue
         assert names, f"{title} reads no metric of the service"
         assert names <= METRICS, f"{title}: {names - METRICS}"
-        for matcher in re.findall(r'kind=~?"([^"]+)"', expr):
+        for matcher in re.findall(r'autopilot_events_total\{[^}]*kind=~?"([^"]+)"', expr):  # the cost metric has its own kind
             assert set(matcher.split("|")) <= KINDS, f"{title}: {set(matcher.split('|')) - KINDS}"
 
 
@@ -186,7 +188,41 @@ def test_the_cost_row_is_a_stated_estimate_and_its_items_add_up_to_the_total() -
     assert f"vector({total:g} / 30.4)" == day, "the day is the month over 30.4 days"
     for panel in (month, by_title["Estimated per day"], by_title["Estimated cost per month, by item"]):
         assert panel["fieldConfig"]["defaults"]["unit"] == "currencyUSD", panel["title"]
-    assert "About the cost" in by_title and "Name" in by_title["About the cost"]["options"]["content"]
+    assert "About the estimate" in by_title and "list prices" in by_title["About the estimate"]["options"]["content"]
+
+
+def test_the_cost_row_shows_the_real_figures_the_service_reads_both_as_invoiced_and_amortized() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    amortized = by_title["Month to date (amortized)"]["targets"][0]["expr"]
+    invoiced = by_title["Month to date (invoiced)"]["targets"][0]["expr"]
+    assert amortized == 'sum(autopilot_cost_usd{kind="amortized",window="month"})'
+    assert invoiced == 'sum(autopilot_cost_usd{kind="unblended",window="month"})', "a Savings Plan makes this say 0"
+    assert by_title["Yesterday (amortized)"]["targets"][0]["expr"] == 'sum(autopilot_cost_usd{kind="amortized",window="yesterday"})'
+    services = by_title["Month to date, by AWS service (amortized)"]
+    assert "by (service)" in services["targets"][0]["expr"] and 'kind="amortized"' in services["targets"][0]["expr"]
+    assert services["type"] == "bargauge" and services["targets"][0].get("instant")
+    for title in ("Month to date (amortized)", "Month to date (invoiced)", "Yesterday (amortized)"):
+        assert by_title[title]["fieldConfig"]["defaults"]["unit"] == "currencyUSD", title
+        assert by_title[title]["targets"][0].get("instant"), f"{title}: a number of now, not a range"
+
+
+def test_a_cost_that_has_not_been_read_for_a_day_and_a_half_turns_red_and_before_the_first_read_says_no_data() -> None:
+    last = {p["title"]: p for p in panels()}["Cost last read"]
+    expr = last["targets"][0]["expr"]
+    assert "autopilot_cost_updated_timestamp_seconds > 0" in expr, "0 means never read: no data, not 'it was read in 1970'"
+    steps_ = {step["color"]: step["value"] for step in last["fieldConfig"]["defaults"]["thresholds"]["steps"]}
+    assert steps_["yellow"] == 129600 and steps_["red"] == 259200, "it is read twice a day: 36 h late is a miss"
+    assert last["fieldConfig"]["defaults"]["unit"] == "s"
+
+
+def test_every_threshold_step_has_a_colour_that_is_a_name_not_a_list() -> None:
+    """The base step was once written as a list: Grafana ignores such a colour and paints the tile grey."""
+    for panel in panels():
+        steps_ = panel.get("fieldConfig", {}).get("defaults", {}).get("thresholds", {}).get("steps", [])
+        for step in steps_:
+            assert isinstance(step["color"], str) and step["color"], f"{panel['title']}: {step}"
+        if steps_:
+            assert steps_[0]["value"] is None, f"{panel['title']}: the base step has no value"
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:

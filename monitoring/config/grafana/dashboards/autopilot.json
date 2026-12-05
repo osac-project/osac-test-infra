@@ -60,9 +60,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -141,9 +139,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -222,9 +218,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -291,9 +285,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -360,9 +352,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -429,9 +419,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -498,9 +486,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -568,9 +554,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -665,9 +649,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -828,9 +810,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -991,9 +971,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1144,9 +1122,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "transparent"
-                ],
+                "color": "transparent",
                 "value": null
               },
               {
@@ -1262,9 +1238,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1353,9 +1327,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1444,9 +1416,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "transparent"
-                ],
+                "color": "transparent",
                 "value": null
               },
               {
@@ -1525,9 +1495,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1646,9 +1614,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1770,9 +1736,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1910,9 +1874,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1998,15 +1960,15 @@
     {
       "id": 26,
       "type": "stat",
-      "title": "Estimated per month",
-      "description": "An estimate from AWS list prices (2026-12-04) of what the service costs in a month: the load balancer and the task run all the time. Not a bill: the real figure is in Cost Explorer, filtered by the tag Name = autopilot-trial.",
+      "title": "Month to date (amortized)",
+      "description": "What the service has cost this month, read from AWS Cost Explorer for everything tagged Name = autopilot-trial or with the stack name. Amortized: a Savings Plan is spread over the usage it covers, so the Fargate task counts at its effective price. Cost Explorer is about a day behind.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
+        "w": 6,
         "x": 0,
         "y": 53
       },
@@ -2017,9 +1979,349 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "blue"
-                ],
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"amortized\",window=\"month\"})",
+          "legendFormat": "Month to date (amortized)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Month to date (invoiced)",
+      "description": "The same, as the invoice says it: what a Savings Plan covers shows as 0, so this is lower than the amortized figure, and is only what is billed on top of the plan.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"unblended\",window=\"month\"})",
+          "legendFormat": "Month to date (invoiced)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "stat",
+      "title": "Yesterday (amortized)",
+      "description": "The cost of the last full day, amortized.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"amortized\",window=\"yesterday\"})",
+          "legendFormat": "Yesterday (amortized)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "stat",
+      "title": "Cost last read",
+      "description": "How long ago the service last read the cost from Cost Explorer. It reads twice a day: past a day and a half something is wrong (the service log has cost-error, and AccessDeniedException means the task role lacks ce:GetCostAndUsage). No data until the first read.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 129600
+              },
+              {
+                "color": "red",
+                "value": 259200
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max((time() - autopilot_cost_updated_timestamp_seconds) and (autopilot_cost_updated_timestamp_seconds > 0))",
+          "legendFormat": "Cost last read",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "bargauge",
+      "title": "Month to date, by AWS service (amortized)",
+      "description": "Where the money goes this month, by AWS service, from Cost Explorer. A service that is not listed has cost nothing under the tags, or its cost carries no tag (the public IP address of the task, for one).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 57
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "valueMode": "color",
+        "showUnfilled": true,
+        "minVizHeight": 10,
+        "minVizWidth": 0,
+        "namePlacement": "left",
+        "text": {
+          "titleSize": 13,
+          "valueSize": 20
+        },
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(sum by (service) (autopilot_cost_usd{kind=\"amortized\",window=\"month\"}))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "text",
+      "title": "About these figures",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 57
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Read by the service from **AWS Cost Explorer** twice a day, for the resources tagged `Name` = `autopilot-trial` or with that stack name (the tasks carry the tag from 2026-12-04 16:28 EST, so earlier days miss the Fargate task).\n\n**Amortized** spreads the Savings Plan over its usage; **invoiced** is what is billed on top of it (0 for covered usage). Cost Explorer is about a day behind."
+      }
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Estimate from list prices (a reference for the figures above)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 65
+      },
+      "panels": []
+    },
+    {
+      "id": 33,
+      "type": "stat",
+      "title": "Estimated per month",
+      "description": "An estimate from AWS list prices (2026-12-04) of what the service costs in a month at the full price, with no Savings Plan: the load balancer and the task run all the time. Not a bill: the real figures are above, read from Cost Explorer.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
                 "value": null
               }
             ]
@@ -2058,7 +2360,7 @@
       ]
     },
     {
-      "id": 27,
+      "id": 34,
       "type": "stat",
       "title": "Estimated per day",
       "description": "The same estimate for one day.",
@@ -2070,7 +2372,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 53
+        "y": 66
       },
       "fieldConfig": {
         "defaults": {
@@ -2079,9 +2381,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "blue"
-                ],
+                "color": "blue",
                 "value": null
               }
             ]
@@ -2120,10 +2420,10 @@
       ]
     },
     {
-      "id": 28,
+      "id": 35,
       "type": "bargauge",
       "title": "Estimated cost per month, by item",
-      "description": "Where the money goes, from AWS list prices: the load balancer and the public IP addresses together are about half, the Fargate task a third. The traffic to GitHub is a guess; everything else is from the resources and their usage.",
+      "description": "Where the money should go, from AWS list prices: the load balancer and the public IP addresses together are about half, the Fargate task a third. The traffic to GitHub is a guess; everything else is from the resources and their usage.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2132,7 +2432,7 @@
         "h": 8,
         "w": 12,
         "x": 8,
-        "y": 53
+        "y": 66
       },
       "fieldConfig": {
         "defaults": {
@@ -2144,9 +2444,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "blue"
-                ],
+                "color": "blue",
                 "value": null
               }
             ]
@@ -2162,6 +2460,10 @@
         "minVizHeight": 10,
         "minVizWidth": 0,
         "namePlacement": "left",
+        "text": {
+          "titleSize": 13,
+          "valueSize": 20
+        },
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -2251,22 +2553,22 @@
       ]
     },
     {
-      "id": 29,
+      "id": 36,
       "type": "text",
-      "title": "About the cost",
+      "title": "About the estimate",
       "gridPos": {
         "h": 8,
         "w": 4,
         "x": 20,
-        "y": 53
+        "y": 66
       },
       "options": {
         "mode": "markdown",
-        "content": "An **estimate** from AWS list prices, set by hand on 2026-12-04, not read from the bill.\n\nReal cost: Cost Explorer, tag `Name` = `autopilot-trial` (tasks carry it from 2026-12-04 16:28 EST)."
+        "content": "An **estimate** from AWS list prices, set by hand on 2026-12-04, at the full price with no Savings Plan. The real figures are in the row above."
       }
     },
     {
-      "id": 30,
+      "id": 37,
       "type": "text",
       "title": "Runbook",
       "gridPos": {
