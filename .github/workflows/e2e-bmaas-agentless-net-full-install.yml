@@ -492,6 +492,70 @@ jobs:
           # Capture cluster diagnostics while the management SNO is still available.
           make -C infra/agentless-net gather-e2e
 
+      - name: Stage AgentlessNet diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep fabric and host diagnostics beside the cluster logs for redaction and upload.
+          artifact_dir="${RUNNER_TEMP}/osac-artifacts/agentless-net"
+          mkdir -p "$artifact_dir"
+          if [ -d infra/agentless-net/logs ]; then
+            cp -a infra/agentless-net/logs/. "$artifact_dir/"
+          else
+            printf '%s\n' 'No infra/agentless-net/logs directory was created.' > "$artifact_dir/collection-status.txt"
+          fi
+
+      - name: Select kubeconfig for artifact collection
+        id: artifact-kubeconfig
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the kubeconfig recorded for this SNO, or a placeholder if boot never completed.
+          recorded="infra/agentless-net/.mgmt-network"
+          if [ -f "$recorded" ]; then
+            unset KUBECONFIG
+            # shellcheck source=infra/agentless-net/.mgmt-network
+            source "$recorded"
+            if [[ -n "${KUBECONFIG:-}" && -s "$KUBECONFIG" ]]; then
+              echo "path=$KUBECONFIG" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          placeholder="${RUNNER_TEMP}/agentless-empty-kubeconfig"
+          umask 077
+          : > "$placeholder"
+          echo "path=$placeholder" >> "$GITHUB_OUTPUT"
+          mkdir -p "${RUNNER_TEMP}/osac-artifacts/mgmt-cluster"
+          cat > "${RUNNER_TEMP}/osac-artifacts/mgmt-cluster/cluster-collection-status.txt" <<'EOF'
+          status=skipped
+          reason=management kubeconfig was not available
+          staged_lab_diagnostics=agentless-net logs were staged for redaction and upload
+          EOF
+
+      - name: Collect and redact management-cluster artifacts
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/collect-artifacts
+        with:
+          namespace: osac-e2e-ci
+          kubeconfig-path: ${{ steps.artifact-kubeconfig.outputs.path }}
+
+      - name: Scan and upload AgentlessNet diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: bmaas-agentless-net-${{ github.run_id }}-${{ github.run_attempt }}
+          known-secret-files: |
+            /root/pull-secret
+            /root/aap-license.zip
+            ${{ github.workspace }}/infra/agentless-net/config
+
       - name: Gather EC2 runner artifacts
         if: always()
         uses: ./.github/actions/gather-ec2-runner-artifacts

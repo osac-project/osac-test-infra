@@ -159,10 +159,13 @@ prepare_failed() {
     elif [[ -n "$sysctl_backup" ]]; then
         rm -f "$sysctl_backup" || true
     fi
-    # Keep the checkpoint unless both the runtime values and the persistent
-    # override were rolled back. A later restore can then finish the cleanup.
-    if [[ "$changed_sysctls" -eq 1 && "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 && "$persistent_restored" -eq 1 && "$checkpoint_existed" -ne 1 ]]; then
-        sudo rm -f "$STATE_FILE" || true
+    # Remove a checkpoint created by this failed attempt only after its host
+    # settings are known to be back at their original values. Preserve an
+    # older checkpoint and any new one still needed for recovery.
+    if [[ "$checkpoint_existed" -ne 1 && "$persistent_restored" -eq 1 ]]; then
+        if [[ "$changed_sysctls" -eq 0 || ( "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 ) ]]; then
+            sudo rm -f "$STATE_FILE" || true
+        fi
     fi
     exit "$status"
 }

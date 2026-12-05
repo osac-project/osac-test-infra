@@ -53,7 +53,8 @@ deploy-ocp:
 deploy-osac:
 	@echo "=== Installing OSAC via Helm ==="
 	$(SCRIPTS)/deploy-osac.sh
-	@kc="$$(cat .effective-kubeconfig)"; \
+	@kc="$$(cat .effective-kubeconfig)" || { echo "ERROR: cannot read .effective-kubeconfig" >&2; exit 1; }; \
+	test -n "$$kc" || { echo "ERROR: .effective-kubeconfig is empty" >&2; exit 1; }; \
 	printf 'KUBECONFIG=%q\nOSAC_NAMESPACE=%s\nOSAC_VM_KUBECONFIG=%q\nOSAC_PULL_SECRET_PATH=%q\n' \
 		"$$kc" "$(OSAC_NAMESPACE)" "$$kc" "$(OSAC_PULL_SECRET_PATH)" \
 		> $(ENV_INFRA)
