@@ -1609,15 +1609,15 @@
     {
       "id": 22,
       "type": "timeseries",
-      "title": "Merges per day, by how they were merged",
-      "description": "Pull requests merged, by verdict: queue (the merge queue merged it), clean (every required check had passed), forced (a person merged while a required check was missing, failed or still running) and unknown (the rules could not be read). Counted from when the service started: the history log has every merge.",
+      "title": "Merges in the last 24 hours, by how they were merged",
+      "description": "A rolling count of the pull requests merged in the last 24 hours, by verdict: queue (the merge queue merged it), clean (every required check had passed), forced (a person merged while a required check was missing, failed or still running) and unknown (the rules could not be read). Counted from the service's history.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 10,
         "x": 0,
         "y": 37
       },
@@ -1625,15 +1625,15 @@
         "defaults": {
           "unit": "none",
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 1,
-            "fillOpacity": 70,
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
             "showPoints": "never",
             "spanNulls": false,
             "axisPlacement": "auto",
             "axisSoftMin": 0,
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             },
             "barAlignment": 0,
@@ -1736,7 +1736,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (verdict) (increase(autopilot_merges_total[1d]))",
+          "expr": "sum by (verdict) (autopilot_merges_recent{window=\"24h\"})",
           "legendFormat": "{{verdict}}",
           "refId": "A"
         }
@@ -1746,16 +1746,155 @@
       "id": 23,
       "type": "table",
       "title": "Forced merges, last 30 days",
-      "description": "Who merged a pull request past a required check, and in which repository. The time, the pull request and the checks that were missing are in the history log (`osac-ci history ... show`) and in the service log as `merge` events.",
+      "description": "Each pull request that was merged past a required check: when, who, and the checks that were missing. The pull request number opens the pull request.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 14,
+        "x": 10,
         "y": 37
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": [
+                  "green"
+                ],
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Merged"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsLocal"
+              },
+              {
+                "id": "custom.width",
+                "value": 210
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pull request"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 140
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the pull request",
+                    "targetBlank": true,
+                    "url": "https://github.com/${__data.fields.Repository}/pull/${__value.raw}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Merged",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "autopilot_forced_merge_timestamp_seconds * 1000",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true
+            },
+            "renameByName": {
+              "Value": "Merged",
+              "pr": "Pull request",
+              "repo": "Repository",
+              "by": "Merged by",
+              "missing": "Checks missing"
+            },
+            "indexByName": {
+              "Value": 0,
+              "pr": 1,
+              "repo": 2,
+              "by": 3,
+              "missing": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "table",
+      "title": "Merges against the gate, last 30 days",
+      "description": "How each pull request merged in the last 30 days, and what the gate (CI Autopilot) last said about its head commit. A forced merge whose gate said failed is a person overruling it; `unrecorded` is a merge the service had not looked at before. This is the evidence that the gate agrees with what gets merged.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 45
       },
       "fieldConfig": {
         "defaults": {
@@ -1783,12 +1922,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Forced merges"
+              "options": "Merges"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 130
+                "value": 110
               }
             ]
           }
@@ -1798,7 +1937,7 @@
         "showHeader": true,
         "sortBy": [
           {
-            "displayName": "Forced merges",
+            "displayName": "Merges",
             "desc": true
           }
         ],
@@ -1812,7 +1951,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sort_desc(sum by (repo, by) (increase(autopilot_forced_merges_total[30d])))",
+          "expr": "sort_desc(sum by (repo, verdict, gate) (autopilot_merges_by_gate{window=\"30d\"}))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1829,20 +1968,305 @@
             },
             "renameByName": {
               "repo": "Repository",
-              "by": "Merged by",
-              "Value": "Forced merges"
+              "verdict": "How merged",
+              "gate": "Gate said",
+              "Value": "Merges"
             },
             "indexByName": {
               "repo": 0,
-              "by": 1,
-              "Value": 2
+              "verdict": 1,
+              "gate": 2,
+              "Value": 3
             }
           }
         }
       ]
     },
     {
-      "id": 24,
+      "id": 25,
+      "type": "row",
+      "title": "Cost",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "stat",
+      "title": "Estimated per month",
+      "description": "An estimate from AWS list prices (2026-12-04) of what the service costs in a month: the load balancer and the task run all the time. Not a bill: the real figure is in Cost Explorer, filtered by the tag Name = autopilot-trial.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": [
+                  "blue"
+                ],
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "vector(50.6)",
+          "legendFormat": "Estimated per month",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Estimated per day",
+      "description": "The same estimate for one day.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": [
+                  "blue"
+                ],
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "vector(50.6 / 30.4)",
+          "legendFormat": "Estimated per day",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "bargauge",
+      "title": "Estimated cost per month, by item",
+      "description": "Where the money goes, from AWS list prices: the load balancer and the public IP addresses together are about half, the Fargate task a third. The traffic to GitHub is a guess; everything else is from the resources and their usage.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 8,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 1,
+          "min": 0,
+          "max": 20,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": [
+                  "blue"
+                ],
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "valueMode": "color",
+        "showUnfilled": true,
+        "minVizHeight": 10,
+        "minVizWidth": 0,
+        "namePlacement": "left",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(18.0), \"item\", \"Fargate task (0.5 vCPU, 1 GB)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(16.5), \"item\", \"Load balancer\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "B",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(11.0), \"item\", \"Public IPv4 addresses (3)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "C",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(2.0), \"item\", \"Traffic out to GitHub (estimate)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "D",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(2.2), \"item\", \"CloudWatch (metrics, alarms)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "E",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(0.8), \"item\", \"Secrets Manager (2 secrets)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "F",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(0.1), \"item\", \"ECR and EFS\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "G",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "text",
+      "title": "About the cost",
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 20,
+        "y": 53
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "An **estimate** from AWS list prices, set by hand on 2026-12-04, not read from the bill.\n\nReal cost: Cost Explorer, tag `Name` = `autopilot-trial` (tasks carry it from 2026-12-04 16:28 EST)."
+      }
+    },
+    {
+      "id": 30,
       "type": "text",
       "title": "Runbook",
       "gridPos": {

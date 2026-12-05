@@ -18,7 +18,7 @@ on:
         required: false
         default: ""
       installer-ref:
-        description: "Branch/ref of the OSAC monorepo (Makefile/profile values only -- not the chart itself)"
+        description: "Branch/ref of the OSAC monorepo for the chart, service image, and tests"
         required: false
         default: "main"
       installer-repo:
@@ -40,8 +40,34 @@ concurrency:
   queue: max
 
 jobs:
+  resolve-osac-source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Resolve OSAC source commit
+        id: source
+        env:
+          OSAC_REPO: ${{ inputs.installer-repo || 'osac-project/osac' }}
+          OSAC_REF: ${{ inputs.installer-ref || 'main' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${OSAC_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::installer-repo must be owner/name" >&2
+            exit 1
+          fi
+          git init "${RUNNER_TEMP}/osac-source"
+          git -C "${RUNNER_TEMP}/osac-source" fetch --depth 1 \
+            "https://github.com/${OSAC_REPO}.git" "${OSAC_REF}"
+          sha=$(git -C "${RUNNER_TEMP}/osac-source" rev-parse 'FETCH_HEAD^{commit}')
+          echo "Resolved ${OSAC_REPO}@${sha} from ${OSAC_REF}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
   osac-ci-large:
     name: E2E VMaaS 3-Node Full Install
+    needs: resolve-osac-source
     permissions:
       contents: read
       id-token: write
@@ -57,10 +83,14 @@ jobs:
       test-suite: ${{ inputs.test-suite || 'vmaas' }}
       test-filter: ${{ inputs.test-filter || '' }}
       test-marker: ${{ inputs.test-marker || 'not requires_caas and not requires_bmaas' }}
-      chart-oci-repo: registry.stage.redhat.io/cloud-extensions/osac-chart
-      installer-ref: ${{ inputs.installer-ref || 'main' }}
+      installer-ref: ${{ needs.resolve-osac-source.outputs.sha }}
       installer-repo: ${{ inputs.installer-repo || 'osac-project/osac' }}
+      test-ref: ${{ needs.resolve-osac-source.outputs.sha }}
+      test-repository: ${{ inputs.installer-repo || 'osac-project/osac' }}
       image-overrides: ${{ inputs.image-overrides || '{}' }}
+      components: >-
+        ${{ format('[{{"repo":"{0}","ref":"{1}","containerfile":"fulfillment-service/Containerfile","imageKey":"service.images.service.repository","context":"."}}]',
+        inputs.installer-repo || 'osac-project/osac', needs.resolve-osac-source.outputs.sha) }}
       flavor-image: quay.io/osac-project/cluster-flavors:mno-3node-24gb
       flavor-name: mno-3node-24gb
       cluster-topology: mno
