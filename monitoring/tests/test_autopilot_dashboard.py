@@ -25,8 +25,9 @@ METRICS = {
     "autopilot_github_requests_total",
     "autopilot_events_total",
     "autopilot_rate_remaining",
-    "autopilot_merges_total",
-    "autopilot_forced_merges_total",
+    "autopilot_merges_recent",
+    "autopilot_forced_merge_timestamp_seconds",
+    "autopilot_merges_by_gate",
     "up",
 }
 KINDS = {
@@ -45,6 +46,13 @@ KINDS = {
     "flakes-error",
     "replay-error",
 }
+
+
+COST_PANELS = {"Estimated per month", "Estimated per day", "Estimated cost per month, by item"}
+# the whole expression, nothing before or after it: a number, the month over 30.4 days, or a number with its item name
+COST_QUERY = re.compile(
+    r'vector\([0-9.]+( / 30\.4)?\)|label_replace\(vector\((?P<amount>[0-9.]+)\), "item", "[^"]+", "", ""\)'
+)
 
 
 def panels() -> list[dict]:
@@ -93,7 +101,10 @@ def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
 def test_every_query_uses_only_metrics_and_event_kinds_the_service_has() -> None:
     for title, expr in queries():
         names = set(re.findall(r"\b(autopilot_[a-z_]+|up)\b", expr))
-        assert names, title
+        if title in COST_PANELS:  # only the cost row may read no metric: it is a stated estimate, of this exact shape
+            assert not names and COST_QUERY.fullmatch(expr), f"{title}: {expr}"
+            continue
+        assert names, f"{title} reads no metric of the service"
         assert names <= METRICS, f"{title}: {names - METRICS}"
         for matcher in re.findall(r'kind=~?"([^"]+)"', expr):
             assert set(matcher.split("|")) <= KINDS, f"{title}: {set(matcher.split('|')) - KINDS}"
@@ -114,7 +125,7 @@ def test_the_questions_asked_first_are_answered_by_words_and_by_colour() -> None
 
 def test_headline_stats_read_now_and_show_no_data_when_the_service_is_gone() -> None:
     """A stat over the range would keep showing the last value from before an outage."""
-    top = [p for p in panels() if p["type"] == "stat"]
+    top = [p for p in panels() if p["type"] == "stat" and p["gridPos"]["y"] == 1]  # the headline row
     assert len(top) == 8
     for panel in top:
         assert all(t.get("instant") for t in panel["targets"]), f"{panel['title']} must use an instant query"
@@ -127,15 +138,55 @@ def test_the_restart_panel_does_not_claim_more_than_a_counter_reset_shows() -> N
     assert "missed" in panel["description"], "say that a restart can go unseen"
 
 
-def test_the_merges_row_shows_how_pull_requests_were_merged_and_who_forced_one() -> None:
+def test_the_merges_row_shows_how_pull_requests_were_merged_and_which_ones_were_forced() -> None:
     by_title = {p["title"]: p for p in panels()}
-    merges = by_title["Merges per day, by how they were merged"]
-    assert "autopilot_merges_total" in merges["targets"][0]["expr"] and "verdict" in merges["targets"][0]["expr"]
+    merges = by_title["Merges in the last 24 hours, by how they were merged"]
+    expr = merges["targets"][0]["expr"]
+    assert "autopilot_merges_recent" in expr and 'window="24h"' in expr and "by (verdict)" in expr
     colours = {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"] for o in merges["fieldConfig"]["overrides"]}
     assert colours["forced"] == "red", "a force merge is the one that stands out"
     forced = by_title["Forced merges, last 30 days"]
-    assert forced["type"] == "table" and "by (repo, by)" in forced["targets"][0]["expr"], "per person and repository"
-    assert forced["targets"][0].get("instant"), "a table of now, not a range"
+    assert forced["type"] == "table" and forced["targets"][0].get("instant"), "a table of now, not a range"
+    assert "autopilot_forced_merge_timestamp_seconds * 1000" in forced["targets"][0]["expr"], "the value is the time, in ms"
+
+
+def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:
+    forced = {p["title"]: p for p in panels()}["Forced merges, last 30 days"]
+    rename = forced["transformations"][0]["options"]["renameByName"]
+    assert rename == {"Value": "Merged", "pr": "Pull request", "repo": "Repository", "by": "Merged by",
+                      "missing": "Checks missing"}  # fmt: skip
+    overrides = {o["matcher"]["options"]: {p["id"]: p["value"] for p in o["properties"]} for o in forced["fieldConfig"]["overrides"]}
+    link = overrides["Pull request"]["links"][0]
+    assert link["url"] == "https://github.com/${__data.fields.Repository}/pull/${__value.raw}" and link["targetBlank"]
+    assert "Repository" in rename.values(), "the link is built from the column the table shows"
+    assert overrides["Merged"]["unit"] == "dateTimeAsLocal", "a time a person reads, not epoch milliseconds"
+    assert forced["options"]["sortBy"] == [{"displayName": "Merged", "desc": True}], "the latest first"
+
+
+def test_the_merges_are_shown_against_what_the_gate_said() -> None:
+    panel = {p["title"]: p for p in panels()}["Merges against the gate, last 30 days"]
+    expr = panel["targets"][0]["expr"]
+    assert "by (repo, verdict, gate)" in expr and 'window="30d"' in expr, "the parity evidence, per verdict and gate"
+    assert panel["type"] == "table" and panel["targets"][0].get("instant")
+    rename = panel["transformations"][0]["options"]["renameByName"]
+    assert rename["gate"] == "Gate said" and rename["verdict"] == "How merged"
+
+
+def test_the_cost_row_is_a_stated_estimate_and_its_items_add_up_to_the_total() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    month = by_title["Estimated per month"]
+    assert "estimate" in month["description"].lower() and "Cost Explorer" in month["description"], "not a bill"
+    total = float(re.fullmatch(r"vector\(([0-9.]+)\)", month["targets"][0]["expr"]).group(1))  # type: ignore[union-attr]
+    items = by_title["Estimated cost per month, by item"]["targets"]
+    matched = [COST_QUERY.fullmatch(t["expr"]) for t in items]
+    assert len(items) == 7 and all(m and m["amount"] for m in matched), "seven items, each exactly an item expression"
+    values = [float(m["amount"]) for m in matched if m]
+    assert abs(sum(values) - total) < 0.06, f"the items add up to {sum(values)}, the total says {total}"
+    day = by_title["Estimated per day"]["targets"][0]["expr"]
+    assert f"vector({total:g} / 30.4)" == day, "the day is the month over 30.4 days"
+    for panel in (month, by_title["Estimated per day"], by_title["Estimated cost per month, by item"]):
+        assert panel["fieldConfig"]["defaults"]["unit"] == "currencyUSD", panel["title"]
+    assert "About the cost" in by_title and "Name" in by_title["About the cost"]["options"]["content"]
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
