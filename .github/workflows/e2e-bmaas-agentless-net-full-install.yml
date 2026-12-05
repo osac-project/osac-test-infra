@@ -492,21 +492,6 @@ jobs:
           # Capture cluster diagnostics while the management SNO is still available.
           make -C infra/agentless-net gather-e2e
 
-      - name: Stage AgentlessNet diagnostics
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Keep fabric and host diagnostics beside the cluster logs for redaction and upload.
-          artifact_dir="${RUNNER_TEMP}/osac-artifacts/agentless-net"
-          mkdir -p "$artifact_dir"
-          if [ -d infra/agentless-net/logs ]; then
-            cp -a infra/agentless-net/logs/. "$artifact_dir/"
-          else
-            printf '%s\n' 'No infra/agentless-net/logs directory was created.' > "$artifact_dir/collection-status.txt"
-          fi
-
       - name: Select kubeconfig for artifact collection
         id: artifact-kubeconfig
         if: always()
@@ -529,12 +514,6 @@ jobs:
           umask 077
           : > "$placeholder"
           echo "path=$placeholder" >> "$GITHUB_OUTPUT"
-          mkdir -p "${RUNNER_TEMP}/osac-artifacts/mgmt-cluster"
-          cat > "${RUNNER_TEMP}/osac-artifacts/mgmt-cluster/cluster-collection-status.txt" <<'EOF'
-          status=skipped
-          reason=management kubeconfig was not available
-          staged_lab_diagnostics=agentless-net logs were staged for redaction and upload
-          EOF
 
       - name: Collect and redact management-cluster artifacts
         if: always()
@@ -544,17 +523,108 @@ jobs:
           namespace: osac-e2e-ci
           kubeconfig-path: ${{ steps.artifact-kubeconfig.outputs.path }}
 
-      - name: Scan and upload AgentlessNet diagnostics
+      - name: Scan and upload management-cluster artifacts
         if: always()
         continue-on-error: true
         timeout-minutes: 15
         uses: ./.github/actions/upload-artifacts
         with:
-          artifact-name: bmaas-agentless-net-${{ github.run_id }}-${{ github.run_attempt }}
-          known-secret-files: |
-            /root/pull-secret
-            /root/aap-license.zip
-            ${{ github.workspace }}/infra/agentless-net/config
+          artifact-name: bmaas-agentless-net-cluster-${{ github.run_id }}-${{ github.run_attempt }}
+          known-secret-files: /root/pull-secret
+
+      - name: Stage and redact AgentlessNet diagnostics
+        id: lab-artifacts
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the lab bundle independent so a cluster-collection timeout cannot discard it.
+          artifact_root="${RUNNER_TEMP}/osac-artifacts"
+          rm -rf "$artifact_root"
+          artifact_dir="${artifact_root}/agentless-net"
+          mkdir -p "$artifact_dir"
+          if [ -d infra/agentless-net/logs ]; then
+            cp -a infra/agentless-net/logs/. "$artifact_dir/"
+          else
+            printf '%s\n' 'No infra/agentless-net/logs directory was created.' > "$artifact_dir/collection-status.txt"
+          fi
+
+          # Store Route 53 values as a private JSON inventory so the release gate can redact them.
+          umask 077
+          secret_values="${RUNNER_TEMP}/agentless-config-secret-values.json"
+          rm -f "$secret_values"
+          secret_paths=()
+          secret_args=()
+          config_file="${GITHUB_WORKSPACE}/infra/agentless-net/config"
+          if [ -f "$config_file" ]; then
+            # This file was staged from Vault by the trusted caller job.
+            # shellcheck source=/dev/null
+            source "$config_file"
+            export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+            export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+          fi
+          python3 - /root/pull-secret "$secret_values" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          values = []
+
+          def collect_strings(value):
+              if isinstance(value, dict):
+                  for item in value.values():
+                      collect_strings(item)
+              elif isinstance(value, list):
+                  for item in value:
+                      collect_strings(item)
+              elif isinstance(value, str) and len(value) >= 16:
+                  values.append(value)
+
+          pull_secret = Path(sys.argv[1])
+          if pull_secret.is_file():
+              collect_strings(json.loads(pull_secret.read_text(encoding="utf-8")))
+          for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+              value = os.environ.get(name, "")
+              if len(value) >= 16:
+                  values.append(value)
+          if values:
+              with open(sys.argv[2], "w", encoding="utf-8") as output:
+                  json.dump({"credentials": values}, output)
+          PY
+          if [ -s "$secret_values" ]; then
+            secret_paths+=("$secret_values")
+            secret_args+=(--secret-file "$secret_values")
+          fi
+          {
+            echo "secret-files<<EOF"
+            printf '%s\n' "${secret_paths[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [[ ${#secret_args[@]} -gt 0 ]]; then
+            python3 -I .github/scripts/release_gate.py "$artifact_root" "${secret_args[@]}"
+          else
+            python3 -I .github/scripts/release_gate.py "$artifact_root"
+          fi
+          touch "${artifact_root}/.redaction-complete"
+
+      - name: Upload redacted AgentlessNet diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: bmaas-agentless-net-lab-${{ github.run_id }}-${{ github.run_attempt }}
+          known-secret-files: ${{ steps.lab-artifacts.outputs.secret-files }}
+
+      - name: Remove temporary AgentlessNet secret inventory
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          # This file contains the Route 53 secret values used by the redaction gate.
+          rm -f "${RUNNER_TEMP}/agentless-config-secret-values.json"
 
       - name: Gather EC2 runner artifacts
         if: always()
