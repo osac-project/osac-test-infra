@@ -191,17 +191,18 @@ def test_the_cost_row_is_a_stated_estimate_and_its_items_add_up_to_the_total() -
     assert "About the estimate" in by_title and "list prices" in by_title["About the estimate"]["options"]["content"]
 
 
-def test_the_cost_row_shows_the_real_figures_the_service_reads_both_as_invoiced_and_amortized() -> None:
+def test_the_cost_row_shows_the_real_figures_the_service_reads_both_before_the_plan_credit_and_amortized() -> None:
     by_title = {p["title"]: p for p in panels()}
     amortized = by_title["Month to date (amortized)"]["targets"][0]["expr"]
-    invoiced = by_title["Month to date (invoiced)"]["targets"][0]["expr"]
+    before = by_title["Month to date (before plan credit)"]["targets"][0]["expr"]
     assert amortized == 'sum(autopilot_cost_usd{kind="amortized",window="month"})'
-    assert invoiced == 'sum(autopilot_cost_usd{kind="unblended",window="month"})', "a Savings Plan makes this say 0"
+    assert before == 'sum(autopilot_cost_usd{kind="unblended",window="month"})', "before the credit, which has no tag"
+    assert "not the invoice" in by_title["Month to date (before plan credit)"]["description"], "never called the invoice"
     assert by_title["Yesterday (amortized)"]["targets"][0]["expr"] == 'sum(autopilot_cost_usd{kind="amortized",window="yesterday"})'
     services = by_title["Month to date, by AWS service (amortized)"]
     assert "by (service)" in services["targets"][0]["expr"] and 'kind="amortized"' in services["targets"][0]["expr"]
     assert services["type"] == "bargauge" and services["targets"][0].get("instant")
-    for title in ("Month to date (amortized)", "Month to date (invoiced)", "Yesterday (amortized)"):
+    for title in ("Month to date (amortized)", "Month to date (before plan credit)", "Yesterday (amortized)"):
         assert by_title[title]["fieldConfig"]["defaults"]["unit"] == "currencyUSD", title
         assert by_title[title]["targets"][0].get("instant"), f"{title}: a number of now, not a range"
 

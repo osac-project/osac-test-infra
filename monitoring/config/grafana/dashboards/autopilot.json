@@ -1961,7 +1961,7 @@
       "id": 26,
       "type": "stat",
       "title": "Month to date (amortized)",
-      "description": "What the service has cost this month, read from AWS Cost Explorer for everything tagged Name = autopilot-trial or with the stack name. Amortized: a Savings Plan is spread over the usage it covers, so the Fargate task counts at its effective price. Cost Explorer is about a day behind.",
+      "description": "What the service has cost this month, read from AWS Cost Explorer for everything tagged Name = autopilot-trial or with the stack name. Amortized: a Savings Plan is spread over the usage it covers, so the Fargate task counts at its effective price. The closest figure to the real cost, a little above it: the account's discounts (about 10%) carry no tag and are not in it. Cost Explorer is about a day behind.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2020,8 +2020,8 @@
     {
       "id": 27,
       "type": "stat",
-      "title": "Month to date (invoiced)",
-      "description": "The same, as the invoice says it: what a Savings Plan covers shows as 0, so this is lower than the amortized figure, and is only what is billed on top of the plan.",
+      "title": "Month to date (before plan credit)",
+      "description": "The usage at the rates it is billed, before the Savings Plan's credit. The credit carries no tag, so a tag filter cannot see it: the Fargate task shows its full price here although the plan covers it, and the invoice is lower. Read it as an upper bound, not the invoice.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2070,7 +2070,7 @@
             "uid": "prometheus"
           },
           "expr": "sum(autopilot_cost_usd{kind=\"unblended\",window=\"month\"})",
-          "legendFormat": "Month to date (invoiced)",
+          "legendFormat": "Month to date (before plan credit)",
           "refId": "A",
           "instant": true,
           "range": false
@@ -2283,7 +2283,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Read by the service from **AWS Cost Explorer** twice a day, for the resources tagged `Name` = `autopilot-trial` or with that stack name (the tasks carry the tag from 2026-12-04 16:28 EST, so earlier days miss the Fargate task).\n\n**Amortized** spreads the Savings Plan over its usage; **invoiced** is what is billed on top of it (0 for covered usage). Cost Explorer is about a day behind."
+        "content": "Read by the service from **AWS Cost Explorer** twice a day, for the resources tagged `Name` = `autopilot-trial` or with that stack name (the tasks carry the tag from 2026-12-04 16:28 EST, so earlier days miss the Fargate task).\\n\\n**Neither figure is the invoice.** A tag filter sees only tagged lines; the Savings Plan's credit and the account's discounts carry no tag. **Amortized** spreads the plan over the usage it covers and is the closest to the real cost; **before plan credit** is an upper bound. Cost Explorer is about a day behind."
       }
     },
     {
