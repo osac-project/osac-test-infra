@@ -18,6 +18,9 @@
 #   MCP_SESSION_SECRET  (any long random string; signs the bearer tokens)
 #   MCP_TOKEN_SECONDS  (optional; how long a bearer token lives, in
 #     seconds -- 90 days by default, see the module's TOKEN_SECONDS)
+#   MCP_SERVICE_TOKEN  (optional; the shared token a client that cannot run
+#     the browser OAuth flow uses -- a Slack bot or an IDE integration. At
+#     least 32 characters; rotate it by editing .env and restarting.)
 #   MCP_EXTERNAL_URL  (https://osac-ci-1.redhat.com -- the origin the VPN
 #     and the runner fleet both reach through HAProxy's :443 SNI route)
 #
@@ -52,7 +55,7 @@ Environment=EXPORTER_URL=http://127.0.0.1:9103
 PodmanArgs=--env MCP_GITHUB_CLIENT_ID --env MCP_GITHUB_CLIENT_SECRET --env MCP_GRAFANA_URL
 PodmanArgs=--env MCP_GRAFANA_API_URL --env MCP_GRAFANA_SERVICE_TOKEN --env MCP_GRAFANA_TLS_VERIFY
 PodmanArgs=--env MCP_SESSION_SECRET --env MCP_EXTERNAL_URL --env MCP_GITHUB_API_URL --env LOG_LEVEL
-PodmanArgs=--env MCP_TOKEN_SECONDS
+PodmanArgs=--env MCP_TOKEN_SECONDS --env MCP_SERVICE_TOKEN
 
 # The server module, mounted read-only like the exporter's siblings.
 Volume=%h/.monitoring-server/scripts/ci_observe_mcp.py:/app/ci_observe_mcp.py:ro,Z

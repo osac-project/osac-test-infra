@@ -454,7 +454,10 @@ curl -sk -H "Authorization: Bearer <TOKEN>" https://127.0.0.1:3000/api/org/users
    they live, 90 days by default) and
    `MCP_EXTERNAL_URL=https://osac-ci-1.redhat.com` (the origin the VPN
    reaches through HAProxy's `:443` SNI route; the MCP endpoint is
-   `<origin>/mcp`).
+   `<origin>/mcp`). A client that cannot run the browser login -- a Slack
+   bot or an IDE integration -- uses one shared, read-only identity instead:
+   set `MCP_SERVICE_TOKEN` (at least 32 characters) and rotate it by editing
+   `.env` and restarting.
 
 Then `systemctl --user restart ci-observe-mcp.service` (a monitoring deploy
 does it, and warns loudly while the variables are missing). The `:443`
