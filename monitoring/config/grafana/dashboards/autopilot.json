@@ -1469,8 +1469,8 @@
     {
       "id": 20,
       "type": "table",
-      "title": "Events by kind, last hour",
-      "description": "Everything the service logged, by kind, over the last hour. A kind that should not appear (anything ending in -error, or held) is the place to start.",
+      "title": "Events by kind, in the selected time range",
+      "description": "Everything the service logged, by kind, over the time range selected at the top of the dashboard (its length, up to now: the last 12 hours shows the last 12 hours). A kind that should not appear (anything ending in -error, or held) is the place to start.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1534,7 +1534,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sort_desc(sum by (kind) (increase(autopilot_events_total[1h])))",
+          "expr": "sort_desc(sum by (kind) (increase(autopilot_events_total[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,

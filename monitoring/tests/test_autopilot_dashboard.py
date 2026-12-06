@@ -226,6 +226,14 @@ def test_every_threshold_step_has_a_colour_that_is_a_name_not_a_list() -> None:
             assert steps_[0]["value"] is None, f"{panel['title']}: the base step has no value"
 
 
+def test_the_events_table_follows_the_time_range_selected_at_the_top_not_a_fixed_hour() -> None:
+    panel = {p["title"]: p for p in panels()}["Events by kind, in the selected time range"]
+    expr = panel["targets"][0]["expr"]
+    assert "increase(autopilot_events_total[$__range])" in expr, "the range of the dashboard, whatever it is"
+    assert "[1h]" not in expr and "last hour" not in panel["title"].lower() + panel["description"].lower()
+    assert panel["targets"][0].get("instant") and panel["type"] == "table", "one count per kind for the whole range"
+
+
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
     colours: dict[str, str] = {}
     for panel in panels():
