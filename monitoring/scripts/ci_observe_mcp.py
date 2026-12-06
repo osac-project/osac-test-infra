@@ -29,8 +29,9 @@ user):
    required; the client id and redirect URI, when sent, must be the
    authorization's).
 3. The token is an HMAC over login and expiry signed with
-   MCP_SESSION_SECRET; it lives 12 hours and holds no scope: every tool
-   may read everything the pages read. There is no browser session: a
+   MCP_SESSION_SECRET; it lives 90 days by default (MCP_TOKEN_SECONDS
+   overrides that) and holds no scope: every tool may read everything the
+   pages read. There is no browser session: a
    cookie on this host would be a bearer token every port of the host
    receives.
 
@@ -98,7 +99,13 @@ logger = logging.getLogger("ci_observe_mcp")
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26")
 SERVER_INFO = {"name": "ci-observe", "version": "1.0.0"}
-TOKEN_SECONDS = 12 * 3600
+# How long a bearer token lives. A token is read-only, covers every tool and
+# cannot be revoked one at a time (rotating MCP_SESSION_SECRET invalidates
+# them all), so the original 12 hours kept the blast radius of a leaked
+# token small at the cost of a GitHub login every half day. 90 days is the
+# chosen trade for everyday use; MCP_TOKEN_SECONDS overrides it per
+# deployment without a code change.
+TOKEN_SECONDS = int(os.getenv("MCP_TOKEN_SECONDS", str(90 * 24 * 60 * 60)))
 CODE_SECONDS = 120
 MAX_ROWS = 20
 # The most runs one list_runs page may hold when the caller asks for more

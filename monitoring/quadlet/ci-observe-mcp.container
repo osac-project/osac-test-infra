@@ -15,7 +15,9 @@
 #   MCP_GRAFANA_SERVICE_TOKEN  (a Grafana service-account token; the
 #     account needs the Admin basic role and nothing more -- the server
 #     reads the org's user list to admit logins Grafana knows)
-#   MCP_SESSION_SECRET  (any long random string; signs the 12-hour tokens)
+#   MCP_SESSION_SECRET  (any long random string; signs the bearer tokens)
+#   MCP_TOKEN_SECONDS  (optional; how long a bearer token lives, in
+#     seconds -- 90 days by default, see the module's TOKEN_SECONDS)
 #   MCP_EXTERNAL_URL  (https://osac-ci-1.redhat.com -- the origin the VPN
 #     and the runner fleet both reach through HAProxy's :443 SNI route)
 #
@@ -50,6 +52,7 @@ Environment=EXPORTER_URL=http://127.0.0.1:9103
 PodmanArgs=--env MCP_GITHUB_CLIENT_ID --env MCP_GITHUB_CLIENT_SECRET --env MCP_GRAFANA_URL
 PodmanArgs=--env MCP_GRAFANA_API_URL --env MCP_GRAFANA_SERVICE_TOKEN --env MCP_GRAFANA_TLS_VERIFY
 PodmanArgs=--env MCP_SESSION_SECRET --env MCP_EXTERNAL_URL --env MCP_GITHUB_API_URL --env LOG_LEVEL
+PodmanArgs=--env MCP_TOKEN_SECONDS
 
 # The server module, mounted read-only like the exporter's siblings.
 Volume=%h/.monitoring-server/scripts/ci_observe_mcp.py:/app/ci_observe_mcp.py:ro,Z

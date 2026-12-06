@@ -450,7 +450,8 @@ One-time setup, all three manual:
 curl -sk -H "Authorization: Bearer <TOKEN>" https://127.0.0.1:3000/api/org/users | jq -r '.[].login'
 ```
 3. **Secrets** in the same `.env`: `MCP_SESSION_SECRET` (any long random
-   string; it signs the 12-hour tokens) and
+   string; it signs the bearer tokens; `MCP_TOKEN_SECONDS` sets how long
+   they live, 90 days by default) and
    `MCP_EXTERNAL_URL=https://osac-ci-1.redhat.com` (the origin the VPN
    reaches through HAProxy's `:443` SNI route; the MCP endpoint is
    `<origin>/mcp`).
