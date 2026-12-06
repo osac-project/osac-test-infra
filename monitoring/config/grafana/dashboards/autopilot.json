@@ -1470,7 +1470,7 @@
       "id": 20,
       "type": "table",
       "title": "Events by kind, in the selected time range",
-      "description": "Everything the service logged, by kind, over the time range selected at the top of the dashboard (its length, up to now: the last 12 hours shows the last 12 hours). A kind that should not appear (anything ending in -error, or held) is the place to start.",
+      "description": "Everything the service logged, by kind, over a window as long as the time range selected at the top of the dashboard, ending at the selected end time (a range of the last 12 hours shows 12 hours; an absolute range in the past shows that window). It needs at least two scrapes (30 s each): below 2 minutes the counts are partial or missing, and a line says so. A kind that should not appear (anything ending in -error, or held) is the place to start.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1534,7 +1534,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sort_desc(sum by (kind) (increase(autopilot_events_total[$__range])))",
+          "expr": "sort_desc(sum by (kind) (increase(autopilot_events_total[$__range]))) or label_replace(vector(0) and on() (vector($__range_s) < 120), \"kind\", \"range under 2 minutes: counts are partial or missing\", \"\", \"\")",
           "legendFormat": "",
           "refId": "A",
           "instant": true,

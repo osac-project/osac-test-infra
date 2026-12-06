@@ -51,6 +51,11 @@ KINDS = {
 
 
 COST_PANELS = {"Estimated per month", "Estimated per day", "Estimated cost per month, by item"}
+# the line of the events table that says the range is too short, appended to its query
+RANGE_NOTE = (
+    'label_replace(vector(0) and on() (vector($__range_s) < 120), "kind", '
+    '"range under 2 minutes: counts are partial or missing", "", "")'
+)
 # the whole expression, nothing before or after it: a number, the month over 30.4 days, or a number with its item name
 COST_QUERY = re.compile(
     r'vector\([0-9.]+( / 30\.4)?\)|label_replace\(vector\((?P<amount>[0-9.]+)\), "item", "[^"]+", "", ""\)'
@@ -232,6 +237,12 @@ def test_the_events_table_follows_the_time_range_selected_at_the_top_not_a_fixed
     assert "increase(autopilot_events_total[$__range])" in expr, "the range of the dashboard, whatever it is"
     assert "[1h]" not in expr and "last hour" not in panel["title"].lower() + panel["description"].lower()
     assert panel["targets"][0].get("instant") and panel["type"] == "table", "one count per kind for the whole range"
+    description = panel["description"]
+    assert "up to now" not in description, "a range can end in the past"
+    assert "selected end time" in description and "2 minutes" in description
+    assert len(panel["targets"]) == 1, "one query, one frame: the columns keep their names"
+    assert expr.endswith(f" or {RANGE_NOTE}"), "a row that says so while the range is shorter than two scrapes can tell"
+    assert panel["transformations"][0]["id"] == "organize"
 
 
 def test_each_chart_has_one_axis_and_a_series_has_the_same_colour_everywhere() -> None:
