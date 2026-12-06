@@ -240,6 +240,8 @@ def test_the_events_table_follows_the_time_range_selected_at_the_top_not_a_fixed
     description = panel["description"]
     assert "up to now" not in description, "a range can end in the past"
     assert "selected end time" in description and "2 minutes" in description
+    assert "estimates at any range" in description, "increase() extrapolates: the counts are never exact"
+    assert "30 days" in description and "only since it started scraping" in description, "what Prometheus holds"
     assert len(panel["targets"]) == 1, "one query, one frame: the columns keep their names"
     assert expr.endswith(f" or {RANGE_NOTE}"), "a row that says so while the range is shorter than two scrapes can tell"
     assert panel["transformations"][0]["id"] == "organize"

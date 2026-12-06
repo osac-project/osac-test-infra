@@ -1470,7 +1470,7 @@
       "id": 20,
       "type": "table",
       "title": "Events by kind, in the selected time range",
-      "description": "Everything the service logged, by kind, over a window as long as the time range selected at the top of the dashboard, ending at the selected end time (a range of the last 12 hours shows 12 hours; an absolute range in the past shows that window). It needs at least two scrapes (30 s each): below 2 minutes the counts are partial or missing, and a line says so. A kind that should not appear (anything ending in -error, or held) is the place to start.",
+      "description": "Everything the service logged, by kind, over a window as long as the time range selected at the top of the dashboard, ending at the selected end time (a range of the last 12 hours shows 12 hours; an absolute range in the past shows that window). The counts are estimates at any range: increase() extrapolates to the edges of the window, and a restart of the service can lose the events of one scrape. They cover only what Prometheus holds (30 days, and only since it started scraping the service), so a longer range counts that part alone. It needs at least two scrapes (30 s each): below 2 minutes the counts are partial or missing, and a line says so. A kind that should not appear (anything ending in -error, or held) is the place to start.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
