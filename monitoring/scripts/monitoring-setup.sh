@@ -425,7 +425,7 @@ deploy_tempo210_config() {
     info "Tempo 2.10 config deployed to ${target_dir}/tempo.yaml."
 }
 
-# Deploy the provisioned dashboards into their two Grafana folders. The
+# Deploy the provisioned dashboards into their three Grafana folders. The
 # split is by filename, so the repo stays flat and every dashboard test keeps
 # reading its file at one path. Remove stale files first: a plain cp only
 # adds and overwrites, so a dashboard removed from the repo would otherwise
@@ -433,16 +433,17 @@ deploy_tempo210_config() {
 deploy_dashboards() {
     local dest="${MONITORING_HOME}/dashboards"
     local f base
-    mkdir -p "${dest}/ci-fleet" "${dest}/ci-observe"
-    rm -f "${dest}"/*.json "${dest}/ci-fleet"/*.json "${dest}/ci-observe"/*.json
+    mkdir -p "${dest}/ci-fleet" "${dest}/ci-observe" "${dest}/autopilot"
+    rm -f "${dest}"/*.json "${dest}/ci-fleet"/*.json "${dest}/ci-observe"/*.json "${dest}/autopilot"/*.json
     for f in "${MONITORING_REPO_DIR}/config/grafana/dashboards/"*.json; do
         base="$(basename "${f}")"
         case "${base}" in
             ci-observe-*) cp "${f}" "${dest}/ci-observe/${base}" ;;
+            autopilot*)   cp "${f}" "${dest}/autopilot/${base}" ;;
             *)            cp "${f}" "${dest}/ci-fleet/${base}" ;;
         esac
     done
-    info "Dashboards deployed to ${dest}/ci-fleet and ${dest}/ci-observe."
+    info "Dashboards deployed to ${dest}/ci-fleet, ${dest}/ci-observe and ${dest}/autopilot."
 }
 
 ###############################################################################

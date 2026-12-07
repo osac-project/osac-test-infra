@@ -520,7 +520,7 @@ in-progress total keep their previous values for that cycle).
 
 Direct HTTPS on the central machine, GitHub OAuth login restricted to the
 `osac-project` org: `https://<central-host>:3000`. Dashboards are
-auto-provisioned into two folders. **CI Fleet** holds five: **CI Fleet —
+auto-provisioned into three folders. **CI Fleet** holds five: **CI Fleet —
 Runner Health**, **CI Fleet — Runner Status**, **CI Fleet — Workflow Jobs**,
 **CI Fleet — Workflow Metrics**, and **CI Fleet — Health Overview** (a
 team-facing summary -- pass rate trend, flake rate, MTTR -- for standups and
@@ -532,7 +532,18 @@ Observe — Test history**, **CI Observe — Pull requests**, **CI Observe — R
 and **CI Observe — E2E run**. See
 [`ci-observe/README.md`](ci-observe/README.md) for the reader guide and
 [`ci-observe/observability.md`](ci-observe/observability.md) for the design
-rules, current gaps and roadmap.
+rules, current gaps and roadmap. **Autopilot** holds two pages for the
+Autopilot service: **Autopilot — Service** (its health, work, merges and cost)
+and **Autopilot — Resources** (the CPU and memory its task has and uses, and
+how many tasks run).
+
+While Autopilot is not released, restrict its folder by hand, once: as a
+Grafana admin open **Dashboards → Autopilot → Folder actions → Manage
+permissions**, give yourself (or a team) a permission, then remove the
+**Viewer** and **Editor** role entries. Grafana keeps this in its database, so
+deploys do not undo it; a change takes about a minute to apply. It hides the
+pages only: anyone who can log in can
+still query the same numbers from the Prometheus data source.
 
 Also reachable via an internal relay machine instead of the central host's
 public IP -- see [`vpn-relay-access.md`](vpn-relay-access.md) for why and

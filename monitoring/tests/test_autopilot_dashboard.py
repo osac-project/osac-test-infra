@@ -13,6 +13,7 @@ from pathlib import Path
 
 DASHBOARDS_DIR = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards"
 DASHBOARD = json.loads((DASHBOARDS_DIR / "autopilot.json").read_text())
+RESOURCES = json.loads((DASHBOARDS_DIR / "autopilot-resources.json").read_text())
 PROMETHEUS = {"type": "prometheus", "uid": "prometheus"}
 
 # What the service exposes (osac-ci, service/server.py `metrics`) and the kinds it counts in autopilot_events_total.
@@ -30,6 +31,18 @@ METRICS = {
     "autopilot_merges_by_gate",
     "autopilot_cost_usd",
     "autopilot_cost_updated_timestamp_seconds",
+    "autopilot_memory_bytes",
+    "autopilot_cache_entries",
+    "autopilot_cache_bytes",
+    "autopilot_cache_limit_bytes",
+    "autopilot_task_cpu_limit_vcpus",
+    "autopilot_task_cpu_seconds_total",
+    "autopilot_task_memory_limit_bytes",
+    "autopilot_task_memory_used_bytes",
+    "autopilot_task_started_timestamp_seconds",
+    "autopilot_task_info",
+    "autopilot_service_tasks",
+    "autopilot_service_rollout_info",
     "up",
 }
 KINDS = {
@@ -76,11 +89,9 @@ def covers(a: dict, b: dict) -> bool:
     )
 
 
-def test_the_dashboard_is_in_the_ci_fleet_folder_and_has_a_stable_identity() -> None:
-    name = "autopilot.json"
-    assert not name.startswith("ci-observe-"), "ci-observe-* is copied to another folder"
-    assert (DASHBOARDS_DIR / name).exists()
-    assert DASHBOARD["uid"] == "osac-autopilot" and DASHBOARD["title"] == "CI Fleet — Autopilot Service"
+def test_the_dashboard_has_a_stable_identity_and_leads_to_the_resources_page() -> None:
+    assert DASHBOARD["uid"] == "osac-autopilot" and DASHBOARD["title"] == "Autopilot — Service"
+    assert [link["url"] for link in DASHBOARD["links"]] == [f"/d/{RESOURCES['uid']}"]
     assert {"osac", "ci", "autopilot"} <= set(DASHBOARD["tags"])
     assert DASHBOARD["schemaVersion"] == 39 and DASHBOARD["refresh"] == "30s"
 
@@ -318,3 +329,48 @@ def test_the_limits_that_matter_are_drawn_on_the_charts_that_have_them() -> None
     assert waits["custom"]["axisSoftMax"] > 300, "the 5 minute line is inside the chart"
     budget = by_title["API budget left"]["fieldConfig"]["defaults"]
     assert budget["thresholds"]["steps"][-1]["value"] == 1000, "the reserve of the service"
+
+
+# the second page: what the task has and uses
+
+
+def resource_panels() -> list[dict]:
+    return [p for p in RESOURCES["panels"] if p["type"] != "row"]
+
+
+def test_the_resources_page_has_a_stable_identity_and_leads_back() -> None:
+    assert RESOURCES["uid"] == "osac-autopilot-resources" and RESOURCES["title"] == "Autopilot — Resources"
+    assert {"osac", "ci", "autopilot"} <= set(RESOURCES["tags"])
+    assert RESOURCES["schemaVersion"] == 39 and RESOURCES["refresh"] == "30s"
+    assert [link["url"] for link in RESOURCES["links"]] == [f"/d/{DASHBOARD['uid']}"]
+
+
+def test_the_resources_panels_read_only_what_the_service_has_and_cover_nothing() -> None:
+    ids = [p["id"] for p in RESOURCES["panels"]]
+    assert len(ids) == len(set(ids))
+    boxes = [(p["gridPos"], p["title"]) for p in resource_panels()]
+    for i, (a, title_a) in enumerate(boxes):
+        assert a["x"] + a["w"] <= 24, title_a
+        for b, title_b in boxes[i + 1 :]:
+            assert not covers(a, b), f"{title_a} covers {title_b}"
+    for panel in resource_panels():
+        if panel["type"] == "text":
+            continue
+        assert panel["datasource"] == PROMETHEUS and panel.get("description"), panel["title"]
+        for target in panel["targets"]:
+            names = set(re.findall(r"\b(autopilot_[a-z_]+)\b", target["expr"]))
+            assert names and names <= METRICS, f"{panel['title']}: {names - METRICS}"
+
+
+def test_every_use_is_shown_against_what_there_is() -> None:
+    """Used alone says nothing: each of memory, CPU and cache is read beside its limit."""
+    by_title = {p["title"]: [t["expr"] for t in p["targets"]] for p in resource_panels() if p["type"] != "text"}
+    for title, limit in (
+        ("Memory", "autopilot_task_memory_limit_bytes"),
+        ("CPU", "autopilot_task_cpu_limit_vcpus"),
+        ("Cache of GitHub's answers", "autopilot_cache_limit_bytes"),
+        ("Memory used", "autopilot_task_memory_limit_bytes"),
+        ("CPU used", "autopilot_task_cpu_limit_vcpus"),
+        ("Cache used", "autopilot_cache_limit_bytes"),
+    ):
+        assert any(limit in expr for expr in by_title[title]), title
