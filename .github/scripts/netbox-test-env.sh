@@ -45,8 +45,11 @@ if ! oc get secret -n openshift-ingress router-certs-default \
   exit 1
 fi
 umask 077
-printf 'OSAC_NETBOX_URL=https://%s\nOSAC_NETBOX_TOKEN=%s\nOSAC_NETBOX_CA_FILE=/root/netbox-ca.crt\n' \
-  "${NETBOX_HOST}" "${NETBOX_TOKEN}" >"${RUNNER_TEMP}/netbox.env"
+cat >"${RUNNER_TEMP}/netbox.env" <<EOF
+OSAC_NETBOX_URL=https://${NETBOX_HOST}
+OSAC_NETBOX_TOKEN=${NETBOX_TOKEN}
+OSAC_NETBOX_CA_FILE=/root/netbox-ca.crt
+EOF
 NETBOX_CA_MOUNT="${RUNNER_TEMP}/netbox-router-ca.crt:/root/netbox-ca.crt:ro,Z"
 # shellcheck disable=SC2034  # consumed by the sourcing test command
 EXTRA_ENV_ARGS=(
