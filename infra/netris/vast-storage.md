@@ -481,9 +481,24 @@ make push-golden        # publish the captured qcow2 + .meta as an OCI artifact
 
 `.github/workflows/vast-golden-build.yml` runs weekly and rebuilds only when
 `golden-info` says the license is close (or on dispatch with `force`). It must
-run on the **lab host** that holds the base image and KVM: point `runner-label`
-at it. It reads `VAST_GOLDEN_REF` (repository variable) and
-`VAST_GOLDEN_REGISTRY_USER`/`_PASSWORD` (secrets).
+run on the **host that holds the base image and KVM** — the lab, because
+`vast_5_4.qcow2` is copied there by hand and the rebuild destroys and
+reinstalls the storage endpoint on that host. That is not a generic
+`osac-ci` fleet machine, so:
+
+- register a runner on that host with its own label (e.g.
+  `osac-ci-vast-golden`) and set the `VAST_GOLDEN_RUNNER_LABEL` repository
+  variable to it. Onboard the host as a CI machine first
+  (`docs/new-ci-machine-setup.md`: `machine-init`, then the Vault agent mode of
+  step 2b) — the job reads the registry and Slack credentials from Vault in its
+  own job, because `vault-action` masks every value it fetches and GitHub drops
+  a masked value from a job output. Until `VAST_GOLDEN_RUNNER_LABEL` exists the
+  weekly schedule **skips** instead of queueing a job no runner can take; a
+  manual dispatch falls back to `osac-ci` and fails fast on the missing base
+  image;
+- `VAST_GOLDEN_REF` (repository variable) is optional now: with it unset the job
+  publishes a dated tag (`5-4-1-sp3-<date>`) and moves `latest` to the same
+  artifact after `verify-storage` has passed, which is the tag the suites pull.
 
 Two preconditions stay with the lab:
 

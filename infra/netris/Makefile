@@ -130,6 +130,9 @@ capture-golden:
 # fewer than LAB_VAST_GOLDEN_LICENSE_MIN_DAYS (14) remain.
 LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
 LAB_VAST_GOLDEN_REF ?=
+# A second ref to publish the same artifact to, so a dated tag can coexist with
+# the `latest` the suites pull. Empty: publish only LAB_VAST_GOLDEN_REF.
+LAB_VAST_GOLDEN_ALIAS ?=
 LAB_VAST_GOLDEN_LICENSE_MIN_DAYS ?= 14
 # Optional registry credentials file for oras (push and pull). oras looks in
 # ~/.docker/config.json by default, which does not exist on the lab; podman
@@ -155,20 +158,25 @@ build-golden:
 	$(MAKE) --no-print-directory deploy-storage EXTRA_VARS='lab_vast_use_golden=false $(EXTRA_VARS)'
 	$(MAKE) --no-print-directory verify-storage EXTRA_VARS='$(EXTRA_VARS)'
 	$(MAKE) --no-print-directory capture-golden EXTRA_VARS='$(EXTRA_VARS)'
-	$(MAKE) --no-print-directory push-golden LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF)
+	$(MAKE) --no-print-directory push-golden \
+		LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF) LAB_VAST_GOLDEN_ALIAS=$(LAB_VAST_GOLDEN_ALIAS)
 
-# Publish the captured golden (qcow2 + .meta) as an OCI artifact.
+# Publish the captured golden (qcow2 + .meta) as an OCI artifact, to
+# LAB_VAST_GOLDEN_REF and, when set, to LAB_VAST_GOLDEN_ALIAS.
 push-golden:
 	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
 		echo "ERROR: set LAB_VAST_GOLDEN_REF" >&2; exit 2; fi
 	@if [ ! -f "$(LAB_VAST_GOLDEN_IMAGE)" ]; then \
 		echo "ERROR: $(LAB_VAST_GOLDEN_IMAGE) does not exist; run make capture-golden" >&2; exit 2; fi
-	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(_ORAS_AUTH) $(LAB_VAST_GOLDEN_REF) \
-		--artifact-type application/vnd.osac.vast-golden.v1 \
-		$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
-		$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta
+	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && for ref in $(LAB_VAST_GOLDEN_REF) $(LAB_VAST_GOLDEN_ALIAS); do \
+		[ -n "$$ref" ] || continue; \
+		oras push $(_ORAS_AUTH) "$$ref" \
+			--artifact-type application/vnd.osac.vast-golden.v1 \
+			$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
+			$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta || exit $$?; \
+		echo "published $$ref"; \
+	done
 	$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta --min-days 0
-	@echo "published $(LAB_VAST_GOLDEN_REF)"
 
 # Publish the VAST UI on the lab host (like the OCP ingress on :9444).
 vast-ui-forward:

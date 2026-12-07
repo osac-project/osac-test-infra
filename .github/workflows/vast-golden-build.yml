@@ -7,8 +7,18 @@ name: VAST golden image
 # fails when fewer than 14 days remain; this job rebuilds when that happens (or
 # on demand), publishing the new image as an OCI artifact.
 #
-# The job must run on the lab host that holds the VAST base image and can run
-# KVM. It is not a generic fleet job: point `runner-label` at that host.
+# The job must run on a host that holds the VAST base image and can run KVM --
+# today the lab host, not a generic fleet machine: `vast_5_4.qcow2` is a vendor
+# image that is copied there by hand (see infra/netris/vast-storage.md) and the
+# rebuild destroys and reinstalls the storage endpoint on that host. Onboard
+# that host as a CI machine (docs/new-ci-machine-setup.md: machine-init, then
+# the Vault agent mode of step 2b) with a dedicated label, and set the
+# `VAST_GOLDEN_RUNNER_LABEL` repository variable to it. Until that variable
+# exists the weekly schedule skips instead of queueing a job no runner can take.
+#
+# The registry credentials come from Vault in this same job, not through a job
+# output: vault-action masks every value it fetches and GitHub drops a masked
+# value from an output, which would leave the push with nothing to log in with.
 
 on:
   schedule:
@@ -22,14 +32,14 @@ on:
         type: boolean
         default: false
       golden-ref:
-        description: "OCI ref to publish (defaults to the VAST_GOLDEN_REF repository variable)"
+        description: "OCI ref to publish (defaults to the VAST_GOLDEN_REF repository variable, then to a dated tag)"
         required: false
         type: string
       runner-label:
-        description: "Self-hosted lab runner label that holds the VAST base image"
+        description: "Self-hosted runner label of the host that holds the VAST base image (empty uses the VAST_GOLDEN_RUNNER_LABEL repository variable)"
         required: false
         type: string
-        default: "osac-ci"
+        default: ""
 
 permissions:
   contents: read
@@ -41,7 +51,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner-label || 'osac-ci' }}
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || vars.VAST_GOLDEN_RUNNER_LABEL != ''
+    runs-on: ${{ inputs.runner-label || vars.VAST_GOLDEN_RUNNER_LABEL || 'osac-ci' }}
     timeout-minutes: 360
     environment: e2e-test
     steps:
@@ -55,6 +68,16 @@ jobs:
           echo "rc=$?" >> "$GITHUB_OUTPUT"
           set -e
 
+      - name: Require a host that can build the golden
+        run: |
+          base=/var/lib/libvirt/images/vast/vast_5_4.qcow2
+          if [ ! -f "$base" ]; then
+            echo "::error::No VAST base image at $base on $(hostname). The golden is built on the host that holds it: onboard that host as a CI machine (docs/new-ci-machine-setup.md), register a runner there and set vars.VAST_GOLDEN_RUNNER_LABEL. See infra/netris/vast-storage.md."
+            exit 1
+          fi
+          echo "VAST base image present on $(hostname); golden:"
+          ls -l /var/lib/libvirt/images/vast/
+
       - name: Decide whether a rebuild is due
         id: due
         run: |
@@ -65,15 +88,27 @@ jobs:
           echo "due=$due" >> "$GITHUB_OUTPUT"
           echo "Rebuild due: $due"
 
-      - name: Require a publish target
+      - name: Resolve the publish ref
+        id: publish
         if: steps.due.outputs.due == 'true'
         env:
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+          # An explicit input or repository variable wins; otherwise publish a
+          # dated tag so every build is addressable, and move `latest` -- which
+          # the suites pull -- to it only after verify-storage has passed.
+          REQUESTED: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
         run: |
-          if [ -z "$REF" ]; then
-            echo "::error::Set the VAST_GOLDEN_REF repository variable (e.g. quay.io/<org>/osac-vast-golden:5-4-1-<date>) or pass golden-ref."
-            exit 1
+          ref="$REQUESTED"
+          if [ -z "$ref" ]; then
+            ref="quay.io/osac-project/osac-vast-golden:5-4-1-sp3-$(date -u +%Y-%m-%d)"
           fi
+          repo="${ref%:*}"
+          alias="${repo}:latest"
+          if [ "$alias" = "$ref" ]; then alias=""; fi
+          {
+            echo "ref=$ref"
+            echo "alias=$alias"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing $ref${alias:+ and $alias}"
 
       - name: Install oras
         if: steps.due.outputs.due == 'true'
@@ -83,27 +118,59 @@ jobs:
             | sudo tar -xz -C /usr/local/bin oras
           oras version
 
+      - name: Validate and bootstrap
+        id: setup
+        if: steps.due.outputs.due == 'true'
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: vast-golden
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch the registry and Slack credentials from Vault
+        id: secrets
+        if: steps.due.outputs.due == 'true'
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account user | QUAY_USER ;
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account password | QUAY_PASSWORD ;
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
       - name: Log in to the registry
         if: steps.due.outputs.due == 'true'
         env:
-          USER: ${{ secrets.VAST_GOLDEN_REGISTRY_USER }}
-          PASSWORD: ${{ secrets.VAST_GOLDEN_REGISTRY_PASSWORD }}
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+          USER: ${{ steps.secrets.outputs.QUAY_USER }}
+          PASSWORD: ${{ steps.secrets.outputs.QUAY_PASSWORD }}
+          REF: ${{ steps.publish.outputs.ref }}
+          REGISTRY_CONFIG: ${{ runner.temp }}/vast-golden-auth.json
         run: |
           if [ -z "$USER" ] || [ -z "$PASSWORD" ]; then
-            echo "::error::Set VAST_GOLDEN_REGISTRY_USER and VAST_GOLDEN_REGISTRY_PASSWORD."
+            echo "::error::Vault returned no registry credentials."
             exit 1
           fi
-          echo "$PASSWORD" | oras login "${REF%%/*}" -u "$USER" --password-stdin
+          echo "$PASSWORD" | oras login --registry-config "$REGISTRY_CONFIG" "${REF%%/*}" -u "$USER" --password-stdin
+          # oras reads ~/.docker/config.json by default; the lab host has none
+          # (podman keeps its login in /run/user/0/containers/auth.json).
+          echo "LAB_VAST_REGISTRY_CONFIG=$REGISTRY_CONFIG" >> "$GITHUB_ENV"
 
       - name: Rebuild and publish the golden image
         if: steps.due.outputs.due == 'true'
         env:
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+          REF: ${{ steps.publish.outputs.ref }}
+          ALIAS: ${{ steps.publish.outputs.alias }}
         run: |
           # Full install (re-activates the one-month license), verify, capture,
           # then push. ~2.5 h of install plus the capture and the upload.
-          make -C infra/netris build-golden LAB_VAST_GOLDEN_REF="$REF"
+          make -C infra/netris build-golden \
+            LAB_VAST_GOLDEN_REF="$REF" \
+            LAB_VAST_GOLDEN_ALIAS="$ALIAS"
 
       - name: Summary
         if: always()
@@ -112,9 +179,26 @@ jobs:
             echo "### VAST golden image"
             echo
             echo "- Rebuild due: \`${{ steps.due.outputs.due }}\`"
-            echo "- Published ref: \`${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}\`"
+            echo "- Published ref: \`${{ steps.publish.outputs.ref }}\`"
+            echo "- Moved \`latest\`: \`${{ steps.publish.outputs.alias }}\`"
+            echo "- Runner: \`$(hostname)\`"
             echo "- Current golden:"
             echo '```'
             make -C infra/netris golden-info || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify Slack on failure
+        if: always() && failure()
+        continue-on-error: true  # a Slack hiccup must not hide the build's own failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: "VAST golden image"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          failed-step: "The golden stops serving 30 days after its install; rebuild before the license runs out."
