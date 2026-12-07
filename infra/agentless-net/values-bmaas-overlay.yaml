@@ -5,6 +5,10 @@ global:
   networking:
     provisioningEnabled: true
     fabricManager: agentless_net
+    # AgentlessNet needs a provider-owned /31 pool, separate from tenant and
+    # lab infrastructure ranges. This matches the OSAC AgentlessNet example.
+    agentlessNet:
+      transitPoolCidr: 100.64.0.0/16
 
 aap:
   instanceGroups:
