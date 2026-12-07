@@ -7,7 +7,7 @@ Runs:
 
 - Nightly: `.github/workflows/e2e-bmaas-agentless-net-full-install-caller.yml`,
   `15 3 * * *`, Slack only when that schedule fails.
-- Pull requests: `/test bmaas-agentless-net`, which starts
+- Pull requests: `/test bmaas-agentless`, which starts
   `e2e-pr-bmaas-agentless-net.yml`. The suite is `manual_only` in
   `.github/e2e-policy.yml`: it appears in the pull-request checkbox comment but
   is not selected automatically and does not join the required `E2E` total.

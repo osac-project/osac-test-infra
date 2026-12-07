@@ -53,7 +53,7 @@ concurrency:
   # and must never cancel anything else. In particular it must not cancel the
   # series of runs that serves the pull request: those are started by the
   # decision in `e2e-pr-bmaas-agentless-net.yml`, and osac-ci finds them by
-  # their run name (`E2E suite · bmaas-agentless-net · #<pr> · <commit>`).
+  # their run name (`E2E suite · bmaas-agentless · #<pr> · <commit>`).
   # A run of this workflow has a different name, so osac-ci does not track it;
   # if it shared a group with a tracked run it could cancel that run and leave
   # the suite's check line without a result.

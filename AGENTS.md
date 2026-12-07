@@ -44,7 +44,7 @@ and [README.md](README.md) for the human-facing overview):
   with its own workflow and is not yet connected to the root orchestration
   targets. Its BMaaS Agentless-Net suite runs nightly
   (`e2e-bmaas-agentless-net-full-install-caller.yml`, `15 3 * * *`) and from a
-  pull request with `/test bmaas-agentless-net`
+  pull request with `/test bmaas-agentless`
   (`e2e-pr-bmaas-agentless-net.yml`, `manual_only`). Today that suite proves
   the wiring only -- runner, staged secrets, smoke check -- and deploys
   nothing yet. See

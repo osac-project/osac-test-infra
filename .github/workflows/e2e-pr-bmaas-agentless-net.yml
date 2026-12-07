@@ -1,13 +1,13 @@
 ---
 # The BMaaS Agentless-Net suite of a pull request, started as its own run by the decision in e2e-pr.yml.
-# The policy maps `bmaas-agentless-net` to this workflow. Its run name and deepest job id must keep that
+# The policy maps `bmaas-agentless` to this workflow. Its run name and deepest job id must keep that
 # suite id so osac-ci can track this run and publish the result on the matching check line.
 #
 # What it runs today: the job wiring only -- provision a runner, stage the
 # secrets, run a short smoke check, tear the runner down. The lab deployment
 # and the BMI proof are added on top of this.
 name: E2E BMaaS Agentless-Net PR suite
-run-name: "E2E suite · bmaas-agentless-net · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
+run-name: "E2E suite · bmaas-agentless · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
 
 on:
   workflow_dispatch:
@@ -68,7 +68,7 @@ jobs:
       sha: ${{ inputs.sha }}
       pr-number: ${{ inputs.pr-number }}
 
-  bmaas-agentless-net:
+  bmaas-agentless:
     needs: verify
     permissions:
       contents: read
