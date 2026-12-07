@@ -905,7 +905,7 @@ jobs:
             -e OSAC_BMH_NAMESPACE="${OSAC_BMH_NAMESPACE}" \
             -e OSAC_INVENTORY_BACKEND="${INVENTORY_BACKEND}" \
             -e OSAC_PULL_SECRET_PATH=/root/pull-secret \
-            "${NETBOX_ENV_ARGS[@]}" \
+            "${EXTRA_ENV_ARGS[@]}" \
             "${E2E_IMAGE}" \
             pytest "${TEST_ARGS[@]}" "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
               ${XDIST_ARGS} \
@@ -1009,7 +1009,7 @@ jobs:
               -e OTEL_EXPORTER_OTLP_ENDPOINT \
               -e OTEL_EXPORTER_OTLP_TIMEOUT \
               -e PYTEST_ADDOPTS \
-              "${NETBOX_ENV_ARGS[@]}" \
+              "${EXTRA_ENV_ARGS[@]}" \
               "${E2E_IMAGE}" \
               pytest "${TEST_ARGS[@]}" "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
                 ${XDIST_ARGS} \

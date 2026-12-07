@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # NetBox test environment for the bmaas e2e test steps.
 #
-# Must be SOURCED by the test command: it sets NETBOX_ENV_ARGS in the
+# Must be SOURCED by the test command: it sets EXTRA_ENV_ARGS in the
 # caller's shell for the test podman run, and does nothing when the
 # inventory backend is not netbox.
 #
@@ -18,11 +18,11 @@
 #   RUNNER_TEMP       — where the env file and the CA land
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  echo "ERROR: source this script — it sets NETBOX_ENV_ARGS in the caller." >&2
+  echo "ERROR: source this script — it sets EXTRA_ENV_ARGS in the caller." >&2
   exit 1
 fi
 
-NETBOX_ENV_ARGS=()
+EXTRA_ENV_ARGS=()
 if [[ "${INVENTORY_BACKEND}" != "netbox" ]]; then
   return 0
 fi
@@ -49,7 +49,7 @@ printf 'OSAC_NETBOX_URL=https://%s\nOSAC_NETBOX_TOKEN=%s\nOSAC_NETBOX_CA_FILE=/r
   "${NETBOX_HOST}" "${NETBOX_TOKEN}" >"${RUNNER_TEMP}/netbox.env"
 NETBOX_CA_MOUNT="${RUNNER_TEMP}/netbox-router-ca.crt:/root/netbox-ca.crt:ro,Z"
 # shellcheck disable=SC2034  # consumed by the sourcing test command
-NETBOX_ENV_ARGS=(
+EXTRA_ENV_ARGS=(
   --env-file "${RUNNER_TEMP}/netbox.env"
   -v "${NETBOX_CA_MOUNT}"
 )
