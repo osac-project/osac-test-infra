@@ -111,7 +111,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(autopilot_task_memory_used_bytes) / max(autopilot_task_memory_limit_bytes)",
+          "expr": "sum(autopilot_task_memory_used_bytes) / sum(autopilot_task_memory_limit_bytes)",
           "legendFormat": "Memory used",
           "refId": "A",
           "instant": true,
@@ -123,7 +123,7 @@
       "id": 3,
       "type": "stat",
       "title": "CPU used",
-      "description": "The CPU the task's containers used over the last 5 minutes, of what the task has.",
+      "description": "The CPU the task's containers used over the last 5 minutes, of what the task has. No number for 5 minutes after a new task takes over.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -179,7 +179,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(autopilot_task_cpu_seconds_total[5m])) / max(autopilot_task_cpu_limit_vcpus)",
+          "expr": "(sum(rate(autopilot_task_cpu_seconds_total[5m])) / sum(autopilot_task_cpu_limit_vcpus)) and on() (max(changes(autopilot_task_started_timestamp_seconds[5m])) == 0)",
           "legendFormat": "CPU used",
           "refId": "A",
           "instant": true,
@@ -578,7 +578,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(changes(autopilot_task_started_timestamp_seconds[24h]))",
+          "expr": "changes(max(max_over_time(autopilot_task_started_timestamp_seconds[5m]))[24h:30s])",
           "legendFormat": "Starts (24 h)",
           "refId": "A",
           "instant": true,
@@ -753,7 +753,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "CPU",
-      "description": "CPU used (in vCPUs, over 5 minutes) and (dashed) what the task has.",
+      "description": "CPU used (in vCPUs, over 5 minutes) and (dashed) what the task has. The line stops for 5 minutes after a new task takes over.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -861,7 +861,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(autopilot_task_cpu_seconds_total[5m]))",
+          "expr": "sum(rate(autopilot_task_cpu_seconds_total[5m])) and on() (max(changes(autopilot_task_started_timestamp_seconds[5m])) == 0)",
           "legendFormat": "task uses",
           "refId": "A"
         },
