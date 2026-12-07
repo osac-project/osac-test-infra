@@ -1017,7 +1017,7 @@ jobs:
               tests/e2e/caas/ \
               tests/e2e/bmaas/ \
               --ignore=tests/e2e/vmaas/regression/external_ip \
-              --ignore=tests/e2e/vmaas/test_disabled_services.py \
+              --ignore=tests/e2e/vmaas/sanity/test_disabled_services.py \
               -k "${FILTER}" \
               -n 0 \
               --junitxml=/tmp/test-output/junit.xml -v
