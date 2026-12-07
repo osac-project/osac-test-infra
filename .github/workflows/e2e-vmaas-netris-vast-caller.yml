@@ -59,13 +59,13 @@ on:
         default: ""
 
 concurrency:
-  # One VMaaS Netris run at a time across the plain and VAST suites: both hold
-  # a metal host for ~2h15m and their nightly slots can overlap. A run-id group
-  # cannot serialize separate runs, so the group is fixed and a queued run waits
-  # instead of cancelling the active one. Superseded PR runs are cancelled by
-  # the e2e relay, not here.
-  group: netris-vmaas-metal-hosts
-  cancel-in-progress: false
+  # Same shape as the plain caller: a pull request's runs supersede each other
+  # and a scheduled or manual run gets a group of its own, so no run has to wait
+  # in a shared queue and be cancelled while pending. The group is separate from
+  # the plain suite's: the two are different labs, and sharing a group dropped
+  # this nightly behind the ten-a-day plain schedule every night.
+  group: netris-vmaas-vast-${{ inputs.pr-number || github.run_id }}
+  cancel-in-progress: ${{ inputs.pr-number != '' }}
 
 jobs:
   e2e:
