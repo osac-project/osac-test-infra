@@ -291,7 +291,7 @@ runs:
       run: |
         # The inventory is sensitive even if the gate rejects another input.
         inventory_file="${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}"
-        trap 'rm -f -- "${inventory_file}"' EXIT
+        trap 'rm -f -- "${inventory_file}" "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"' EXIT
         if [[ ! -d "${ARTIFACT_DIR}" ]]; then
           exit 0
         fi

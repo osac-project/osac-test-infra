@@ -140,8 +140,11 @@ case "${1:-}" in
         [[ "$(cat -- "${cleanup_record}")" == "${topology}" ]] ||
           fail "Clone cleanup topology changed."
       else
-        install -m 0600 /dev/null "${cleanup_record}"
-        printf '%s\n' "${topology}" > "${cleanup_record}"
+        pending_record=$(mktemp "${cleanup_dir}/.${2}.XXXXXXXX")
+        trap '[[ -z "${pending_record:-}" ]] || rm -f -- "${pending_record}"' EXIT
+        printf '%s\n' "${topology}" > "${pending_record}"
+        mv -T -- "${pending_record}" "${cleanup_record}"
+        pending_record=
       fi
       /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
     fi
