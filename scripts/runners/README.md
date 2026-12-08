@@ -208,11 +208,14 @@ jobs:
 
 The on-demand Assisted flavor workflow runs on the `osac-ci-large` label.
 Its default E2E selection is the real `tests/e2e/vmaas/sanity` suite from the
-OSAC monorepo; the job records the test commit SHA. It uses the standalone
-Assisted reusable workflow so the existing CI workflows remain unchanged.
+OSAC monorepo; the job records the source commit SHA. The `osac-ref` input
+selects one commit for both installation and E2E tests.
 It uses a fixed root-owned helper through polkit for source-cluster creation,
 flavor capture, cluster-tool operations, and kubeconfig staging. The on-demand
-workflow keeps captured flavors local and does not publish images.
+workflow keeps captured flavors local and does not publish images. Diagnostics
+are collected before clone teardown, then scanned and sent to the existing
+private artifact repository. The caller needs the `OSAC_CI_APP_ID` and
+`OSAC_CI_APP_PRIVATE_KEY` organization secrets for that upload.
 Provision the runner account with `~/.config/osac-assisted/pull-secret.json`
 and `~/.config/osac-assisted/aap-license.zip`, owned by that account with mode
 `0600`; the containing directory must be owned by the account. The job copies
@@ -260,17 +263,14 @@ helper before creating resources.
 
 The host also needs the pinned cluster-tool at `/usr/local/bin/cluster-tool`
 with root's cluster-tool configuration, plus `kind`, `skipper`, Podman,
-Terraform, and the OpenShift CLI. SNO clone boot needs a configured HAProxy
-service. The Assisted job builds its container image in the run; it does not
-run Assisted Test Infra's system-changing `make setup` target.
+Terraform, Helm, `yq`, and the OpenShift CLI. SNO clone boot needs a configured
+HAProxy service. The Assisted job builds its container image in the run; it
+does not run Assisted Test Infra's system-changing `make setup` target.
 The host's chronyd must be synchronized and allow NTP requests from the
 Assisted source network (`192.168.127.0/24`). The workflow points the source
 cluster at that network's host gateway (`192.168.127.1`) for time sync.
 The runner account must also be able to run rootless Podman. The workflow
 checks `podman info` as that account before it creates any cluster resources.
-It pulls pinned Semgrep and Trivy images and refreshes their rule and
-vulnerability databases before building fetched source; the runner needs
-network access to those registries.
 Resolve any rootless Podman startup error on the host before starting an
 end-to-end run.
 The Assisted workflow checks free space on the cluster-tool overlay

@@ -21,8 +21,8 @@ on:
         required: false
         type: string
         default: ""
-      test-ref:
-        description: Branch or commit of osac-project/osac that supplies E2E tests
+      osac-ref:
+        description: Branch or commit of osac-project/osac for installation and E2E tests
         required: false
         type: string
         default: main
@@ -31,11 +31,6 @@ on:
         required: true
         type: string
         default: "4.22"
-      installer-ref:
-        description: Branch or ref of the OSAC monorepo installer
-        required: true
-        type: string
-        default: main
 
 concurrency:
   group: e2e-ci-large
@@ -52,5 +47,7 @@ jobs:
       flavor-name: osac-${{ inputs.cluster-topology }}-${{ github.run_id }}-${{ github.run_attempt }}
       test-suite: ${{ inputs.test-suite }}
       test-filter: ${{ inputs.test-filter }}
-      test-ref: ${{ inputs.test-ref }}
-      installer-ref: ${{ inputs.installer-ref }}
+      osac-ref: ${{ inputs.osac-ref }}
+    secrets:
+      osac-ci-app-id: ${{ secrets.OSAC_CI_APP_ID }}
+      osac-ci-app-private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}

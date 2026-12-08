@@ -14,8 +14,8 @@ on:
         required: false
         type: string
         default: ""
-      test-ref:
-        description: "Branch or commit of osac-project/osac that supplies E2E tests"
+      osac-ref:
+        description: "Branch or commit of osac-project/osac for installation and E2E tests"
         required: false
         type: string
         default: "main"
@@ -53,11 +53,13 @@ on:
         required: false
         type: string
         default: "osac-ci-large"
-      installer-ref:
-        description: "Branch/ref of osac-installer to clone for the deploy step"
-        required: false
-        type: string
-        default: "main"
+    secrets:
+      osac-ci-app-id:
+        description: "GitHub App ID for private diagnostic artifacts"
+        required: true
+      osac-ci-app-private-key:
+        description: "GitHub App key for private diagnostic artifacts"
+        required: true
 
 jobs:
   e2e:
@@ -75,23 +77,36 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Overlay E2E tests from OSAC
+      - name: Fetch OSAC installer and E2E tests
         env:
-          TEST_REF: ${{ inputs.test-ref }}
+          OSAC_REF: ${{ inputs.osac-ref }}
+          TEST_SUITE: ${{ inputs.test-suite }}
         run: |
-          TEST_SOURCE="$RUNNER_TEMP/osac-test-source"
-          git init "$TEST_SOURCE"
-          git -C "$TEST_SOURCE" sparse-checkout init --cone
-          git -C "$TEST_SOURCE" sparse-checkout set tests
-          git -C "$TEST_SOURCE" fetch --depth 1 \
-            https://github.com/osac-project/osac.git "$TEST_REF"
-          git -C "$TEST_SOURCE" checkout FETCH_HEAD
-          test -d "$TEST_SOURCE/tests/e2e/vmaas/sanity"
-          TEST_SHA=$(git -C "$TEST_SOURCE" rev-parse HEAD)
-          echo "E2E test source: $TEST_SHA"
-          echo "OSAC_TEST_SHA=$TEST_SHA" >> "$GITHUB_ENV"
+          OSAC_SOURCE="$RUNNER_TEMP/osac-source"
+          git init "$OSAC_SOURCE"
+          git -C "$OSAC_SOURCE" fetch --depth 1 \
+            https://github.com/osac-project/osac.git "$OSAC_REF"
+          git -C "$OSAC_SOURCE" checkout FETCH_HEAD
+          test -d "$OSAC_SOURCE/tests/e2e/vmaas/sanity"
+          if [[ -n "$TEST_SUITE" ]]; then
+            [[ "$TEST_SUITE" =~ ^[a-z0-9]+(/[a-z0-9-]+)*$ ]] || {
+              echo "::error::Invalid E2E test suite: $TEST_SUITE"
+              exit 2
+            }
+            [[ -d "$OSAC_SOURCE/tests/e2e/$TEST_SUITE" ]] || {
+              echo "::error::E2E test suite does not exist: $TEST_SUITE"
+              exit 2
+            }
+          fi
+          OSAC_SHA=$(git -C "$OSAC_SOURCE" rev-parse HEAD)
+          echo "OSAC source: $OSAC_SHA"
+          if [[ -d "$OSAC_SOURCE/osac-installer" ]]; then
+            echo "INSTALLER_DIR=$OSAC_SOURCE/osac-installer" >> "$GITHUB_ENV"
+          else
+            echo "INSTALLER_DIR=$OSAC_SOURCE" >> "$GITHUB_ENV"
+          fi
           rm -rf tests/
-          cp -r "$TEST_SOURCE/tests" ./tests
+          cp -r "$OSAC_SOURCE/tests" ./tests
 
       - name: Validate and bootstrap
         id: setup
@@ -104,7 +119,14 @@ jobs:
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
           FLAVOR_NAME: ${{ inputs.flavor-name }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
+          ARTIFACT_APP_ID: ${{ secrets.osac-ci-app-id }}
+          ARTIFACT_APP_KEY: ${{ secrets.osac-ci-app-private-key }}
         run: |
+          [[ -n "$ARTIFACT_APP_ID" && -n "$ARTIFACT_APP_KEY" ]] || {
+            echo "::error::Private diagnostic artifact credentials are required."
+            exit 1
+          }
           [[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] || {
             echo "::error::Flavor name must match this workflow run and topology."
             exit 2
@@ -113,11 +135,15 @@ jobs:
             echo "::error::The runner user cannot use rootless Podman. Configure user namespaces before running this workflow."
             exit 1
           fi
+          for tool in helm jq yq; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is required on the runner."; exit 1; }
+          done
+          [[ ${#OSAC_NAMESPACE} -le 63 && "$OSAC_NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+            echo "::error::Invalid OSAC namespace."
+            exit 2
+          }
           /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor check "${CLUSTER_TOPOLOGY}"
           bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
-
-      - name: Scan test source before building its image
-        run: bash scripts/scan-assisted-source.sh "$GITHUB_WORKSPACE"
 
       - name: Stage local Assisted secrets
         uses: ./.github/actions/stage-local-assisted-secrets
@@ -301,38 +327,7 @@ jobs:
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           OSAC_NAMESPACE: ${{ inputs.namespace }}
-          INSTALLER_REF: ${{ inputs.installer-ref }}
-          TEST_REF: ${{ inputs.test-ref }}
         run: |
-          TOOLS_BIN="${RUNNER_TEMP}/bin"
-          mkdir -p "${TOOLS_BIN}"
-          export PATH="${TOOLS_BIN}:${PATH}"
-          echo "${TOOLS_BIN}" >> "${GITHUB_PATH}"
-          if ! command -v helm >/dev/null; then
-            bash scripts/install-runner-helm.sh
-          fi
-          command -v jq >/dev/null || { echo "jq is required on the runner" >&2; exit 1; }
-          command -v yq >/dev/null || { echo "yq is required on the runner" >&2; exit 1; }
-          [[ ${#OSAC_NAMESPACE} -le 63 && "${OSAC_NAMESPACE}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
-            echo "Invalid OSAC namespace" >&2
-            exit 2
-          }
-          if [[ "$INSTALLER_REF" == "$TEST_REF" && -n "${OSAC_TEST_SHA:-}" ]]; then
-            INSTALLER_REF="$OSAC_TEST_SHA"
-          fi
-          INSTALLER_CLONE="$RUNNER_TEMP/osac-installer-clone"
-          git init "$INSTALLER_CLONE"
-          git -C "$INSTALLER_CLONE" fetch --depth 1 \
-            https://github.com/osac-project/osac.git "$INSTALLER_REF"
-          git -C "$INSTALLER_CLONE" checkout FETCH_HEAD
-          echo "Installer source: $(git -C "$INSTALLER_CLONE" rev-parse HEAD)"
-          bash "$GITHUB_WORKSPACE/scripts/scan-assisted-source.sh" "$INSTALLER_CLONE"
-          if [[ -d "$INSTALLER_CLONE/osac-installer" ]]; then
-            INSTALLER_DIR="$INSTALLER_CLONE/osac-installer"
-          else
-            INSTALLER_DIR="$INSTALLER_CLONE"
-          fi
-          echo "INSTALLER_DIR=$INSTALLER_DIR" >> "$GITHUB_ENV"
           cd "$INSTALLER_DIR"
           make install-infra PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}"
 
@@ -424,10 +419,6 @@ jobs:
 
           TEST_ARGS="tests/e2e/"
           if [ -n "${TEST_SUITE}" ]; then
-            [[ "${TEST_SUITE}" =~ ^[a-z0-9]+(/[a-z0-9-]+)*$ ]] || {
-              echo "Invalid E2E test suite: ${TEST_SUITE}" >&2
-              exit 2
-            }
             TEST_ARGS="tests/e2e/${TEST_SUITE}/"
           fi
 
@@ -480,15 +471,23 @@ jobs:
             fi
           fi
 
-      - name: Gather artifacts
+      - name: Gather cluster logs
         id: gather
-        if: always()
-        uses: ./.github/actions/gather-artifacts
+        if: always() && !cancelled()
+        uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
-          artifact-name: osac-logs-full-install-${{ github.run_id }}
           junit-path: ${{ runner.temp }}/test-output/junit.xml
+
+      - name: Gather cluster logs after cancellation
+        if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
+        uses: ./.github/actions/collect-artifacts
+        with:
+          namespace: ${{ inputs.namespace }}
+          kubeconfig-path: ${{ runner.temp }}/kubeconfig
+          junit-path: ${{ runner.temp }}/test-output/junit.xml
+          timeout-seconds: "120"
 
       - name: Teardown
         id: teardown
@@ -497,7 +496,26 @@ jobs:
           CLONE_NAME: ${{ steps.setup.outputs.clone-name }}
           E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
-          FLAVOR_NAME: ${{ inputs.flavor-name }}
-          DELETE_LOCAL_FLAVOR: "false"
           CLONE_BOOT_ATTEMPTED: ${{ steps.boot.outcome == 'success' || steps.boot.outcome == 'failure' }}
         run: bash .github/scripts/teardown-assisted.sh
+
+      - name: Scan and upload private artifacts
+        id: upload
+        if: always() && !cancelled()
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: osac-logs-full-install-${{ github.run_id }}
+          private-repo: osac-project/osac-ci-artifacts
+          private-repo-app-id: ${{ secrets.osac-ci-app-id }}
+          private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
+
+      - name: Scan and upload private artifacts after cancellation
+        if: cancelled() && (steps.upload.outcome == 'skipped' || steps.upload.outcome == 'cancelled')
+        timeout-minutes: 3
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: osac-logs-full-install-${{ github.run_id }}
+          private-repo: osac-project/osac-ci-artifacts
+          private-repo-app-id: ${{ secrets.osac-ci-app-id }}
+          private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
+          overwrite: "true"

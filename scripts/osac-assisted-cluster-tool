@@ -30,11 +30,6 @@ case "${1:-}" in
     [[ $# -eq 1 ]] || fail "Usage: osac-assisted-cluster-tool flavors"
     exec /usr/bin/python3 "${CLUSTER_TOOL}" flavors
     ;;
-  delete-flavor)
-    [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool delete-flavor FLAVOR"
-    validate_flavor "$2"
-    exec /usr/bin/python3 "${CLUSTER_TOOL}" flavors --delete "$2"
-    ;;
   destroy)
     [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool destroy CLONE"
     validate_clone "$2"
@@ -74,6 +69,6 @@ case "${1:-}" in
       --flavor "$2" --name "$3" --pull-secret "${secret_dir}/pull-secret.json"
     ;;
   *)
-    fail "Unsupported operation. Use flavors, delete-flavor, destroy, or boot."
+    fail "Unsupported operation. Use flavors, destroy, or boot."
     ;;
 esac

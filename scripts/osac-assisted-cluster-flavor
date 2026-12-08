@@ -52,35 +52,14 @@ case "${ACTION}" in
     GITHUB_RUN_ATTEMPT="${6}"
     PULL_SECRET_FILE="${7}"
     ;;
-  cleanup)
-    [[ $# -eq 3 ]] || fail "Usage: osac-assisted-cluster-flavor cleanup RUN_ID ATTEMPT"
-    GITHUB_RUN_ID="${2}"
-    GITHUB_RUN_ATTEMPT="${3}"
-    ;;
   *)
-    fail "Unsupported action. Use check, create, or cleanup."
+    fail "Unsupported action. Use check or create."
     ;;
 esac
 
 [[ "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,19}$ ]] || fail "Invalid workflow run ID."
 [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]{0,3}$ ]] || fail "Invalid workflow run attempt."
 RUN_WORKDIR="${WORK_ROOT}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-
-validate_run_workdir() {
-  [[ "${RUN_WORKDIR}" == "${WORK_ROOT}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" &&
-     ! -L "${WORK_ROOT}" && ! -L "${RUN_WORKDIR}" ]] ||
-    fail "Invalid helper work directory."
-}
-
-if [[ "${ACTION}" == "cleanup" ]]; then
-  validate_run_workdir
-  if [[ -e "${RUN_WORKDIR}" ]]; then
-    [[ -d "${RUN_WORKDIR}" && "$(stat -c '%u' "${RUN_WORKDIR}")" == 0 ]] ||
-      fail "Refusing to remove an unexpected helper directory."
-    rm -rf -- "${RUN_WORKDIR}"
-  fi
-  exit 0
-fi
 
 [[ "${ACTION}" == "create" ]] || fail "Unsupported action."
 [[ "${OPENSHIFT_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||

@@ -48,20 +48,8 @@ for attempt in 1 2 3; do
   echo "Registry auth cleanup failed (attempt ${attempt}/3)." >&2
   sleep 2
 done
-rm -rf "$RUNNER_TEMP/osac-installer" "$RUNNER_TEMP/osac-installer-clone" "$RUNNER_TEMP/osac-test-source"
+rm -rf "$RUNNER_TEMP/osac-source"
 podman rmi "${E2E_IMAGE}" 2>/dev/null || true
-
-if [[ "${DELETE_LOCAL_FLAVOR:-false}" == "true" && -n "${FLAVOR_NAME:-}" ]]; then
-  echo "Removing local flavor '${FLAVOR_NAME}'..."
-  /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool delete-flavor "${FLAVOR_NAME}" 2>&1 || true
-  rm -f "/tmp/cluster-tool-flavor-${FLAVOR_NAME}.digest"
-fi
-
-if [[ "${DELETE_LOCAL_FLAVOR:-false}" == "true" ]]; then
-  echo "Removing temporary Assisted flavor build state..."
-  /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor cleanup \
-    "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" 2>&1 || true
-fi
 
 if [[ "${auth_cleaned}" != true ]]; then
   echo "ERROR: Job-scoped registry auth was not removed from the runner." >&2
