@@ -91,14 +91,9 @@ on:
         type: string
         default: "[]"
       osac-cli-version:
-        description: "OSAC CLI version for the test image (e.g. 0.0.73). Defaults to latest GitHub release. Ignored when chart-oci-repo is set -- the CLI is always extracted from the resolved staged image instead."
-        required: false
-        type: string
-        default: ""
-      osac-cli-image:
         description: >-
-          Published Fulfillment image used by the CLI extraction fallback.
-          Defaults to ghcr.io/osac-project/fulfillment-service:latest.
+          OSAC CLI release version for the test image when no binary is
+          extracted from a Fulfillment image.
         required: false
         type: string
         default: ""
@@ -341,9 +336,8 @@ jobs:
       # these keys as --set-string overrides (see that step's own comment
       # on why). Either way (stamped or dev-build), the test CLI is
       # extracted from a resolved service image -- the chart's own stamped
-      # one, or the published image selected by osac-cli-image for a dev
-      # build -- before any image-overrides are applied at install time.
-      # An image-overrides entry for any of these keys
+      # one, or the ghcr.io/osac-project/fulfillment-service:latest fallback
+      # for an OCI dev build. An image-overrides entry for any of these keys
       # would either silently be re-overridden by that reassertion or, for
       # the service image specifically, produce a test CLI that doesn't
       # match the deployed service, in both modes. Fail fast on the
@@ -1008,44 +1002,6 @@ jobs:
           done
 
       # ── CLI fallback: extract from the published fulfillment-service image ──
-      # When no component build produced an OSAC CLI binary (e.g. the
-      # default empty-components path from osac-test-infra main triggers),
-      # extract one from the selected published fulfillment-service image.
-      # The test-image Containerfile otherwise uses the latest GitHub release,
-      # which can be days behind main and may lack flags that the HEAD test
-      # code depends on (e.g. osac-project/osac#1061 renamed --cores to
-      # --vcpus, causing "unknown flag" failures — see osac#1015).
-      - name: Extract OSAC CLI from published image (fallback)
-        if: env.OSAC_CLI_BIN == ''
-        env:
-          IMAGE: ${{ inputs.osac-cli-image || 'ghcr.io/osac-project/fulfillment-service:latest' }}
-        run: |
-          echo "::group::Extract OSAC CLI from published image"
-          echo "Pulling ${IMAGE}..."
-          podman pull "${IMAGE}"
-          cli_container=$(podman create "${IMAGE}")
-          trap 'podman rm -f "${cli_container}" >/dev/null 2>&1 || true' EXIT
-          podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
-          podman rm "${cli_container}" >/dev/null 2>&1 || true
-          trap - EXIT
-          chmod +x "$RUNNER_TEMP/osac-cli-bin"
-          echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
-          echo "Extracted OSAC CLI from ${IMAGE}"
-          echo "::endgroup::"
-
-      - name: Build test image
-        env:
-          E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
-          OSAC_VERSION: ${{ inputs.osac-cli-version }}
-        run: |
-          BUILD_ARGS="--build-arg OSAC_VERSION=${OSAC_VERSION}"
-          if [[ -n "${OSAC_CLI_BIN:-}" ]] && [[ -f "${OSAC_CLI_BIN}" ]]; then
-            cp "${OSAC_CLI_BIN}" ./osac-cli-bin
-            BUILD_ARGS="--build-arg OSAC_CLI_BIN=osac-cli-bin"
-          fi
-          podman build --no-cache ${BUILD_ARGS} -t "${E2E_IMAGE}" -f Containerfile .
-          rm -f ./osac-cli-bin
-
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
@@ -1110,6 +1066,64 @@ jobs:
             exit 1
           fi
           echo "CatalogSource is READY."
+
+      # Use the installer chart and profile values, with caller overrides
+      # taking precedence as they do in Install OSAC.
+      - name: Extract OSAC CLI from published image (fallback)
+        if: env.OSAC_CLI_BIN == ''
+        shell: bash
+        env:
+          IMAGE_OVERRIDES: ${{ inputs.image-overrides }}
+          CHART_OCI_REPO: ${{ inputs.chart-oci-repo }}
+        run: |
+          echo "::group::Extract OSAC CLI from published image"
+          # OCI mode keeps its existing staged or dev-build CLI path.
+          IMAGE="ghcr.io/osac-project/fulfillment-service:latest"
+          if [[ -z "${CHART_OCI_REPO}" ]]; then
+            overrides=${IMAGE_OVERRIDES:-'{}'}
+            IMAGE=$(
+              yq eval-all -o=json '. as $file ireduce ({}; . * $file) | .service.images.service' \
+                "${INSTALLER_DIR}/charts/osac/values.yaml" "${INSTALLER_DIR}/values/vmaas-ci/instance.yaml" \
+                | jq -er --argjson overrides "${overrides}" '
+                  "ghcr.io/osac-project/fulfillment-service" as $default_repo
+                  | "service.images.service.repository" as $repo_key
+                  | "service.images.service.tag" as $tag_key
+                  | ($overrides | map_values(tostring)) as $overrides
+                  | if type == "string" then
+                      $overrides["service.images.service"] //
+                      (if . == "\($default_repo):main" then "\($default_repo):latest" else . end)
+                    else
+                      ({($repo_key): .repository, ($tag_key): .tag} + $overrides) as $values
+                      | "\($values[$repo_key] // $default_repo):\($values[$tag_key] // "latest")"
+                    end
+                  | if contains("://") or test("[[:space:][:cntrl:]]")
+                    then error("Expected a container image reference") else . end'
+            )
+          fi
+          echo "Pulling ${IMAGE}..."
+          podman pull -- "${IMAGE}"
+          cli_container=$(podman create -- "${IMAGE}")
+          trap 'podman rm -f "${cli_container}" >/dev/null 2>&1 || true' EXIT
+          podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
+          podman rm "${cli_container}" >/dev/null 2>&1 || true
+          trap - EXIT
+          chmod +x "$RUNNER_TEMP/osac-cli-bin"
+          echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
+          echo "Extracted OSAC CLI from ${IMAGE}"
+          echo "::endgroup::"
+
+      - name: Build test image
+        env:
+          E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
+          OSAC_VERSION: ${{ inputs.osac-cli-version }}
+        run: |
+          BUILD_ARGS=(--build-arg "OSAC_VERSION=${OSAC_VERSION}")
+          if [[ -n "${OSAC_CLI_BIN:-}" ]] && [[ -f "${OSAC_CLI_BIN}" ]]; then
+            cp "${OSAC_CLI_BIN}" ./osac-cli-bin
+            BUILD_ARGS=(--build-arg OSAC_CLI_BIN=osac-cli-bin)
+          fi
+          podman build --no-cache "${BUILD_ARGS[@]}" -t "${E2E_IMAGE}" -f Containerfile .
+          rm -f ./osac-cli-bin
 
       - name: Prepare infrastructure Helm charts
         uses: ./.github/actions/prepare-helm-infra
