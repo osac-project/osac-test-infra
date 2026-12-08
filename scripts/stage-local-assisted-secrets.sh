@@ -7,15 +7,15 @@ umask 077
 : "${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is required}"
 source_dir="${HOME}/.config/osac-assisted"
 if [[ ! -d "${source_dir}" || -L "${source_dir}" ||
-      "$(stat -c '%u' "${source_dir}")" != "$(id -u)" ]]; then
-  echo "::error::Provision a runner-owned ${source_dir} directory first." >&2
+      "$(stat -c '%u:%a' -- "${source_dir}")" != "$(id -u):700" ]]; then
+  echo "::error::Provision ${source_dir} as a runner-owned 0700 directory." >&2
   exit 1
 fi
 for name in pull-secret.json aap-license.zip; do
   path="${source_dir}/${name}"
   if [[ ! -s "${path}" || -L "${path}" ||
-        "$(stat -c '%u' "${path}")" != "$(id -u)" ]]; then
-    echo "::error::Provision runner-owned ${path} first." >&2
+        "$(stat -c '%u:%a' -- "${path}")" != "$(id -u):600" ]]; then
+    echo "::error::Provision ${path} as a runner-owned 0600 file." >&2
     exit 1
   fi
 done

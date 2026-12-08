@@ -219,11 +219,11 @@ private artifact repository. The caller needs the `OSAC_CI_APP_ID` and
 On cancellation, clone teardown takes priority and diagnostic upload is skipped.
 Provision the runner account with `~/.config/osac-assisted/pull-secret.json`
 and `~/.config/osac-assisted/aap-license.zip`, owned by that account with mode
-`0600`; the containing directory must be owned by the account. The job copies
-them into its temporary workspace and stages pull-secret registry auth through
-the helper. The runner and root Podman auth paths are scoped to the workflow
-run; existing shared registry logins are left in place. This path does not use
-Vault or snapshot registry credentials.
+`0600`. The containing directory must be owned by the account with mode `0700`.
+The job copies them into its temporary workspace and stages pull-secret
+registry auth through the helper. The runner and root Podman auth paths are
+scoped to the workflow run; existing shared registry logins are left in place.
+This path does not use Vault or snapshot registry credentials.
 The artifact release gate reads the provisioned pull secret for exact-value
 redaction after the temporary copy is removed; publication fails if that source
 file is unavailable.
