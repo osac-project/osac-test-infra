@@ -130,9 +130,6 @@ uv --directory "${REPO_ROOT}" run --frozen \
   python3 "${SCRIPT_DIR}/manage-virtual-bmh-vms.py" create "${VM_ARGS[@]}"
 
 # --- Fetch the NetBox API token ---
-# The osac-infra seed Job provisions this token and re-provisions it when
-# NetBox rejects it, so it is the one source that is always valid. Never
-# printed, never passed on a command line.
 if [[ -z "${NETBOX_TOKEN:-}" ]]; then
   NETBOX_TOKEN="$(oc get secret "${NETBOX_SECRET}" -n "${TOKEN_NAMESPACE}" \
     -o jsonpath='{.data.token}' | base64 -d)" || {
