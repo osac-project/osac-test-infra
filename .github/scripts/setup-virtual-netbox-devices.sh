@@ -37,7 +37,7 @@
 #                      NETBOX_NAMESPACE, verified against the router's CA
 #                      chain (openshift-ingress/router-certs-default).
 #   NETBOX_TOKEN     — NetBox API token. Default: the token key of the
-#                      netbox-api-token Secret in INSTALLER_NAMESPACE.
+#                      netbox-api-token Secret in OSAC_NAMESPACE.
 #
 # The raw inventory is written to
 #   ${HOME}/virtual-bmh-inventory-${CLONE_NAME}.json
@@ -51,7 +51,7 @@ SUSHY_PORT="${SUSHY_PORT:-8000}"
 SUSHY_CACHE_PORT="${SUSHY_CACHE_PORT:-8080}"
 NETBOX_NAMESPACE="${NETBOX_NAMESPACE:-osac-infra}"
 NETBOX_SECRET="${NETBOX_SECRET:-netbox-api-token}"
-TOKEN_NAMESPACE="${TOKEN_NAMESPACE:-${INSTALLER_NAMESPACE:-osac}}"
+: "${OSAC_NAMESPACE:?OSAC_NAMESPACE is required}"
 
 CT_NETWORK="test-infra-net-${CLONE_NAME}"
 VM_DISK_DIR="/tmp/virtual-bmh-disks-${CLONE_NAME}"
@@ -129,13 +129,13 @@ uv --directory "${REPO_ROOT}" run --frozen \
 
 # --- Fetch the NetBox API token ---
 if [[ -z "${NETBOX_TOKEN:-}" ]]; then
-  NETBOX_TOKEN="$(oc get secret "${NETBOX_SECRET}" -n "${TOKEN_NAMESPACE}" \
+  NETBOX_TOKEN="$(oc get secret "${NETBOX_SECRET}" -n "${OSAC_NAMESPACE}" \
     -o jsonpath='{.data.token}' | base64 -d)" || {
-    echo "ERROR: could not read the NetBox token Secret ${NETBOX_SECRET} (key token) in namespace ${TOKEN_NAMESPACE}." >&2
+    echo "ERROR: could not read the NetBox token Secret ${NETBOX_SECRET} (key token) in namespace ${OSAC_NAMESPACE}." >&2
     exit 1
   }
   if [[ -z "${NETBOX_TOKEN}" ]]; then
-    echo "ERROR: Secret ${NETBOX_SECRET} in namespace ${TOKEN_NAMESPACE} has no token key." >&2
+    echo "ERROR: Secret ${NETBOX_SECRET} in namespace ${OSAC_NAMESPACE} has no token key." >&2
     exit 1
   fi
 fi

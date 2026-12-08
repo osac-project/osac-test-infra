@@ -805,7 +805,7 @@ jobs:
         if: inputs.inventory-backend == 'netbox'
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
           # NETBOX_NAMESPACE stays unset: install-infra pins the osac-infra
           # release — NetBox, its Route and the superuser Secret — to the
           # fixed osac-infra namespace, which is the script's default.
@@ -817,9 +817,9 @@ jobs:
           export PATH="${CLI_DIR}:${PATH}"
           DOMAIN="$(oc get ingress.config.openshift.io cluster -o jsonpath='{.spec.domain}')"
           osac login \
-            --address "https://fulfillment-internal-api-${INSTALLER_NAMESPACE}.${DOMAIN}" \
+            --address "https://fulfillment-internal-api-${OSAC_NAMESPACE}.${DOMAIN}" \
             --insecure --private \
-            --token-script "oc create token -n ${INSTALLER_NAMESPACE} admin --as system:admin --duration=2h"
+            --token-script "oc create token -n ${OSAC_NAMESPACE} admin --as system:admin --duration=2h"
           bash .github/scripts/setup-virtual-netbox-devices.sh
 
       # Telemetry-only: computes the recorded test selection for the
