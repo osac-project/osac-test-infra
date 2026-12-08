@@ -1,0 +1,97 @@
+---
+name: E2E BMaaS Agentless-Net Full Install
+run-name: "E2E BMaaS Agentless-Net Full Install${{ inputs.pr-number != '' && format(' / PR #{0} @ {1}', inputs.pr-number, inputs.pr-sha) || '' }}"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+on:
+  schedule:
+    # 03:15 UTC. The Netris suites run at 00:00 (VMaaS Netris) and 00:30 (BMaaS
+    # Netris), and 01:15 would start inside those long runs. 03:15 leaves that
+    # window clear (and is also clear of the 12:00/12:30 second window).
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: "PR number being tested"
+        required: false
+        default: ""
+      pr-repository:
+        description: "Repository containing the PR head, including a fork"
+        required: false
+        default: ""
+      pr-ref:
+        description: "PR head branch/ref"
+        required: false
+        default: ""
+      pr-sha:
+        description: "Expected immutable PR head SHA"
+        required: false
+        default: ""
+      instance-type:
+        description: "EC2 instance type -- curated allow-list, not free text, so a dispatch can't accidentally launch an unexpectedly expensive type."
+        required: false
+        type: choice
+        options:
+          - "c5n.metal"
+        default: "c5n.metal"
+      aws-region:
+        description: "AWS region to launch into"
+        required: false
+        default: "us-east-1"
+      tooling-check-cmds:
+        description: "Semicolon-separated commands to verify on the box before JIT registration."
+        required: false
+        default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
+
+concurrency:
+  # Every run of this workflow gets a group of its own, from the run id.
+  #
+  # This workflow starts runs by hand (nightly, or to debug a pull request)
+  # and must never cancel anything else. In particular it must not cancel the
+  # series of runs that serves the pull request: those are started by the
+  # decision in `e2e-pr-bmaas-agentless-net.yml`, and osac-ci finds them by
+  # their run name (`E2E suite · bmaas-agentless · #<pr> · <commit>`).
+  # A run of this workflow has a different name, so osac-ci does not track it;
+  # if it shared a group with a tracked run it could cancel that run and leave
+  # the suite's check line without a result.
+  #
+  # Cancelling the superseded run when a pull request gets a new commit is
+  # osac-ci's job: it finds older suite runs by their run name and cancels
+  # them. Nothing here needs to.
+  group: e2e-bmaas-agentless-net-full-install-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: inputs.pr-number != ''
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: osac-project/osac-ci/.github/workflows/suite-inputs.yml@e26fd8d066c1d734fa1ca40bf3b544b8a4a45fde  # v1.3.19
+    with:
+      repo: ${{ inputs.pr-repository || github.repository }}
+      sha: ${{ inputs.pr-sha }}
+      pr-number: ${{ inputs.pr-number }}
+
+  e2e-bmaas-agentless-net:
+    needs: verify
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    uses: ./.github/workflows/e2e-bmaas-agentless-net-full-install.yml
+    with:
+      deploy-suite: bmaas
+      instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
+      aws-region: ${{ inputs.aws-region || 'us-east-1' }}
+      tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}
+      test-infra-repository: ${{ inputs.pr-repository || github.repository }}
+      test-infra-ref: ${{ inputs.pr-ref || github.ref }}
+      test-infra-sha: ${{ inputs.pr-sha || github.sha }}
+      pr-repository: ${{ inputs.pr-repository || '' }}
+      pr-ref: ${{ inputs.pr-ref || '' }}
+      pr-sha: ${{ inputs.pr-sha || '' }}
+      fork-pr-author-association: ${{ needs.verify.result == 'success' && needs.verify.outputs.fork-association || '' }}
+      fork-pr-author: ${{ needs.verify.result == 'success' && needs.verify.outputs.fork-author || '' }}
+      pr-number: ${{ inputs.pr-number || '' }}
+      notify-on-failure: ${{ github.event_name == 'schedule' }}

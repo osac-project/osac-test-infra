@@ -4,7 +4,7 @@ REPORTS_DIR ?= reports
 # defaults to the same name. See infra/netris/targets.md.
 .PHONY: test lint format test-vmaas test-stretched test-caas test-caas-networking \
         test-caas_networking test-maas test-maas-networking test-maas_networking \
-        test-storage test-bmaas test-metering test-references test-full
+        test-storage test-vmaas-storage test-bmaas test-metering test-references test-full
 
 test:
 	mkdir -p $(REPORTS_DIR)
@@ -23,6 +23,16 @@ format:
 # code wins. A billing file this osac checkout does not have is skipped, so this target merges in any order with osac.
 VMAAS_SUITE_DIR = tests/e2e/networking/vmaas
 VMAAS_BILLING_FILES = test_external_ip_billing.py test_external_ip_reattach_billing.py test_nat_gateway_billing.py
+
+# Storage over the tenant SNAT path. Separate from test-vmaas on purpose: the
+# default VMaaS target names its ordered module, so this file never joins it,
+# and a lab without the storage endpoint skips these tests.
+VMAAS_STORAGE_TEST ?= tests/e2e/networking/vmaas/test_vmaas_networking_storage.py
+test-vmaas-storage:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) || exit 2; \
+	uv run pytest $(VMAAS_STORAGE_TEST) -x -n 0 -v --tb=short \
+		--junitxml=$(abspath $(REPORTS_DIR))/vmaas-storage.xml
 
 test-vmaas:
 	@if [ -n "$(TEST)" ]; then echo "ERROR: test-vmaas runs one ordered module; TEST (-k) must not slice it" >&2; exit 2; fi
@@ -116,8 +126,9 @@ _FWD_PULL_SECRET    = $(if $(OSAC_PULL_SECRET_PATH),OSAC_PULL_SECRET_PATH=$(OSAC
 _FWD_DEPLOY_SUITE   = DEPLOY_SUITE=$(DEPLOY_SUITE)
 
 .PHONY: e2e deploy-suite deploy-setup setup-infra deploy-infra deploy-ocp deploy-osac setup-suite prepare-suite run-tests \
-        destroy-ocp destroy-osac destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
-        redeploy-osac _require-backend _validate-backend _validate-suite-contract
+        destroy-ocp destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
+        deploy-storage verify-storage setup-storage \
+        _require-backend _validate-backend _validate-suite-contract
 
 _require-backend:
 	@if [ -z "$(INFRA)" ]; then \
@@ -180,6 +191,15 @@ deploy-ocp: _validate-backend
 deploy-osac: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) deploy-osac EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
+deploy-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) deploy-storage EXTRA_VARS='$(EXTRA_VARS)'
+
+verify-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) verify-storage EXTRA_VARS='$(EXTRA_VARS)'
+
+setup-storage: _require-backend
+	$(MAKE) -C $(INFRA_DIR) setup-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
+
 setup-suite: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) setup-$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
@@ -198,9 +218,6 @@ run-tests: _validate-backend _validate-suite-contract
 destroy-ocp: _require-backend
 	$(MAKE) -C $(INFRA_DIR) destroy-ocp EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
-destroy-osac: _require-backend
-	$(MAKE) -C $(INFRA_DIR) destroy-osac EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
-
 destroy-infra: _require-backend
 	$(MAKE) -C $(INFRA_DIR) destroy-infra EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
@@ -215,5 +232,3 @@ gather-infra: _require-backend
 
 gather-suite: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) gather-$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
-
-redeploy-osac: destroy-osac deploy-osac

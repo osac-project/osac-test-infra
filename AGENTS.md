@@ -42,7 +42,13 @@ and [README.md](README.md) for the human-facing overview):
   contract; its `SUPPORTED_DEPLOY_SUITES` are deployment scenarios (`caas`, `maas`,
   `bmaas`, `vmaas`, and `full`). `infra/agentless-net/` implements a standalone CaaS flow
   with its own workflow and is not yet connected to the root orchestration
-  targets. For contract-integrated backends, `DEPLOY_SUITE` selects the deployment
+  targets. Its BMaaS Agentless-Net suite runs nightly
+  (`e2e-bmaas-agentless-net-full-install-caller.yml`, `15 3 * * *`) and from a
+  pull request with `/test bmaas-agentless`
+  (`e2e-pr-bmaas-agentless-net.yml`, `manual_only`). Today that suite proves
+  the wiring only -- runner, staged secrets, smoke check -- and deploys
+  nothing yet. See
+  `infra/agentless-net/targets.md`. For contract-integrated backends, `DEPLOY_SUITE` selects the deployment
   scenario and `TEST_SUITE` selects the OSAC test target, defaulting to `DEPLOY_SUITE`.
   VMaaS/BMaaS networking tests live under the OSAC mono-repo's `tests/e2e/networking/`.
 - **OSAC mono-repo `tests/e2e/`** — pytest suites documented throughout this file. They are

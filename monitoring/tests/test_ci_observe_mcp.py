@@ -93,7 +93,8 @@ def config():
         bind="127.0.0.1", port=0, exporter_url="http://exporter", grafana_url="https://grafana",
         grafana_api_url="https://grafana", external_url="https://outside",
         github_client_id="cid", github_client_secret="secret",
-        grafana_service_token="token", session_secret="session-secret", github_api_url="https://gh",
+        grafana_service_token="token", service_token="service-secret-0123456789abcdefXYZ",
+        session_secret="session-secret", github_api_url="https://gh",
         grafana_verify_tls=False,
     )
 
@@ -131,6 +132,20 @@ def test_a_complete_configuration_builds(monkeypatch):
     config = mcp.Config.from_env()
     assert config.port == 9105
     assert config.exporter_url == "http://127.0.0.1:9103"
+    assert config.service_token == ""
+
+
+def test_a_short_service_token_refuses_to_start(monkeypatch):
+    values = {
+        "MCP_GITHUB_CLIENT_ID": "cid", "MCP_GITHUB_CLIENT_SECRET": "secret",
+        "MCP_GRAFANA_URL": "https://grafana", "MCP_GRAFANA_SERVICE_TOKEN": "token",
+        "MCP_SESSION_SECRET": "session-secret", "MCP_EXTERNAL_URL": "https://outside/mcp",
+        "MCP_SERVICE_TOKEN": "too-short",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit, match="at least 32 characters"):
+        mcp.Config.from_env()
 
 
 # -- the signed tokens ---------------------------------------------------------------
@@ -709,6 +724,26 @@ def test_an_mcp_call_without_a_token_is_refused_with_the_resource_metadata(serve
         "Bearer resource_metadata=https://outside/.well-known/oauth-protected-resource")
 
 
+def test_a_service_token_admits_a_call(server, config):
+    """A Slack bot or IDE integration cannot run the browser OAuth flow;
+    MCP_SERVICE_TOKEN stands in for it with the same read-only tools."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+    answer, payload = request(server, "POST", "/mcp", body=body,
+                              headers={"Content-Type": "application/json",
+                                       "Authorization": f"Bearer {config.service_token}"})
+    assert answer.status == 200
+    assert json.loads(payload)["result"]["serverInfo"]["name"] == "ci-observe"
+
+
+def test_a_wrong_service_token_is_refused(server):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    answer, _ = request(server, "POST", "/mcp", body=body,
+                        headers={"Content-Type": "application/json",
+                                 "Authorization": "Bearer not-the-service-token"})
+    assert answer.status == 401
+
+
 def test_the_full_login_ends_in_a_working_token(server, config, monkeypatch):
     monkeypatch.setattr(mcp, "github_login", lambda config, code: "dev" if code == "gh-code" else "")
     monkeypatch.setattr(mcp, "grafana_admission", lambda config, login: "" if login == "dev" else "no user")
@@ -812,8 +847,8 @@ def test_the_grafana_check_reads_a_separate_reachable_address(config, web):
         bind="127.0.0.1", port=0, exporter_url="http://exporter", grafana_url="https://grafana",
         grafana_api_url="https://127.0.0.1:3000", external_url="https://outside",
         github_client_id="cid", github_client_secret="secret",
-        grafana_service_token="token", session_secret="session-secret", github_api_url="https://gh",
-        grafana_verify_tls=False,
+        grafana_service_token="token", service_token="", session_secret="session-secret",
+        github_api_url="https://gh", grafana_verify_tls=False,
     )
     web.add("https://127.0.0.1:3000/api/org/users", [grafana_user("dev")])
     assert mcp.grafana_admission(reachable, "dev") == ""

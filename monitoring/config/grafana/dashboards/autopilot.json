@@ -1,5 +1,5 @@
 {
-  "title": "CI Fleet \u2014 Autopilot Service",
+  "title": "Autopilot \u2014 Service",
   "uid": "osac-autopilot",
   "schemaVersion": 39,
   "version": 1,
@@ -23,7 +23,20 @@
   "annotations": {
     "list": []
   },
-  "links": [],
+  "links": [
+    {
+      "type": "link",
+      "title": "Autopilot \u2014 Resources",
+      "url": "/d/osac-autopilot-resources",
+      "keepTime": true,
+      "icon": "dashboard",
+      "tags": [],
+      "asDropdown": false,
+      "includeVars": false,
+      "targetBlank": false,
+      "tooltip": ""
+    }
+  ],
   "panels": [
     {
       "id": 1,
@@ -60,9 +73,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -141,9 +152,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -222,9 +231,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -291,9 +298,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -360,9 +365,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -429,9 +432,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "red"
-                ],
+                "color": "red",
                 "value": null
               },
               {
@@ -498,9 +499,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -568,9 +567,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               },
               {
@@ -665,9 +662,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -828,9 +823,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -991,9 +984,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1144,9 +1135,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "transparent"
-                ],
+                "color": "transparent",
                 "value": null
               },
               {
@@ -1262,9 +1251,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1353,9 +1340,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1444,9 +1429,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "transparent"
-                ],
+                "color": "transparent",
                 "value": null
               },
               {
@@ -1499,8 +1482,8 @@
     {
       "id": 20,
       "type": "table",
-      "title": "Events by kind, last hour",
-      "description": "Everything the service logged, by kind, over the last hour. A kind that should not appear (anything ending in -error, or held) is the place to start.",
+      "title": "Events by kind, in the selected time range",
+      "description": "Everything the service logged, by kind, over a window as long as the time range selected at the top of the dashboard, ending at the selected end time (a range of the last 12 hours shows 12 hours; an absolute range in the past shows that window). The counts are estimates at any range: increase() extrapolates to the edges of the window, and a restart of the service can lose the events of one scrape. They cover only what Prometheus holds (30 days, and only since it started scraping the service), so a longer range counts that part alone. It needs at least two scrapes (30 s each): below 2 minutes the counts are partial or missing, and a line says so. A kind that should not appear (anything ending in -error, or held) is the place to start.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1525,9 +1508,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1543,6 +1524,30 @@
               {
                 "id": "custom.width",
                 "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Event"
+            },
+            "properties": [
+              {
+                "id": "custom.tooltip.field",
+                "value": "meaning"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "meaning"
+            },
+            "properties": [
+              {
+                "id": "custom.hideFrom.viz",
+                "value": true
               }
             ]
           }
@@ -1566,7 +1571,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sort_desc(sum by (kind) (increase(autopilot_events_total[1h])))",
+          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(sort_desc(sum by (kind) (increase(autopilot_events_total[$__range]))), \"meaning\", \"A delivery from GitHub was accepted and a look at the pull request, queue entry or commit was scheduled (a burst of deliveries becomes one look).\", \"kind\", \"queued\"), \"meaning\", \"A delivery was read and nothing was scheduled: it cannot change a decision (a job that starts or succeeds) or it is about nothing the service watches.\", \"kind\", \"ignored\"), \"meaning\", \"GitHub sent the same delivery again (same delivery id). It is dropped so that nothing runs twice.\", \"kind\", \"duplicate\"), \"meaning\", \"A delivery was rejected: a bad signature, not JSON, or a relayed body that does not match its signature. Nothing runs. Should not appear.\", \"kind\", \"refused\"), \"meaning\", \"A delivery named a commit or a workflow run, and the service worked out which pull requests it belongs to (gone = the run was already deleted).\", \"kind\", \"found\"), \"meaning\", \"A look at a pull request finished in a dry-run repository: it logs what it would write, and writes nothing.\", \"kind\", \"plan\"), \"meaning\", \"A look at a pull request finished in a live repository: it wrote checks, or started or cancelled something.\", \"kind\", \"applied\"), \"meaning\", \"Like plan, for a merge queue entry (the commit the queue tests).\", \"kind\", \"entry-plan\"), \"meaning\", \"Like applied, for a merge queue entry.\", \"kind\", \"entry-applied\"), \"meaning\", \"A look was postponed because the GitHub API budget is low (below the reserve only event-driven looks run). Should not appear.\", \"kind\", \"held\"), \"meaning\", \"One pass over a repository's open pull requests, every 5 minutes: the safety net for a missed delivery.\", \"kind\", \"swept\"), \"meaning\", \"A look failed (a GitHub error, a bad read). The next event or sweep tries again. Should not appear.\", \"kind\", \"error\"), \"meaning\", \"The panel comment could not be written. The check itself is unaffected.\", \"kind\", \"comment-error\"), \"meaning\", \"The history log could not be written. The look is unaffected.\", \"kind\", \"history-error\"), \"meaning\", \"The flake verdicts could not be computed. The look is unaffected.\", \"kind\", \"flakes-error\"), \"meaning\", \"A request or queue event could not be recorded. The look is unaffected.\", \"kind\", \"observe-error\"), \"meaning\", \"A merged pull request could not be judged. The look is unaffected.\", \"kind\", \"merge-error\"), \"meaning\", \"The cost could not be read from Cost Explorer and the last numbers are kept. AccessDeniedException means the task role lacks ce:GetCostAndUsage.\", \"kind\", \"cost-error\"), \"meaning\", \"Asking GitHub to redeliver the webhooks missed while the service was down failed.\", \"kind\", \"replay-error\"), \"meaning\", \"At start: how many missed deliveries were found and asked of GitHub again.\", \"kind\", \"replayed\"), \"meaning\", \"The state of the smee relay stream (connecting or failed). Not used on ECS.\", \"kind\", \"relay\"), \"meaning\", \"How much the task uses, or how many tasks run, could not be read from ECS; said once. AccessDeniedException or HTTP 400 on the tasks means the role lacks ecs:DescribeServices.\", \"kind\", \"capacity-error\"), \"meaning\", \"Merged pull requests that had no record were found and queued for a look (checked at start and every ten minutes).\", \"kind\", \"catch-up\"), \"meaning\", \"A merged pull request was recorded: who merged it, when, and the verdict (queue, clean, forced, unknown).\", \"kind\", \"merge\"), \"meaning\", \"At start: merges judged by older rules were looked at again.\", \"kind\", \"merges-rejudged\"), \"meaning\", \"A /test comment, an /ok-to-test of a person, or a ticked checkbox was seen (kept to size the features not built yet).\", \"kind\", \"request\"), \"meaning\", \"Auto-merge was switched on or off, or a pull request entered or left the merge queue.\", \"kind\", \"pr-event\"), \"meaning\", \"The service read its cost from Cost Explorer (it does twice a day).\", \"kind\", \"cost\"), \"meaning\", \"The service started.\", \"kind\", \"started\"), \"meaning\", \"The service stopped on a signal (a deploy).\", \"kind\", \"stopped\"), \"meaning\", \"At start: the history log was read back (records per repository).\", \"kind\", \"history-loaded\"), \"meaning\", \"At start: a monthly history file older than 18 months was deleted.\", \"kind\", \"history-pruned\") or label_replace(label_replace(vector(0) and on() (vector($__range_s) < 120), \"kind\", \"range under 2 minutes: counts are partial or missing\", \"\", \"\"), \"meaning\", \"Prometheus needs two scrapes (30 s each) inside the window: pick a longer range for counts.\", \"\", \"\"), \"meaning\", \"No description of this event yet.\", \"meaning\", \"\")",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1646,9 +1651,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1770,9 +1773,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": [
-                  "green"
-                ],
+                "color": "green",
                 "value": null
               }
             ]
@@ -1883,6 +1884,728 @@
     },
     {
       "id": 24,
+      "type": "table",
+      "title": "Merges against the gate, last 30 days",
+      "description": "How each pull request merged in the last 30 days, and what the gate (CI Autopilot) would have said: about the queue entry for a merge the queue made, otherwise about the head commit. Where Autopilot only watches, a queue entry's E2E is the E2E check of the current flow, so what is compared is CI, not which suites Autopilot would run. A forced merge whose gate said failed is a person overruling it; `unrecorded` is a merge the service has no word on (including queue merges recorded before the entry was saved).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Merges"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Merges",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(sum by (repo, verdict, gate) (autopilot_merges_by_gate{window=\"30d\"}))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "repo": "Repository",
+              "verdict": "How merged",
+              "gate": "Gate said",
+              "Value": "Merges"
+            },
+            "indexByName": {
+              "repo": 0,
+              "verdict": 1,
+              "gate": 2,
+              "Value": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "Cost",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "stat",
+      "title": "Month to date (amortized)",
+      "description": "What the service has cost this month, read from AWS Cost Explorer for everything tagged Name = autopilot-trial or with the stack name. Amortized: a Savings Plan is spread over the usage it covers, so the Fargate task counts at its effective price. The closest figure to the real cost, a little above it: the account's discounts (about 10%) carry no tag and are not in it. Cost Explorer is about a day behind.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"amortized\",window=\"month\"})",
+          "legendFormat": "Month to date (amortized)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Month to date (before plan credit)",
+      "description": "The usage at the rates it is billed, before the Savings Plan's credit. The credit carries no tag, so a tag filter cannot see it: the Fargate task shows its full price here although the plan covers it, and the invoice is lower. Read it as an upper bound, not the invoice.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"unblended\",window=\"month\"})",
+          "legendFormat": "Month to date (before plan credit)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "stat",
+      "title": "Yesterday (amortized)",
+      "description": "The cost of the last full day, amortized.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_cost_usd{kind=\"amortized\",window=\"yesterday\"})",
+          "legendFormat": "Yesterday (amortized)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "stat",
+      "title": "Cost last read",
+      "description": "How long ago the service last read the cost from Cost Explorer. It reads twice a day: past a day and a half something is wrong (the service log has cost-error, and AccessDeniedException means the task role lacks ce:GetCostAndUsage). No data until the first read.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 129600
+              },
+              {
+                "color": "red",
+                "value": 259200
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max((time() - autopilot_cost_updated_timestamp_seconds) and (autopilot_cost_updated_timestamp_seconds > 0))",
+          "legendFormat": "Cost last read",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "bargauge",
+      "title": "Month to date, by AWS service (amortized)",
+      "description": "Where the money goes this month, by AWS service, from Cost Explorer. A service that is not listed has cost nothing under the tags, or its cost carries no tag (the public IP address of the task, for one).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 57
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "valueMode": "color",
+        "showUnfilled": true,
+        "minVizHeight": 10,
+        "minVizWidth": 0,
+        "namePlacement": "left",
+        "text": {
+          "titleSize": 13,
+          "valueSize": 20
+        },
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(sum by (service) (autopilot_cost_usd{kind=\"amortized\",window=\"month\"}))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "text",
+      "title": "About these figures",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 57
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Read by the service from **AWS Cost Explorer** twice a day, for the resources tagged `Name` = `autopilot-trial` or with that stack name (the tasks carry the tag from 2026-12-04 16:28 EST, so earlier days miss the Fargate task).\n\n**Neither figure is the invoice.** A tag filter sees only tagged lines; the Savings Plan's credit and the account's discounts carry no tag. **Amortized** spreads the plan over the usage it covers and is the closest to the real cost; **before plan credit** is an upper bound. Cost Explorer is about a day behind."
+      }
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Estimate from list prices (a reference for the figures above)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 65
+      },
+      "panels": []
+    },
+    {
+      "id": 33,
+      "type": "stat",
+      "title": "Estimated per month",
+      "description": "An estimate from AWS list prices (2026-12-04) of what the service costs in a month at the full price, with no Savings Plan: the load balancer and the task run all the time. Not a bill: the real figures are above, read from Cost Explorer.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "vector(50.6)",
+          "legendFormat": "Estimated per month",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "stat",
+      "title": "Estimated per day",
+      "description": "The same estimate for one day.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "vector(50.6 / 30.4)",
+          "legendFormat": "Estimated per day",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "type": "bargauge",
+      "title": "Estimated cost per month, by item",
+      "description": "Where the money should go, from AWS list prices: the load balancer and the public IP addresses together are about half, the Fargate task a third. The traffic to GitHub is a guess; everything else is from the resources and their usage.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 8,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 1,
+          "min": 0,
+          "max": 20,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "valueMode": "color",
+        "showUnfilled": true,
+        "minVizHeight": 10,
+        "minVizWidth": 0,
+        "namePlacement": "left",
+        "text": {
+          "titleSize": 13,
+          "valueSize": 20
+        },
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(18.0), \"item\", \"Fargate task (0.5 vCPU, 1 GB)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(16.5), \"item\", \"Load balancer\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "B",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(11.0), \"item\", \"Public IPv4 addresses (3)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "C",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(2.0), \"item\", \"Traffic out to GitHub (estimate)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "D",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(2.2), \"item\", \"CloudWatch (metrics, alarms)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "E",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(0.8), \"item\", \"Secrets Manager (2 secrets)\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "F",
+          "instant": true,
+          "range": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(vector(0.1), \"item\", \"ECR and EFS\", \"\", \"\")",
+          "legendFormat": "{{item}}",
+          "refId": "G",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "type": "text",
+      "title": "About the estimate",
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 20,
+        "y": 66
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "An **estimate** from AWS list prices, set by hand on 2026-12-04, at the full price with no Savings Plan. The real figures are in the row above."
+      }
+    },
+    {
+      "id": 37,
       "type": "text",
       "title": "Runbook",
       "gridPos": {

@@ -1,0 +1,120 @@
+name: VAST golden image
+
+# The golden VAST appliance image is a snapshot, and it carries the appliance
+# license: a one-month term that starts at install. A captured golden therefore
+# stops serving ~30 days after the install it came from, so it has to be
+# rebuilt and republished periodically. `make golden-info` reports the dates and
+# fails when fewer than 14 days remain; this job rebuilds when that happens (or
+# on demand), publishing the new image as an OCI artifact.
+#
+# The job must run on the lab host that holds the VAST base image and can run
+# KVM. It is not a generic fleet job: point `runner-label` at that host.
+
+on:
+  schedule:
+    # Weekly check; the build only runs when the license is close to expiry.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even when the current golden is still fresh"
+        required: false
+        type: boolean
+        default: false
+      golden-ref:
+        description: "OCI ref to publish (defaults to the VAST_GOLDEN_REF repository variable)"
+        required: false
+        type: string
+      runner-label:
+        description: "Self-hosted lab runner label that holds the VAST base image"
+        required: false
+        type: string
+        default: "osac-ci"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two builds would clash over the single libvirt domain and golden file.
+  group: vast-golden
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner-label || 'osac-ci' }}
+    timeout-minutes: 360
+    environment: e2e-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report the current golden's dates
+        id: info
+        run: |
+          set +e
+          make -C infra/netris golden-info
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+          set -e
+
+      - name: Decide whether a rebuild is due
+        id: due
+        run: |
+          due=false
+          if [ "${{ inputs.force }}" = "true" ]; then due=true; fi
+          if [ "${{ steps.info.outputs.rc }}" != "0" ]; then due=true; fi
+          if [ ! -f /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2.meta ]; then due=true; fi
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+          echo "Rebuild due: $due"
+
+      - name: Require a publish target
+        if: steps.due.outputs.due == 'true'
+        env:
+          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+        run: |
+          if [ -z "$REF" ]; then
+            echo "::error::Set the VAST_GOLDEN_REF repository variable (e.g. quay.io/<org>/osac-vast-golden:5-4-1-<date>) or pass golden-ref."
+            exit 1
+          fi
+
+      - name: Install oras
+        if: steps.due.outputs.due == 'true'
+        run: |
+          if command -v oras >/dev/null; then oras version; exit 0; fi
+          curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin oras
+          oras version
+
+      - name: Log in to the registry
+        if: steps.due.outputs.due == 'true'
+        env:
+          USER: ${{ secrets.VAST_GOLDEN_REGISTRY_USER }}
+          PASSWORD: ${{ secrets.VAST_GOLDEN_REGISTRY_PASSWORD }}
+          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+        run: |
+          if [ -z "$USER" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Set VAST_GOLDEN_REGISTRY_USER and VAST_GOLDEN_REGISTRY_PASSWORD."
+            exit 1
+          fi
+          echo "$PASSWORD" | oras login "${REF%%/*}" -u "$USER" --password-stdin
+
+      - name: Rebuild and publish the golden image
+        if: steps.due.outputs.due == 'true'
+        env:
+          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+        run: |
+          # Full install (re-activates the one-month license), verify, capture,
+          # then push. ~2.5 h of install plus the capture and the upload.
+          make -C infra/netris build-golden LAB_VAST_GOLDEN_REF="$REF"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### VAST golden image"
+            echo
+            echo "- Rebuild due: \`${{ steps.due.outputs.due }}\`"
+            echo "- Published ref: \`${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}\`"
+            echo "- Current golden:"
+            echo '```'
+            make -C infra/netris golden-info || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

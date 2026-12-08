@@ -79,10 +79,13 @@ on:
         default: ""
 
 concurrency:
-  # PR dispatches for a new commit must cancel an older run for the same PR.
-  # Non-PR scheduled/manual runs keep independent groups.
-  group: e2e-vmaas-netris-full-install-${{ inputs.pr-repository || github.event.pull_request.head.repo.full_name || github.repository }}-${{ inputs.pr-number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ inputs.pr-number != '' || github.event_name == 'pull_request_target' }}
+  # One VMaaS Netris run at a time across the plain and VAST suites: both hold
+  # a metal host for ~2h15m and their nightly slots can overlap. A run-id group
+  # cannot serialize separate runs, so the group is fixed and a queued run waits
+  # instead of cancelling the active one. Superseded PR runs are cancelled by
+  # the e2e relay, not here.
+  group: netris-vmaas-metal-hosts
+  cancel-in-progress: false
 
 jobs:
   e2e-vmaas-netris:

@@ -1,0 +1,86 @@
+---
+# The BMaaS Agentless-Net suite of a pull request, started as its own run by the decision in e2e-pr.yml.
+# The policy maps `bmaas-agentless` to this workflow. Its run name and deepest job id must keep that
+# suite id so osac-ci can track this run and publish the result on the matching check line.
+#
+# What it runs today: the job wiring only -- provision a runner, stage the
+# secrets, run a short smoke check, tear the runner down. The lab deployment
+# and the BMI proof are added on top of this.
+name: E2E BMaaS Agentless-Net PR suite
+run-name: "E2E suite · bmaas-agentless · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: The repository that holds the commit (a fork for a fork pull request), owner/name
+        required: true
+        type: string
+      sha:
+        description: The head commit to test
+        required: true
+        type: string
+      pr-number:
+        description: The pull request number
+        required: true
+        type: string
+      fork-pr-author:
+        description: Ignored (read from the pull request)
+        required: false
+        type: string
+        default: ""
+      fork-pr-author-association:
+        description: Ignored (read from the pull request)
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  # This suite is one run per pull request and commit. The group name says
+  # exactly that: the repository that holds the commit, the pull request, and
+  # the commit itself -- all three from the inputs osac-ci sends when it starts
+  # the suite.
+  #
+  # The commit belongs in the name. Without it, a maintainer pressing "Re-run
+  # all jobs" on an old commit would start a run inside the current head's
+  # group. `cancel-in-progress` would then cancel the head's run, and the old
+  # re-run is refused by `verify` anyway ("the commit is not the head"), so the
+  # head would be left with no result at all. Keeping the commit in the name
+  # gives each commit its own group, so an old re-run can only ever affect
+  # itself.
+  #
+  # Cancelling a superseded run is not this workflow's job: osac-ci does it
+  # when it decides on a new commit, finding the older run by its title (which
+  # carries the commit) and cancelling it.
+  group: e2e-bmaas-agentless-net-full-install-${{ inputs.repo }}-${{ inputs.pr-number }}-${{ inputs.sha }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: osac-project/osac-ci/.github/workflows/suite-inputs.yml@e26fd8d066c1d734fa1ca40bf3b544b8a4a45fde  # v1.3.19
+    with:
+      repo: ${{ inputs.repo }}
+      sha: ${{ inputs.sha }}
+      pr-number: ${{ inputs.pr-number }}
+
+  bmaas-agentless:
+    needs: verify
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-bmaas-agentless-net-full-install.yml
+    with:
+      deploy-suite: bmaas
+      test-infra-repository: ${{ inputs.repo }}
+      test-infra-ref: ${{ inputs.sha }}
+      test-infra-sha: ${{ inputs.sha }}
+      pr-repository: ${{ inputs.repo }}
+      pr-sha: ${{ inputs.sha }}
+      fork-pr-author-association: ${{ needs.verify.outputs.fork-association }}
+      fork-pr-author: ${{ needs.verify.outputs.fork-author }}
+      pr-number: ${{ inputs.pr-number }}

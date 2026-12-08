@@ -1,0 +1,70 @@
+---
+# The data bridge must exist before either domain starts: both the preparation
+# XML and the real XML attach the appliance's second NIC to it.
+- name: List the NetworkManager connection names
+  ansible.builtin.command:
+    argv: [nmcli, -t, -f, NAME, con, show]
+  register: _lab_vast_con_names
+  changed_when: false
+
+- name: Ensure the VAST data bridge exists
+  when: lab_vast_bridge not in _lab_vast_con_names.stdout_lines
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - con
+      - add
+      - type
+      - bridge
+      - ifname
+      - "{{ lab_vast_bridge }}"
+      - con-name
+      - "{{ lab_vast_bridge }}"
+      - ipv4.method
+      - manual
+      - ipv4.addresses
+      - "{{ lab_vast_bridge_ip }}"
+      - bridge.stp
+      - "no"
+      - ipv6.method
+      - disabled
+
+- name: Disable STP on the VAST data bridge
+  ansible.builtin.command:
+    argv: [nmcli, con, mod, "{{ lab_vast_bridge }}", bridge.stp, "no"]
+  changed_when: false
+
+- name: Bring the VAST data bridge up
+  ansible.builtin.command:
+    argv: [nmcli, con, up, "{{ lab_vast_bridge }}"]
+  changed_when: false
+
+- name: Read the firewalld state
+  ansible.builtin.command: systemctl is-active firewalld
+  register: _lab_vast_firewalld
+  changed_when: false
+  failed_when: false
+
+# The data bridge is lab-internal. firewalld's public zone rejects forwarded
+# traffic, and the SNAT side (br-public) is trusted, so the tenant path would be
+# dropped unless this bridge is trusted too.
+# The isolation rules need an active firewall, and the bridge must not be
+# attached to a running appliance, or reachable at all, before they exist.
+- name: Require an active firewall before the data bridge is exposed
+  ansible.builtin.assert:
+    that:
+      - _lab_vast_firewalld.stdout | trim == 'active'
+    fail_msg: >-
+      firewalld is not active on the lab host, so the data-bridge isolation
+      rules cannot be installed (FR5-02: only the tenant SNAT slice and the OCP
+      node may reach the appliance). Start firewalld
+      (systemctl enable --now firewalld) and rerun make deploy-storage.
+
+- name: Trust the VAST data bridge in firewalld
+  when: _lab_vast_firewalld.stdout | trim == 'active'
+  ansible.posix.firewalld:
+    zone: trusted
+    interface: "{{ lab_vast_bridge }}"
+    permanent: true
+    immediate: true
+    state: enabled

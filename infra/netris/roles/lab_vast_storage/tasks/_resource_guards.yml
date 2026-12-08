@@ -1,0 +1,47 @@
+---
+# Run before either appliance boot (prepare.yml's one-time IDE boot and
+# domain.yml's real boot): both request the full memory allocation, so both must
+# respect the host budget and the spare-host rule.
+# VAST needs the recommended 128 GiB profile, and the SNO must not be starved.
+# Refuse to boot below the floor instead of OOM-killing the lab mid-run.
+
+- name: Read the VAST domain state
+  ansible.builtin.command:
+    argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+  register: _lab_vast_domain_state
+  changed_when: false
+  failed_when: false
+
+- name: Read the running VAST domain memory
+  when:
+    - _lab_vast_domain_state.rc == 0
+    - _lab_vast_domain_state.stdout | trim == 'running'
+  ansible.builtin.command:
+    argv: [virsh, dominfo, "{{ lab_vast_domain }}"]
+  register: _lab_vast_dominfo
+  changed_when: false
+
+# Headroom is what the host has once the appliance takes its requested memory.
+# When the domain already runs, its current memory is added back first, so a
+# redeploy does not fail against its own footprint.
+- name: Compute the memory headroom for the VAST appliance
+  ansible.builtin.set_fact:
+    _lab_vast_effective_free_mb: >-
+      {{ (ansible_memory_mb.nocache.free | int)
+         + (0 if _lab_vast_domain_state.stdout | trim != 'running'
+            else ((_lab_vast_dominfo.stdout | regex_findall('Max memory:\s+(\d+)') | first | int) // 1024))
+         - (lab_vast_memory_mib | int) }}
+
+- name: Require enough free memory for the VAST appliance
+  ansible.builtin.assert:
+    that:
+      - _lab_vast_effective_free_mb | int >= lab_vast_min_free_mem_mb | int
+    fail_msg: >-
+      The VAST appliance would leave {{ _lab_vast_effective_free_mb }} MiB free,
+      below the {{ lab_vast_min_free_mem_mb }} MiB floor that keeps the SNO
+      healthy. Stop lab VMs or lower the appliance memory first.
+
+# No per-host rule here: the headroom assertion above already subtracts the
+# appliance's full allocation from what the host has, so it covers every running
+# VM (the SNO, the fabric and any BMaaS worker). A VMaaS lab's h01-h03 hosts are
+# 1 GiB placeholders, and stopping them for the appliance would protect nothing.

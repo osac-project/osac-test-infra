@@ -34,7 +34,7 @@ workflow before they implement the root contract.
 
 | Backend | Implementation and root integration | Entry point |
 |---|---|---|
-| Netris | Implemented and wired to the root orchestration contract | [Netris backend guide](infra/netris/README.md) |
+| Netris | Implemented and wired to the root orchestration contract | [Netris backend guide](infra/netris/README.md); optional VAST storage: [how OSAC uses VAST](infra/netris/vast-storage.md) |
 | Agentless-Net | Implemented CaaS flow; its dedicated workflow calls backend targets directly, and it is not yet wired to root `make e2e` | [Backend Makefile](infra/agentless-net/Makefile), [CaaS workflow](.github/workflows/e2e-caas-agentless-net-full-install.yml) |
 
 ## Deployment and test selection
@@ -88,7 +88,6 @@ validates and runs the selected test target.
 | `destroy-suite` | Ask the backend to safely tear down the selected deployment scenario |
 | `destroy-setup` | Remove host-side setup installed by `setup-infra`, or no-op if none is needed |
 | `destroy-ocp` | Tear down the cluster |
-| `destroy-osac` | Tear down OSAC |
 | `destroy-infra` | Tear down backend infrastructure |
 | `gather-infra` | Collect backend and cluster diagnostics |
 | `gather-suite` | Run `gather-<DEPLOY_SUITE>` |

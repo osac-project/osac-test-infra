@@ -1,4 +1,10 @@
 ---
+# The storage endpoint first: the appliance domain, its br-vast bridge, the UI
+# forward unit and the host firewall/VIP-route state live outside the fabric
+# teardown. Safe to run when nothing is deployed (base and golden stay).
+- name: Destroy the lab storage endpoint
+  ansible.builtin.import_playbook: destroy-storage.yml
+
 - name: Destroy infrastructure
   hosts: all
   gather_facts: false

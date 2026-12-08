@@ -877,10 +877,14 @@ jobs:
         run: |
           RESULTS="[]"
           COUNT=$(echo "${COMPONENTS_JSON}" | jq 'length')
-          # Load onto the cluster node so CRI-O can use it locally. On RHCOS,
+          # Load onto every cluster node so CRI-O can use it locally. On RHCOS,
           # root podman and CRI-O share /var/lib/containers/storage, so
           # 'podman load' via oc debug makes the image available to the kubelet.
-          NODE_NAME=$(oc get nodes -o jsonpath='{.items[0].metadata.name}')
+          NODE_NAMES=$(oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+          if [[ -z "${NODE_NAMES}" ]]; then
+            echo "::error::No cluster nodes found for loading component images" >&2
+            exit 1
+          fi
 
           # Track the resolved SHA per repo so every component from the same
           # repo is built from the exact same commit.  This eliminates two
@@ -974,8 +978,10 @@ jobs:
               cp "${component_dir}"/config/crd/bases/*.yaml "${crds_dir}/"
             fi
 
-            echo "Loading image onto node ${NODE_NAME}..."
-            podman save "${tag}" | oc debug "node/${NODE_NAME}" -t=false -- chroot /host podman load
+            while IFS= read -r node_name; do
+              echo "Loading image onto node ${node_name}..."
+              podman save "${tag}" | oc debug "node/${node_name}" -t=false -- chroot /host podman load
+            done <<< "${NODE_NAMES}"
 
             RESULTS=$(echo "${RESULTS}" | jq -c \
               --arg image "${tag}" --arg key "${image_key}" \
