@@ -58,55 +58,6 @@ on:
         required: false
         type: string
         default: "main"
-      installer-repo:
-        description: "GitHub repo (owner/name) to clone osac-installer from"
-        required: false
-        type: string
-        default: "osac-project/osac"
-      test-infra-repository:
-        description: "Repository to checkout for tests/Containerfile (for cross-repo calls)"
-        required: false
-        type: string
-        default: ""
-      test-infra-ref:
-        description: "Git ref of test infrastructure repository"
-        required: false
-        type: string
-        default: ""
-      component-repo:
-        description: "GitHub repo (owner/name) of a component to build from source. Requires component-ref and component-image-key."
-        required: false
-        type: string
-        default: ""
-      component-ref:
-        description: "Branch or tag name of the component repository to build (must be a named ref, not a SHA)"
-        required: false
-        type: string
-        default: ""
-      component-image-key:
-        description: "Helm value path for the component image (e.g. service.images.service)"
-        required: false
-        type: string
-        default: ""
-      component-containerfile:
-        description: "Path to Containerfile (or execution-environment.yaml for ansible-builder) relative to component repo root"
-        required: false
-        type: string
-        default: "Containerfile"
-      component-build-type:
-        description: "Build method: 'containerfile' (default) or 'ansible-builder'"
-        required: false
-        type: string
-        default: "containerfile"
-      osac-cli-version:
-        description: "OSAC CLI version for the test image (e.g. 0.0.73). Defaults to latest GitHub release."
-        required: false
-        type: string
-        default: ""
-    outputs:
-      result:
-        description: "Test result: PASSED or FAILED"
-        value: ${{ jobs.e2e.outputs.result }}
 
 jobs:
   e2e:
@@ -114,8 +65,6 @@ jobs:
     environment: e2e-test
     permissions:
       contents: read
-    outputs:
-      result: ${{ steps.test.outcome == 'success' && steps.gather.outcome == 'success' && steps.teardown.outcome == 'success' && 'PASSED' || 'FAILED' }}
 
     env:
       FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
@@ -124,8 +73,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          repository: ${{ inputs.test-infra-repository || github.repository }}
-          ref: ${{ inputs.test-infra-ref || '' }}
           persist-credentials: false
 
       - name: Overlay E2E tests from OSAC
@@ -152,9 +99,6 @@ jobs:
         with:
           test-suite: ${{ inputs.test-suite || 'e2e' }}
           run-id: ${{ github.run_id }}
-          component-repo: ${{ inputs.component-repo }}
-          component-ref: ${{ inputs.component-ref }}
-          component-image-key: ${{ inputs.component-image-key }}
 
       - name: Check Assisted flavor runner helper
         env:
@@ -262,90 +206,10 @@ jobs:
           fi
           chmod 600 "$RUNNER_TEMP/kubeconfig"
 
-      - name: Fetch component source
-        if: inputs.component-repo != ''
-        env:
-          COMPONENT_REPO: ${{ inputs.component-repo }}
-          COMPONENT_REF: ${{ inputs.component-ref }}
-        run: |
-          [[ "${COMPONENT_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || exit 2
-          echo "Cloning ${COMPONENT_REPO}@${COMPONENT_REF}..."
-          git clone --depth 1 --branch "${COMPONENT_REF}" \
-            "https://github.com/${COMPONENT_REPO}.git" "$RUNNER_TEMP/component-src"
-
-      - name: Scan component source before building its image
-        if: inputs.component-repo != ''
-        run: bash scripts/scan-assisted-source.sh "$RUNNER_TEMP/component-src"
-
-      - name: Build and load component image
-        if: inputs.component-repo != ''
-        env:
-          KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          COMPONENT_REPO: ${{ inputs.component-repo }}
-          COMPONENT_REF: ${{ inputs.component-ref }}
-          COMPONENT_FILE: ${{ inputs.component-containerfile }}
-          COMPONENT_IMAGE_KEY: ${{ inputs.component-image-key }}
-          COMPONENT_BUILD_TYPE: ${{ inputs.component-build-type }}
-        run: |
-          COMPONENT_TAG="localhost/component-pr:${GITHUB_RUN_ID}"
-
-          # --- Build component image ---
-          SRC="$RUNNER_TEMP/component-src"
-          if [[ "${COMPONENT_BUILD_TYPE}" == "ansible-builder" ]]; then
-            echo "Generating build context with ansible-builder from ${COMPONENT_FILE}..."
-            python3 -m pip install --quiet ansible-builder
-            ansible-builder create --file "${SRC}/${COMPONENT_FILE}" --context "${SRC}/context"
-            podman build -t "${COMPONENT_TAG}" -f "${SRC}/context/Containerfile" "${SRC}/context"
-          else
-            echo "Building image from ${COMPONENT_FILE}..."
-            podman build -t "${COMPONENT_TAG}" -f "${SRC}/${COMPONENT_FILE}" "${SRC}"
-          fi
-          echo "COMPONENT_IMAGE=${COMPONENT_TAG}" >> "$GITHUB_ENV"
-
-          # Test with the CLI from the fulfillment-service image under test,
-          # including when the image was built from the OSAC monorepo.
-          if [[ "${COMPONENT_IMAGE_KEY}" == service.images.service ||
-                "${COMPONENT_IMAGE_KEY}" == service.images.service.repository ]]; then
-            cli_container=$(podman create "${COMPONENT_TAG}")
-            trap 'podman rm -f "${cli_container}" >/dev/null 2>&1 || true' EXIT
-            podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
-            podman rm "${cli_container}" >/dev/null
-            trap - EXIT
-            chmod +x "$RUNNER_TEMP/osac-cli-bin"
-            echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
-          fi
-
-          # Load the image onto every cluster node so CRI-O can use it locally.
-          # On RHCOS, root podman and CRI-O share /var/lib/containers/storage,
-          # so 'podman load' via oc debug makes the image available to the kubelet.
-          mapfile -t NODE_NAMES < <(oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
-          (( ${#NODE_NAMES[@]} > 0 )) || { echo "No cluster nodes found" >&2; exit 1; }
-          for NODE_NAME in "${NODE_NAMES[@]}"; do
-            echo "Loading image onto node ${NODE_NAME}..."
-            podman save "${COMPONENT_TAG}" | \
-              oc debug "node/${NODE_NAME}" -t=false -- \
-                chroot /host podman load
-          done
-
-          # Pass component metadata for downstream steps
-          echo "COMPONENT_REPO_NAME=${COMPONENT_REPO}" >> "$GITHUB_ENV"
-          echo "COMPONENT_REF_NAME=${COMPONENT_REF}" >> "$GITHUB_ENV"
-          echo "COMPONENT_SHA=$(git -C "${SRC}" rev-parse HEAD)" >> "$GITHUB_ENV"
-
-          rm -rf "$RUNNER_TEMP/component-src"
-
       - name: Build test image
         env:
           E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
-          OSAC_VERSION: ${{ inputs.osac-cli-version }}
-        run: |
-          BUILD_ARGS="--build-arg OSAC_VERSION=${OSAC_VERSION}"
-          if [[ -n "${OSAC_CLI_BIN:-}" ]] && [[ -f "${OSAC_CLI_BIN}" ]]; then
-            cp "${OSAC_CLI_BIN}" ./osac-cli-bin
-            BUILD_ARGS="--build-arg OSAC_CLI_BIN=osac-cli-bin"
-          fi
-          podman build --no-cache ${BUILD_ARGS} -t "${E2E_IMAGE}" -f Containerfile .
-          rm -f ./osac-cli-bin
+        run: podman build --no-cache -t "${E2E_IMAGE}" -f Containerfile .
 
       - name: Check space for Assisted OSAC install
         env:
@@ -438,7 +302,6 @@ jobs:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           OSAC_NAMESPACE: ${{ inputs.namespace }}
           INSTALLER_REF: ${{ inputs.installer-ref }}
-          INSTALLER_REPO: ${{ inputs.installer-repo }}
           TEST_REF: ${{ inputs.test-ref }}
         run: |
           TOOLS_BIN="${RUNNER_TEMP}/bin"
@@ -454,18 +317,13 @@ jobs:
             echo "Invalid OSAC namespace" >&2
             exit 2
           }
-          [[ "${INSTALLER_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
-            echo "Invalid installer repository" >&2
-            exit 2
-          }
-          if [[ "$INSTALLER_REPO" == osac-project/osac &&
-                "$INSTALLER_REF" == "$TEST_REF" && -n "${OSAC_TEST_SHA:-}" ]]; then
+          if [[ "$INSTALLER_REF" == "$TEST_REF" && -n "${OSAC_TEST_SHA:-}" ]]; then
             INSTALLER_REF="$OSAC_TEST_SHA"
           fi
           INSTALLER_CLONE="$RUNNER_TEMP/osac-installer-clone"
           git init "$INSTALLER_CLONE"
           git -C "$INSTALLER_CLONE" fetch --depth 1 \
-            "https://github.com/${INSTALLER_REPO}.git" "$INSTALLER_REF"
+            https://github.com/osac-project/osac.git "$INSTALLER_REF"
           git -C "$INSTALLER_CLONE" checkout FETCH_HEAD
           echo "Installer source: $(git -C "$INSTALLER_CLONE" rev-parse HEAD)"
           bash "$GITHUB_WORKSPACE/scripts/scan-assisted-source.sh" "$INSTALLER_CLONE"
@@ -486,40 +344,11 @@ jobs:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           AAP_LICENSE_FILE: ${{ runner.temp }}/aap-license.zip
           OSAC_NAMESPACE: ${{ inputs.namespace }}
-          COMPONENT_IMAGE_KEY: ${{ inputs.component-image-key }}
         run: |
           cd "$INSTALLER_DIR"
-          SET_ARGS=()
-          if [[ -n "${COMPONENT_IMAGE:-}" ]]; then
-            [[ "${COMPONENT_IMAGE_KEY}" =~ ^[A-Za-z][A-Za-z0-9._-]*$ ]] || {
-              echo "Invalid component image key" >&2
-              exit 2
-            }
-            # The current chart models fulfillment-service as repository/tag;
-            # accept the legacy scalar key as an alias for that image.
-            if [[ "${COMPONENT_IMAGE_KEY}" == service.images.service ]]; then
-              COMPONENT_IMAGE_KEY=service.images.service.repository
-            fi
-            if [[ "${COMPONENT_IMAGE_KEY}" == *.repository ]]; then
-              IMAGE_REPOSITORY="${COMPONENT_IMAGE%:*}"
-              IMAGE_TAG="${COMPONENT_IMAGE##*:}"
-              IMAGE_PREFIX="${COMPONENT_IMAGE_KEY%.repository}"
-              SET_ARGS+=(--set-string "${COMPONENT_IMAGE_KEY}=${IMAGE_REPOSITORY}")
-              SET_ARGS+=(--set-string "${IMAGE_PREFIX}.tag=${IMAGE_TAG}")
-              SET_ARGS+=(--set-string "${IMAGE_PREFIX}.pullPolicy=IfNotPresent")
-            else
-              SET_ARGS+=(--set-string "${COMPONENT_IMAGE_KEY}=${COMPONENT_IMAGE}")
-            fi
-            if [[ "${COMPONENT_IMAGE_KEY}" == aap.bootstrap.image ]]; then
-              SET_ARGS+=(--set-string "aap.configAsCode.projectGitUri=https://github.com/${COMPONENT_REPO_NAME}")
-              SET_ARGS+=(--set-string "aap.configAsCode.projectGitBranch=${COMPONENT_SHA}")
-            elif [[ "${COMPONENT_IMAGE_KEY}" == aap.configAsCode.eeImage ]]; then
-              SET_ARGS+=(--set-string "aap.configAsCode.eeImagePull=missing")
-            fi
-          fi
           make install-osac AAP_LICENSE_FILE="$AAP_LICENSE_FILE" \
             PLATFORM=openshift PROFILE=vmaas-ci NS="${OSAC_NAMESPACE}" \
-            EXTRA_HELM_ARGS="${SET_ARGS[*]}"
+            EXTRA_HELM_ARGS=""
           for tenant in "${OSAC_NAMESPACE}" shared; do
             oc apply -f - <<EOF
           apiVersion: osac.openshift.io/v1alpha1
@@ -670,7 +499,5 @@ jobs:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
           FLAVOR_NAME: ${{ inputs.flavor-name }}
           DELETE_LOCAL_FLAVOR: "false"
-          CLONE_BOOTED: ${{ steps.boot.outcome == 'success' }}
-          # COMPONENT_IMAGE is set by the build step via GITHUB_ENV;
-          # it will be empty if no component was built.
+          CLONE_BOOT_ATTEMPTED: ${{ steps.boot.outcome == 'success' || steps.boot.outcome == 'failure' }}
         run: bash .github/scripts/teardown-assisted.sh

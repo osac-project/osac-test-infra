@@ -95,3 +95,7 @@ paths:
       # actionlint v1.7.12 predates concurrency.queue, supported by GitHub
       # Actions since 2026-05-07. Drop this when actionlint's schema catches up.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/e2e-assisted-cluster-flavor.yml:
+    ignore:
+      # Match the existing CI Large queue until actionlint supports this key.
+      - 'unexpected key "queue" for "concurrency" section'

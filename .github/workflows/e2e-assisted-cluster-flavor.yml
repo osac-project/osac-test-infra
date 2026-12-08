@@ -38,8 +38,9 @@ on:
         default: main
 
 concurrency:
-  group: osac-ci-assisted-cluster-flavor
+  group: e2e-ci-large
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build-and-test:

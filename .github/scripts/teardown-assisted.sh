@@ -63,17 +63,11 @@ if [[ "${DELETE_LOCAL_FLAVOR:-false}" == "true" ]]; then
     "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" 2>&1 || true
 fi
 
-# --- Clean up component image on runner ---
-# Node-side cleanup is unnecessary: the clone is destroyed above.
-if [[ -n "${COMPONENT_IMAGE:-}" ]]; then
-  podman rmi "${COMPONENT_IMAGE}" 2>/dev/null || true
-fi
-
 if [[ "${auth_cleaned}" != true ]]; then
   echo "ERROR: Job-scoped registry auth was not removed from the runner." >&2
   exit 1
 fi
-if [[ "${CLONE_BOOTED:-false}" == true && "${clone_destroyed}" != true ]]; then
-  echo "ERROR: Booted clone '${CLONE_NAME}' remains on the runner." >&2
+if [[ "${CLONE_BOOT_ATTEMPTED:-false}" == true && "${clone_destroyed}" != true ]]; then
+  echo "ERROR: Clone '${CLONE_NAME}' may remain on the runner." >&2
   exit 1
 fi
