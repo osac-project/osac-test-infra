@@ -353,3 +353,84 @@ def test_a_failed_replacement_keeps_the_previous_relay_pair(tmp_path, tool, fail
 
     assert run() == 0
     assert deployed() == second
+
+
+def test_a_failed_restore_is_reported_apart_and_keeps_the_previous_pair(tmp_path):
+    """With neither the new nor the previous pair in place, Caddy must not be
+    restarted: the function says so with its own status, keeps the saved pair,
+    and the next run puts it back before doing anything else."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+    saved = installed.with_name("relay-tls.old")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    # Every move onto the live directory fails: the swap and the restore.
+    (fake / "mv").write_text(
+        "#!/usr/bin/env bash\n"
+        '[[ "${@: -1}" == */relay-tls ]] && exit 1\n'
+        f'exec {shutil.which("mv")} "$@"\n'
+    )
+    (fake / "mv").chmod(0o755)
+
+    def run(path=os.environ["PATH"]):
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path), "PATH": path},
+        ).returncode
+
+    first = make_pair(tmp_path / "first")
+    for name, content in zip(("grafana.crt", "grafana.key"), first, strict=True):
+        (certs / name).write_text(content)
+    assert run() == 0
+
+    assert run(f"{fake}:{os.environ['PATH']}") == 2
+    assert ((saved / "relay.crt").read_text(), (saved / "relay.key").read_text()) == first
+
+    # Even a run that rejects its input puts the saved pair back first.
+    (certs / "grafana.key").write_text("not a key")
+    assert run() == 1
+    assert ((installed / "relay.crt").read_text(), (installed / "relay.key").read_text()) == first
+    assert not saved.exists()
+
+
+@pytest.mark.parametrize(
+    ("relay_status", "succeeds"),
+    [(1, True), (2, False)],
+    ids=["rejected-pair-deploy-goes-on", "failed-restore-stops-the-deploy"],
+)
+def test_deploy_caddyfile_stops_only_when_no_relay_pair_is_left(tmp_path, relay_status, succeeds):
+    function = re.search(r"(?ms)^deploy_caddyfile\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "deploy_caddyfile must stay a top-level function"
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    (repo / "config" / "caddy").mkdir(parents=True)
+    (repo / "config" / "caddy" / "Caddyfile").write_text("new CI_OBSERVE_OTLP_HASH\n")
+    live = home / "config" / "caddy" / "Caddyfile"
+    live.parent.mkdir(parents=True)
+    live.write_text("deployed\n")
+    restarted = tmp_path / "restarted"
+
+    # As in the script: "set -e", a plain call, then the restart.
+    probe = (
+        "set -euo pipefail\n"
+        "info() { :; }\ncurl() { return 0; }\n"
+        f"install_relay_certificate() {{ return {relay_status}; }}\n"
+        f"{function.group(0)}\ndeploy_caddyfile\ntouch {restarted}\n"
+    )
+    done = subprocess.run(
+        ["bash", "-c", probe],
+        env={
+            **os.environ,
+            "MONITORING_REPO_DIR": str(repo),
+            "MONITORING_HOME": str(home),
+            "CI_OBSERVE_OTLP_HASH": "$2a$14$" + "a" * 53,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert (done.returncode == 0) is succeeds, done.stdout + done.stderr
+    assert restarted.exists() is succeeds
+    assert live.read_text() == "deployed\n"

@@ -342,9 +342,16 @@ start_mcp_if_configured() {
 # The Caddyfile's VPN-only MCP listener loads Grafana's relay certificate from
 # Caddy's data volume. Caddy refuses a whole config whose certificate is
 # missing, which would take the OTLP ingest down with it.
+# Returns 1 when the pair is not replaced and the deployed one is as it was, and
+# 2 when no pair is deployed and the previous one could not be put back.
 install_relay_certificate() {
     local certs="${MONITORING_HOME}/certs"
     local target="${MONITORING_HOME}/data/caddy/relay-tls"
+    local staged="${target}.new" previous="${target}.old"
+    # A saved pair with nothing deployed is an earlier failed restore.
+    if [[ ! -d "${target}" && -d "${previous}" ]]; then
+        mv "${previous}" "${target}" || return 2
+    fi
     [[ -r "${certs}/grafana.crt" && -r "${certs}/grafana.key" ]] || return 1
     # Readable is not enough: a damaged or mismatched pair is refused too.
     local cert_public key_public
@@ -354,7 +361,6 @@ install_relay_certificate() {
     # The deployed Caddyfile may already load this pair, so replace it as a
     # whole: stage both files, then swap the directory. Each step is checked
     # because the caller tests this function, which suspends "set -e" here.
-    local staged="${target}.new" previous="${target}.old"
     rm -rf "${staged}" "${previous}" || return 1
     if ! { install -d -m 700 "${staged}" &&
         install -m 644 "${certs}/grafana.crt" "${staged}/relay.crt" &&
@@ -366,8 +372,10 @@ install_relay_certificate() {
         mv "${target}" "${previous}" || return 1
     fi
     if ! mv "${staged}" "${target}"; then
-        [[ -d "${previous}" ]] && mv "${previous}" "${target}"
         rm -rf "${staged}"
+        if [[ -d "${previous}" ]]; then
+            mv "${previous}" "${target}" || return 2
+        fi
         return 1
     fi
     rm -rf "${previous}"
@@ -421,7 +429,14 @@ deploy_caddyfile() {
         OTEL_ROUTER_UNHEALTHY=1
     fi
 
-    if ! install_relay_certificate; then
+    local relay_status=0
+    install_relay_certificate || relay_status=$?
+    if (( relay_status == 2 )); then
+        echo "  ERROR: the previous relay certificate pair could not be restored; it is in" \
+             "${MONITORING_HOME}/data/caddy/relay-tls.old. Stopping before Caddy restarts." >&2
+        return 1
+    fi
+    if (( relay_status != 0 )); then
         echo "  WARNING: no usable relay certificate pair at ${MONITORING_HOME}/certs/grafana.{crt,key} --" \
              "leaving the deployed Caddyfile untouched."
         return 0
