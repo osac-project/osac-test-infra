@@ -342,16 +342,21 @@ start_mcp_if_configured() {
 # The Caddyfile's VPN-only MCP listener loads Grafana's relay certificate from
 # Caddy's data volume. Caddy refuses a whole config whose certificate is
 # missing, which would take the OTLP ingest down with it.
+# A saved pair with nothing deployed is an earlier failed restore: put it back.
+# Fails only when that cannot be done.
+restore_relay_certificate() {
+    local target="${MONITORING_HOME}/data/caddy/relay-tls"
+    [[ ! -d "${target}" && -d "${target}.old" ]] || return 0
+    mv "${target}.old" "${target}"
+}
+
 # Returns 1 when the pair is not replaced and the deployed one is as it was, and
-# 2 when no pair is deployed and the previous one could not be put back.
+# 2 when no pair is deployed and the previous one could not be put back. Run
+# restore_relay_certificate first: this removes a saved pair.
 install_relay_certificate() {
     local certs="${MONITORING_HOME}/certs"
     local target="${MONITORING_HOME}/data/caddy/relay-tls"
     local staged="${target}.new" previous="${target}.old"
-    # A saved pair with nothing deployed is an earlier failed restore.
-    if [[ ! -d "${target}" && -d "${previous}" ]]; then
-        mv "${previous}" "${target}" || return 2
-    fi
     [[ -r "${certs}/grafana.crt" && -r "${certs}/grafana.key" ]] || return 1
     # Readable is not enough: a damaged or mismatched pair is refused too.
     local cert_public key_public
@@ -385,6 +390,13 @@ deploy_caddyfile() {
     local repo_caddyfile="${MONITORING_REPO_DIR}/config/caddy/Caddyfile"
     local live_caddyfile="${MONITORING_HOME}/config/caddy/Caddyfile"
     local secret_file="${MONITORING_HOME}/secrets/ci-observe-otlp-hash"
+
+    # Before any early return below: the deploy goes on to restart Caddy.
+    if ! restore_relay_certificate; then
+        echo "  ERROR: the saved relay certificate pair could not be restored; it is in" \
+             "${MONITORING_HOME}/data/caddy/relay-tls.old. Stopping before Caddy restarts." >&2
+        return 1
+    fi
 
     local hash=""
     if [[ -n "${CI_OBSERVE_OTLP_HASH:-}" ]]; then

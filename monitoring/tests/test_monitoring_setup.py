@@ -357,8 +357,8 @@ def test_a_failed_replacement_keeps_the_previous_relay_pair(tmp_path, tool, fail
 
 def test_a_failed_restore_is_reported_apart_and_keeps_the_previous_pair(tmp_path):
     """With neither the new nor the previous pair in place, Caddy must not be
-    restarted: the function says so with its own status, keeps the saved pair,
-    and the next run puts it back before doing anything else."""
+    restarted: the function says so with its own status and keeps the saved
+    pair."""
     function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
     assert function, "install_relay_certificate must stay a top-level function"
     certs = tmp_path / "certs"
@@ -389,11 +389,39 @@ def test_a_failed_restore_is_reported_apart_and_keeps_the_previous_pair(tmp_path
     assert run(f"{fake}:{os.environ['PATH']}") == 2
     assert ((saved / "relay.crt").read_text(), (saved / "relay.key").read_text()) == first
 
-    # Even a run that rejects its input puts the saved pair back first.
-    (certs / "grafana.key").write_text("not a key")
-    assert run() == 1
-    assert ((installed / "relay.crt").read_text(), (installed / "relay.key").read_text()) == first
-    assert not saved.exists()
+
+def run_deploy_caddyfile(tmp_path, stubs: str, otlp_hash: str, path: str | None = None, script: str | None = None):
+    """deploy_caddyfile as the script runs it: "set -e", a plain call, then
+    the restart, which leaves a marker."""
+    script = script or SCRIPT.read_text()
+    functions = []
+    for name in ("restore_relay_certificate", "deploy_caddyfile"):
+        found = re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", script)
+        assert found, f"{name} must stay a top-level function"
+        functions.append(found.group(0))
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    (repo / "config" / "caddy").mkdir(parents=True)
+    (repo / "config" / "caddy" / "Caddyfile").write_text("new CI_OBSERVE_OTLP_HASH\n")
+    live = home / "config" / "caddy" / "Caddyfile"
+    live.parent.mkdir(parents=True)
+    live.write_text("deployed\n")
+    restarted = tmp_path / "restarted"
+    probe = "set -euo pipefail\ninfo() { :; }\ncurl() { return 0; }\n" + stubs
+    probe += "\n".join(functions) + f"\ndeploy_caddyfile\ntouch {restarted}\n"
+    done = subprocess.run(
+        ["bash", "-c", probe],
+        env={
+            **os.environ,
+            "MONITORING_REPO_DIR": str(repo),
+            "MONITORING_HOME": str(home),
+            "CI_OBSERVE_OTLP_HASH": otlp_hash,
+            "PATH": path or os.environ["PATH"],
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert live.read_text() == "deployed\n"
+    return done, restarted.exists()
 
 
 @pytest.mark.parametrize(
@@ -402,35 +430,40 @@ def test_a_failed_restore_is_reported_apart_and_keeps_the_previous_pair(tmp_path
     ids=["rejected-pair-deploy-goes-on", "failed-restore-stops-the-deploy"],
 )
 def test_deploy_caddyfile_stops_only_when_no_relay_pair_is_left(tmp_path, relay_status, succeeds):
-    function = re.search(r"(?ms)^deploy_caddyfile\(\) \{.*?^\}", SCRIPT.read_text())
-    assert function, "deploy_caddyfile must stay a top-level function"
-    repo, home = tmp_path / "repo", tmp_path / "home"
-    (repo / "config" / "caddy").mkdir(parents=True)
-    (repo / "config" / "caddy" / "Caddyfile").write_text("new CI_OBSERVE_OTLP_HASH\n")
-    live = home / "config" / "caddy" / "Caddyfile"
-    live.parent.mkdir(parents=True)
-    live.write_text("deployed\n")
-    restarted = tmp_path / "restarted"
+    # The hash format is not under test here: accept a plain placeholder so
+    # that the run reaches the relay certificate step.
+    accepting, replaced = re.subn(
+        r'(\[\[ "\$\{hash\}" =~ )\S+( \]\])', r"\1^placeholder$\2", SCRIPT.read_text()
+    )
+    assert replaced == 1, "the hash format check moved"
 
-    # As in the script: "set -e", a plain call, then the restart.
-    probe = (
-        "set -euo pipefail\n"
-        "info() { :; }\ncurl() { return 0; }\n"
-        f"install_relay_certificate() {{ return {relay_status}; }}\n"
-        f"{function.group(0)}\ndeploy_caddyfile\ntouch {restarted}\n"
-    )
-    done = subprocess.run(
-        ["bash", "-c", probe],
-        env={
-            **os.environ,
-            "MONITORING_REPO_DIR": str(repo),
-            "MONITORING_HOME": str(home),
-            "CI_OBSERVE_OTLP_HASH": "$2a$14$" + "a" * 53,
-        },
-        capture_output=True,
-        text=True,
-    )
+    stub = f"install_relay_certificate() {{ return {relay_status}; }}\n"
+    done, restarted = run_deploy_caddyfile(tmp_path, stub, "placeholder", script=accepting)
 
     assert (done.returncode == 0) is succeeds, done.stdout + done.stderr
-    assert restarted.exists() is succeeds
-    assert live.read_text() == "deployed\n"
+    assert restarted is succeeds
+
+
+@pytest.mark.parametrize("otlp_hash", ["", "placeholder"], ids=["no-hash", "invalid-hash"])
+@pytest.mark.parametrize("restore_works", [True, False], ids=["restored", "restore-fails"])
+def test_a_saved_relay_pair_is_restored_even_when_nothing_is_rendered(tmp_path, otlp_hash, restore_works):
+    """Without a usable hash the Caddyfile is left alone, but Caddy is still
+    restarted, so a pair saved by an earlier failed restore must be back."""
+    caddy_data = tmp_path / "home" / "data" / "caddy"
+    saved = caddy_data / "relay-tls.old"
+    saved.mkdir(parents=True)
+    (saved / "relay.crt").write_text("saved")
+    path = None
+    if not restore_works:
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "mv").write_text("#!/usr/bin/env bash\nexit 1\n")
+        (fake / "mv").chmod(0o755)
+        path = f"{fake}:{os.environ['PATH']}"
+
+    done, restarted = run_deploy_caddyfile(tmp_path, "", otlp_hash, path)
+
+    assert (done.returncode == 0) is restore_works, done.stdout + done.stderr
+    assert restarted is restore_works
+    kept = caddy_data / ("relay-tls" if restore_works else "relay-tls.old")
+    assert (kept / "relay.crt").read_text() == "saved"
