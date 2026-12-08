@@ -221,6 +221,14 @@ class AuthorizeForkPr(unittest.TestCase):
         self.assertTrue(last.startswith("DELETE https://api.github.com/installation/token"), last)
         self.assertIn("Bearer members-token", last)
 
+    def test_the_apps_token_is_asked_to_read_members_and_nothing_else(self) -> None:
+        """Without the narrowing GitHub gives a token every permission the installation holds."""
+        done = run(author="member", head_owner="member", members=("member",))
+        asks = [c for c in done.curl_calls if "/access_tokens" in c]  # type: ignore[attr-defined]
+        self.assertEqual(len(asks), 1, done.curl_calls)  # type: ignore[attr-defined]
+        body = asks[0].split(" -d ", 1)[1].rsplit(" ", 1)[0]
+        self.assertEqual(json.loads(body), {"permissions": {"members": "read"}})
+
     def test_the_token_is_also_revoked_when_the_pull_request_is_blocked(self) -> None:
         """A refusal exits through the same revocation."""
         done = run(author="somebody", head_owner="somebody")
