@@ -125,13 +125,17 @@ delete_hub_namespace() {
   command -v kubectl >/dev/null 2>&1 || return 0
   local hub_kubeconfig=/root/.kube/config
   [[ -s "${hub_kubeconfig}" ]] || return 0
-  local context
+  local context failed=0
   while IFS= read -r context; do
     [[ "${context}" == kind-* ]] || continue
     if KUBECONFIG="${hub_kubeconfig}" kubectl --context "${context}" get namespace "${ATI_NAMESPACE}" >/dev/null 2>&1; then
-      KUBECONFIG="${hub_kubeconfig}" kubectl --context "${context}" delete namespace "${ATI_NAMESPACE}" --wait=true --timeout=5m || true
+      if ! KUBECONFIG="${hub_kubeconfig}" kubectl --context "${context}" delete namespace "${ATI_NAMESPACE}" --wait=true --timeout=5m; then
+        echo "::error::Could not delete the Assisted hub namespace in context '${context}'."
+        failed=1
+      fi
     fi
   done < <(KUBECONFIG="${hub_kubeconfig}" kubectl config get-contexts -o name 2>/dev/null || true)
+  return "${failed}"
 }
 
 update_source_host_alias() {
@@ -173,7 +177,10 @@ cleanup_source_cluster() {
   local domain pool network volume resource_type resource_name remaining
   local -a list_command
   trap - EXIT INT TERM
-  rm -f -- "${RUN_WORKDIR}/pull-secret.json" || true
+  if ! rm -f -- "${RUN_WORKDIR}/pull-secret.json"; then
+    echo "::error::Could not remove the Assisted source pull-secret copy."
+    cleanup_failed=1
+  fi
   if ! update_source_host_alias remove; then
     echo "::error::Could not remove the Assisted source host alias."
     cleanup_failed=1
@@ -201,10 +208,15 @@ cleanup_source_cluster() {
       virsh -c qemu:///system pool-undefine "${pool}" >/dev/null 2>&1 || true
     done < <(virsh -c qemu:///system pool-list --all --name)
     local storage_dir="/var/lib/libvirt/images/${DOMAIN_PREFIX}"
-    if [[ -d "${storage_dir}" && ! -L "${storage_dir}" &&
-          "$(stat -c '%u' "${storage_dir}")" == 0 ]]; then
-      if ! rm -rf -- "${storage_dir}"; then
-        echo "::error::Could not remove Assisted source storage '${storage_dir}'."
+    if [[ -e "${storage_dir}" || -L "${storage_dir}" ]]; then
+      if [[ -d "${storage_dir}" && ! -L "${storage_dir}" &&
+            "$(stat -c '%u' "${storage_dir}")" == 0 ]]; then
+        if ! rm -rf -- "${storage_dir}"; then
+          echo "::error::Could not remove Assisted source storage '${storage_dir}'."
+          cleanup_failed=1
+        fi
+      else
+        echo "::error::Assisted source storage '${storage_dir}' has an unexpected type or owner."
         cleanup_failed=1
       fi
     fi
@@ -216,15 +228,18 @@ cleanup_source_cluster() {
       virsh -c qemu:///system net-undefine "${network}" >/dev/null 2>&1 || true
     done < <(virsh -c qemu:///system net-list --all --name)
     if [[ "${source_iso}" == /tmp/test_images/test-infra-infra-env-*-installer-image.iso &&
-          -f "${source_iso}" && ! -L "${source_iso}" ]]; then
-      if ! rm -f -- "${source_iso}"; then
-        echo "::error::Could not remove the Assisted source installer ISO."
+          ( -e "${source_iso}" || -L "${source_iso}" ) ]]; then
+      if [[ -f "${source_iso}" && ! -L "${source_iso}" ]]; then
+        if ! rm -f -- "${source_iso}"; then
+          echo "::error::Could not remove the Assisted source installer ISO."
+          cleanup_failed=1
+        fi
+      else
+        echo "::error::Assisted source installer ISO has an unexpected type."
         cleanup_failed=1
       fi
     fi
-    delete_hub_namespace
-    if ! rm -rf -- "${ATI_DIR}"; then
-      echo "::error::Could not remove the Assisted Test Infra work directory."
+    if ! delete_hub_namespace; then
       cleanup_failed=1
     fi
   fi
@@ -251,6 +266,12 @@ cleanup_source_cluster() {
       cleanup_failed=1
     done <<< "${remaining}"
   done
+  if [[ "${cleanup_failed}" -eq 0 && -d "${ATI_DIR}" ]]; then
+    if ! rm -rf -- "${ATI_DIR}"; then
+      echo "::error::Could not remove the Assisted Test Infra work directory."
+      cleanup_failed=1
+    fi
+  fi
   if [[ "${cleanup_failed}" -ne 0 && "${status}" -eq 0 ]]; then
     status=1
   fi
