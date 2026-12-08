@@ -391,8 +391,8 @@ jobs:
       contents: read  # checkout only, no push
       # The tracking issue lives in this repo, so issues:write is enough at
       # the job-permissions level for that part. Cross-repo run listing and
-      # log fetch/delete use the Actions-scoped audit PAT from Vault instead
-      # (see scan job above), not this job's own token.
+      # log fetch/delete use the Actions-only app token the discover and scan
+      # jobs mint, not this job's own token.
       issues: write  # create/update the credential-leak tracking issue
     steps:
       - name: Checkout repository
