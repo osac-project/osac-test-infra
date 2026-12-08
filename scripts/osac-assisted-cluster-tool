@@ -41,17 +41,25 @@ clone_bridge_names() {
 }
 
 remove_clone_bridges() {
-  local bridge bridges
+  local bridge bridges target
+  if [[ "$2" == sno ]]; then
+    target="br-${1:0:8}"
+  else
+    target="br-$(printf '%s' "$1" | sha256sum | cut -c1-8)"
+  fi
   bridges=$(clone_bridge_names "$1") || fail "Could not list host bridges after clone destruction."
   while IFS= read -r bridge; do
-    [[ -n "${bridge}" ]] || continue
+    [[ "${bridge}" == "${target}" ]] || continue
     ip link set "${bridge}" down || fail "Could not stop orphaned clone bridge '${bridge}'."
     ip link delete "${bridge}" || fail "Could not remove orphaned clone bridge '${bridge}'."
   done <<< "${bridges}"
 }
 
 require_no_clone_resources() {
-  local clone="$1" domains networks bridges name
+  local clone="$1" domains networks bridges name data_root overlay state_has_clone
+  state_has_clone=$(jq -r --arg clone "${clone}" '.clones | has($clone)' /root/.config/cluster-tool/state.json) ||
+    fail "Could not verify cluster-tool clone state."
+  [[ "${state_has_clone}" == false ]] || fail "Clone '${clone}' remains in cluster-tool state after destruction."
   domains=$(virsh -c qemu:///system list --all --name) || fail "Could not verify clone domains."
   networks=$(virsh -c qemu:///system net-list --all --name) || fail "Could not verify clone networks."
   bridges=$(clone_bridge_names "${clone}") || fail "Could not verify clone bridges."
@@ -69,6 +77,14 @@ require_no_clone_resources() {
     fi
   done
   [[ -z "${bridges}" ]] || fail "A clone bridge remains after destruction."
+  data_root=$(sed -n 's/^CLUSTER_TOOL_DATA=//p' /root/.config/cluster-tool/config)
+  [[ "${data_root}" == /* && "${data_root}" != *$'\n'* && -d "${data_root}/overlays" ]] ||
+    fail "Could not inspect cluster-tool overlays."
+  for overlay in "${data_root}/overlays/${clone}-"*.qcow2; do
+    [[ ! -e "${overlay}" ]] || fail "Clone overlay '${overlay}' remains after destruction."
+  done
+  [[ ! -e "/var/lib/libvirt/images/${clone}" && ! -L "/var/lib/libvirt/images/${clone}" ]] ||
+    fail "Compact clone storage remains after destruction."
 }
 
 case "${1:-}" in
@@ -88,8 +104,9 @@ case "${1:-}" in
     fi
     [[ "${flavor}" =~ ^osac-(sno|mno)-[1-9][0-9]*-[1-9][0-9]*$ ]] ||
       fail "Refusing to destroy a clone not created by the Assisted workflow."
+    topology="${BASH_REMATCH[1]}"
     /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
-    remove_clone_bridges "$2"
+    remove_clone_bridges "$2" "${topology}"
     require_no_clone_resources "$2"
     ;;
   boot)
