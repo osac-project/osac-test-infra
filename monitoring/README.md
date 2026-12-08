@@ -435,7 +435,7 @@ API, never a database.
 One-time setup, all three manual:
 
 1. **GitHub OAuth app** (org settings → Developer settings → OAuth Apps):
-   callback URL `https://osac-ci-1.redhat.com/oauth/callback`. Put its
+   callback URL `https://osac-ci.redhat.com:9445/oauth/callback`. Put its
    client id and secret in `~/.monitoring-server/.env` as
    `MCP_GITHUB_CLIENT_ID` / `MCP_GITHUB_CLIENT_SECRET`.
 2. **Grafana service account** (Administration → Users and access →
@@ -452,28 +452,30 @@ curl -sk -H "Authorization: Bearer <TOKEN>" https://127.0.0.1:3000/api/org/users
 3. **Secrets** in the same `.env`: `MCP_SESSION_SECRET` (any long random
    string; it signs the bearer tokens; `MCP_TOKEN_SECONDS` sets how long
    they live, 90 days by default) and
-   `MCP_EXTERNAL_URL=https://osac-ci-1.redhat.com` (the origin the VPN
-   reaches through HAProxy's `:443` SNI route; the MCP endpoint is
-   `<origin>/mcp`). A client that cannot run the browser login -- a Slack
+   `MCP_EXTERNAL_URL=https://osac-ci.redhat.com:9445` (the VPN-only relay
+   address, see [`vpn-relay-access.md`](vpn-relay-access.md); the MCP
+   endpoint is `<origin>/mcp`). A client that cannot run the browser login -- a Slack
    bot or an IDE integration -- uses one shared, read-only identity instead:
    set `MCP_SERVICE_TOKEN` (at least 32 characters) and rotate it by editing
    `.env` and restarting.
 
 Then `systemctl --user restart ci-observe-mcp.service` (a monitoring deploy
-does it, and warns loudly while the variables are missing). The `:443`
-certificate is Caddy's internal CA — clients must trust it:
+does it, and warns loudly while the variables are missing).
+
+The server is reachable only over the VPN, through the relay. The public
+`:443` route answers 404 for its paths. The relay certificate is the one
+Grafana uses; trust it once per machine:
 
 ```bash
-scp github-runner@osac-ci-1:.monitoring-server/data/caddy/caddy/pki/authorities/local/root.crt \
-    /tmp/caddy-root.crt
-sudo cp /tmp/caddy-root.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust
+curl -sL https://raw.githubusercontent.com/osac-project/osac-test-infra/main/monitoring/scripts/trust-relay-certs.sh \
+  | bash -s -- osac-ci.redhat.com 9445
 ```
 
 Clients:
 
 ```bash
-opencode mcp add --global ci-observe --url https://osac-ci-1.redhat.com/mcp
-claude mcp add --transport http ci-observe https://osac-ci-1.redhat.com/mcp
+opencode mcp add --global ci-observe --url https://osac-ci.redhat.com:9445/mcp
+claude mcp add --transport http ci-observe https://osac-ci.redhat.com:9445/mcp
 ```
 
 Both then open the browser for the GitHub login on first use.

@@ -3,15 +3,15 @@
 #
 # Deployed on the CENTRAL machine only. Serves the ci-observe questions over
 # the MCP protocol (Streamable HTTP) on 127.0.0.1:9105; Caddy proxies /mcp
-# and the OAuth endpoints to it from the OTLP vhost that HAProxy's :443 SNI
-# route ends at, so clients on the VPN reach it at
-# https://osac-ci-1.redhat.com/mcp (see the Caddyfile).
+# and the OAuth endpoints to it from a loopback-only listener on :9445 that
+# the VPN relay tunnels, so clients reach it at
+# https://osac-ci.redhat.com:9445/mcp (see vpn-relay-access.md).
 #
 # The server refuses to start until the OAuth and Grafana secrets are in
 # ~/.monitoring-server/.env (see monitoring-setup.sh's warning and the
 # module docstring of scripts/ci_observe_mcp.py):
 #   MCP_GITHUB_CLIENT_ID, MCP_GITHUB_CLIENT_SECRET  (the GitHub OAuth app;
-#     callback URL https://osac-ci-1.redhat.com/oauth/callback)
+#     callback URL https://osac-ci.redhat.com:9445/oauth/callback)
 #   MCP_GRAFANA_SERVICE_TOKEN  (a Grafana service-account token; the
 #     account needs the Admin basic role and nothing more -- the server
 #     reads the org's user list to admit logins Grafana knows)
@@ -21,8 +21,8 @@
 #   MCP_SERVICE_TOKEN  (optional; the shared token a client that cannot run
 #     the browser OAuth flow uses -- a Slack bot or an IDE integration. At
 #     least 32 characters; rotate it by editing .env and restarting.)
-#   MCP_EXTERNAL_URL  (https://osac-ci-1.redhat.com -- the origin the VPN
-#     and the runner fleet both reach through HAProxy's :443 SNI route)
+#   MCP_EXTERNAL_URL  (https://osac-ci.redhat.com:9445 -- the VPN-only
+#     relay address; the public :443 route does not serve this server)
 #
 # Quadlet generates a systemd unit (ci-observe-mcp.service) from this file.
 
@@ -49,7 +49,7 @@ Environment=MCP_PORT=9105
 Environment=EXPORTER_URL=http://127.0.0.1:9103
 # Only the server's own keys enter the container. The .env also holds
 # PRIVATE_GITHUB_TOKEN and the other services' secrets, and this is the one
-# container the VPN reaches without the fleet's basic auth: systemd reads
+# container VPN clients reach without the fleet's basic auth: systemd reads
 # the file into podman's environment ([Service] below), and `--env NAME`
 # without a value copies just that variable from it (unset ones stay unset).
 PodmanArgs=--env MCP_GITHUB_CLIENT_ID --env MCP_GITHUB_CLIENT_SECRET --env MCP_GRAFANA_URL

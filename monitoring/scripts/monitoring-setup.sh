@@ -339,6 +339,20 @@ start_mcp_if_configured() {
 # rather than overwritten with the placeholder (same policy as alertmanager.yml's
 # SLACK_WEBHOOK_URL): a Caddyfile containing the placeholder would fail Caddy's
 # config load and take down the whole proxy, not just the OTLP vhost.
+# The Caddyfile's VPN-only MCP listener loads Grafana's relay certificate from
+# Caddy's data volume. Caddy refuses a whole config whose certificate is
+# missing, which would take the OTLP ingest down with it.
+install_relay_certificate() {
+    local certs="${MONITORING_HOME}/certs"
+    local target="${MONITORING_HOME}/data/caddy/relay-tls"
+    [[ -r "${certs}/grafana.crt" && -r "${certs}/grafana.key" ]] || return 1
+    # Chained: the caller tests this function, which suspends "set -e" here.
+    mkdir -p "${target}" &&
+        chmod 700 "${target}" &&
+        install -m 644 "${certs}/grafana.crt" "${target}/relay.crt" &&
+        install -m 600 "${certs}/grafana.key" "${target}/relay.key"
+}
+
 deploy_caddyfile() {
     local repo_caddyfile="${MONITORING_REPO_DIR}/config/caddy/Caddyfile"
     local live_caddyfile="${MONITORING_HOME}/config/caddy/Caddyfile"
@@ -385,6 +399,12 @@ deploy_caddyfile() {
         # The deploy continues on purpose, but the job must not read as
         # green while a known-dead upstream is being shipped.
         OTEL_ROUTER_UNHEALTHY=1
+    fi
+
+    if ! install_relay_certificate; then
+        echo "  WARNING: no relay certificate at ${MONITORING_HOME}/certs/grafana.{crt,key} --" \
+             "leaving the deployed Caddyfile untouched."
+        return 0
     fi
 
     local tmp

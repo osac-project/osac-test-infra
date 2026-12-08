@@ -232,3 +232,45 @@ def test_the_mcp_check_warns_for_a_missing_or_empty_key_and_the_setup_goes_on(tm
         assert "the-setup-goes-on" in result.stdout, name
         assert ("systemctl --user restart ci-observe-mcp.service" in result.stdout) is starts, name
         assert ("is NOT started" in result.stderr) is (not starts), name
+
+
+def caddy_site(address: str) -> str:
+    caddyfile = (MONITORING / "config" / "caddy" / "Caddyfile").read_text()
+    return caddyfile.split(f"\n{address} {{\n", 1)[1].split("\n}\n", 1)[0]
+
+
+def test_the_internet_facing_vhost_never_reaches_the_mcp_server():
+    """HAProxy's :443 route ends at this vhost, so anything it proxies to the
+    MCP server (:9105) is on the internet. Only the loopback listener the VPN
+    relay tunnels may serve it."""
+    public = caddy_site("https://osac-ci-1.redhat.com:4319")
+    assert "127.0.0.1:9105" not in public
+    assert re.search(r"handle @mcp \{\n\t\trespond 404\n", public)
+
+    relay = caddy_site("https://osac-ci.redhat.com:9445")
+    assert "\tbind 127.0.0.1\n" in relay
+    assert "reverse_proxy 127.0.0.1:9105" in relay
+
+
+def test_the_relay_certificate_is_installed_only_as_a_pair(tmp_path):
+    """deploy_caddyfile ships a Caddyfile that loads this pair; without it the
+    function must fail so the deployed Caddyfile stays in place."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+
+    def run():
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path)},
+        ).returncode
+
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    (certs / "grafana.crt").write_text("certificate")
+    assert run() != 0, "a certificate without its key must not count"
+
+    (certs / "grafana.key").write_text("key")
+    assert run() == 0
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+    assert (installed / "relay.crt").read_text() == "certificate"
+    assert (installed / "relay.key").stat().st_mode & 0o777 == 0o600
