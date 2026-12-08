@@ -391,6 +391,15 @@ deploy_caddyfile() {
     local live_caddyfile="${MONITORING_HOME}/config/caddy/Caddyfile"
     local secret_file="${MONITORING_HOME}/secrets/ci-observe-otlp-hash"
 
+    # One run at a time from recovering the relay pair to replacing it: a manual
+    # setup run can overlap a CI deploy. Held until this process exits; the wait
+    # is bounded so that a stuck holder fails the deploy instead of hanging it.
+    exec 201>"${MONITORING_HOME}/.relay-tls.lock"
+    if ! flock -w 600 -x 201; then
+        echo "  ERROR: another run still holds ${MONITORING_HOME}/.relay-tls.lock." >&2
+        return 1
+    fi
+
     # Before any early return below: the deploy goes on to restart Caddy.
     if ! restore_relay_certificate; then
         echo "  ERROR: the saved relay certificate pair could not be restored; it is in" \

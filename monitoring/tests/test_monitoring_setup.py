@@ -13,11 +13,13 @@ Two behaviors are pinned here because both have broken silently before:
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shlex
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -467,3 +469,25 @@ def test_a_saved_relay_pair_is_restored_even_when_nothing_is_rendered(tmp_path, 
     assert restarted is restore_works
     kept = caddy_data / ("relay-tls" if restore_works else "relay-tls.old")
     assert (kept / "relay.crt").read_text() == "saved"
+
+
+def test_the_relay_pair_is_touched_by_one_run_at_a_time(tmp_path):
+    """A manual setup run can overlap a CI deploy. While one holds the lock,
+    another must not start recovering or replacing the pair."""
+    home = tmp_path / "home"
+    saved = home / "data" / "caddy" / "relay-tls.old"
+    saved.mkdir(parents=True)
+    (saved / "relay.crt").write_text("saved")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with open(home / ".relay-tls.lock", "w") as other_run:
+            fcntl.flock(other_run, fcntl.LOCK_EX)
+            waiting = pool.submit(run_deploy_caddyfile, tmp_path, "", "")
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=1)
+            assert saved.is_dir(), "recovery ran without the lock"
+        done, restarted = waiting.result(timeout=30)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert restarted
+    assert (saved.with_name("relay-tls") / "relay.crt").read_text() == "saved"
