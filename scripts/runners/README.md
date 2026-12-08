@@ -259,7 +259,8 @@ The installer authorizes only the named user to invoke the fixed helper via
 polkit. Assisted jobs invoke it with `pkexec --disable-internal-agent`; they
 do not call sudo. Host package setup, libvirt configuration, and DNS service
 setup remain administrator provisioning tasks. The workflow checks for the
-helper before creating resources.
+helper and compares its installed files with this checkout before creating
+resources. Re-run the root install command after helper files change.
 
 The host also needs the pinned cluster-tool at `/usr/local/bin/cluster-tool`
 with root's cluster-tool configuration, plus `kind`, `skipper`, Podman,

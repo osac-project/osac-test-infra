@@ -142,6 +142,14 @@ jobs:
             echo "::error::Invalid OSAC namespace."
             exit 2
           }
+          for helper in osac-privileged osac-assisted-cluster-flavor osac-assisted-cluster-tool \
+                        cluster-tool-assisted-compact-boot assisted-compact-watchdog.py \
+                        osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
+            cmp -s "scripts/$helper" "/usr/local/sbin/$helper" || {
+              echo "::error::Runner helper $helper is stale; reinstall the root-owned helpers before running."
+              exit 1
+            }
+          done
           /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor check "${CLUSTER_TOPOLOGY}"
           bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
 
