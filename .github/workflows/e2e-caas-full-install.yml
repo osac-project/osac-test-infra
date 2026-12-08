@@ -396,14 +396,32 @@ jobs:
           done
 
       - name: Boot cluster clone
+        id: boot
         env:
           FLAVOR_NAME: ${{ inputs.flavor-name }}
+          FLAVOR_IMAGE: ${{ inputs.flavor-image }}
+          # Enable in the calling repository after the fleet and installer updates.
+          CAAS_LVMS_BY_ID: ${{ vars.CAAS_LVMS_BY_ID }}
         run: |
+          set -o pipefail
+          disk_args=()
+          use_lvms_by_id=false
+          if [[ "${CAAS_LVMS_BY_ID}" == true && "${FLAVOR_NAME}" == sno-4-22 &&
+                "${FLAVOR_IMAGE}" == quay.io/osac-project/cluster-flavors:sno-4-22 ]]; then
+            if ! python3 /usr/local/bin/cluster-tool boot --help | grep -F -- '--lvms-data-disk' >/dev/null; then
+              echo "::error::LVMS by-id requires the released cluster-tool with --lvms-data-disk. Update it with Fleet cluster-tool install."
+              exit 1
+            fi
+            # The sno-4-22 flavor has RHCOS on disk-0.qcow2 and its
+            # dedicated LVM disk on disk-1.qcow2 (see restore-ocp).
+            disk_args=(--lvms-data-disk disk-1.qcow2)
+            use_lvms_by_id=true
+          fi
           exec 9>"${FLAVOR_LOCK}"
           flock --shared 9
           sudo python3 /usr/local/bin/cluster-tool boot \
             --flavor "${FLAVOR_NAME}" --name "${CLONE_NAME}" \
-            --pull-secret "$RUNNER_TEMP/pull-secret.json" 9>&-
+            --pull-secret "$RUNNER_TEMP/pull-secret.json" "${disk_args[@]}" 9>&-
           exec 9>&-
 
           echo "Cluster clone '${CLONE_NAME}' booted."
@@ -411,6 +429,104 @@ jobs:
           sudo cp "${HOME}/.kube/${CLONE_NAME}.kubeconfig" "$RUNNER_TEMP/kubeconfig"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/kubeconfig"
           chmod 600 "$RUNNER_TEMP/kubeconfig"
+          echo "lvms-by-id=${use_lvms_by_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Preflight management LVMS disk
+        id: lvms-disk
+        if: steps.boot.outputs.lvms-by-id == 'true'
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+        run: |
+          set -euo pipefail
+          node=$(oc get nodes -o json | jq -er '
+            .items | if length == 1 then .[0].metadata.name else error("LVMS preflight requires one management node") end
+          ')
+          # Pass static code as an argument because oc debug with an explicit
+          # command does not default to forwarding stdin.
+          probe=$(cat <<'PY'
+          import json
+          import os
+          import re
+          import stat
+          import subprocess
+          from pathlib import Path
+
+          def read(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def role_serial(disk):
+              # QEMU SCSI VPD page 0x80 contains the raw unit serial. udev
+              # can decorate the serial when it builds persistent names.
+              path = Path("/sys/class/block") / Path(disk["kname"]).name / "device/vpd_pg80"
+              try:
+                  page = path.read_bytes()
+              except FileNotFoundError:
+                  return b""
+              if len(page) < 4 or page[1] != 0x80 or int.from_bytes(page[2:4], "big") != len(page) - 4:
+                  raise ValueError("invalid SCSI unit serial page")
+              return page[4:]
+
+          def device_numbers(device):
+              yield device["maj:min"]
+              for child in device.get("children", []):
+                  yield from device_numbers(child)
+
+          def select_path():
+              devices = json.loads(read(
+                  "lsblk", "--json", "--paths", "--output", "NAME,KNAME,TYPE,MAJ:MIN,RO,MOUNTPOINTS"
+              ))["blockdevices"]
+              disks = [device for device in devices if device["type"] == "disk"]
+              matches = [disk for disk in disks if role_serial(disk) == b"osac-lvms-data"]
+              if len(matches) != 1:
+                  raise ValueError(f"expected one whole disk with serial osac-lvms-data, found {len(matches)}")
+              disk = matches[0]
+              for mount in ("/boot", "/sysroot"):
+                  number = read("findmnt", "-rn", "-o", "MAJ:MIN", "--target", mount)
+                  parents = [d for d in disks if number in device_numbers(d)]
+                  if not parents:
+                      raise ValueError(f"cannot identify the disk backing {mount}")
+                  if disk in parents:
+                      raise ValueError(f"disk with serial osac-lvms-data backs {mount}")
+              path = Path(disk["name"])
+              holders = Path("/sys/class/block") / Path(disk["kname"]).name / "holders"
+              if disk["ro"] or disk.get("children") or any(disk["mountpoints"]) or any(holders.iterdir()):
+                  raise ValueError("disk with serial osac-lvms-data is read-only or in use")
+              if json.loads(read("wipefs", "--no-act", "--json", "--output", "TYPE", "--", str(path)))["signatures"]:
+                  raise ValueError("disk with serial osac-lvms-data has existing signatures")
+              links = read("udevadm", "info", "--query=symlink", "--root", "--name", str(path)).split()
+              for name in sorted(links):
+                  if not re.fullmatch(r"/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]*", name):
+                      continue
+                  link = Path(name)
+                  try:
+                      if not link.is_symlink() or link.resolve(strict=True) != path:
+                          continue
+                      info = link.stat()
+                  except (OSError, RuntimeError):
+                      continue
+                  numbers = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+                  if stat.S_ISBLK(info.st_mode) and numbers == disk["maj:min"]:
+                      return name
+              raise ValueError("no usable whole-disk by-id symlink for serial osac-lvms-data")
+
+          try:
+              print(select_path())
+          except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+              raise SystemExit(f"LVMS disk preflight: {exc}")
+          PY
+          )
+          if ! disk_path=$(oc debug --quiet "node/${node}" -t=false -- chroot /host python3 -c "${probe}"); then
+            echo "::error::Could not verify the management LVMS disk in RHCOS."
+            exit 1
+          fi
+          if [[ ! "${disk_path}" =~ ^/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]*$ ]]; then
+            echo "::error::Management LVMS preflight did not return a single by-id path."
+            exit 1
+          fi
+          values_file=$(mktemp "${RUNNER_TEMP}/caas-lvms.XXXXXXXX.json")
+          jq -n --arg path "${disk_path}" '{lvms:{deviceSelector:{paths:[$path],optionalPaths:[]}}}' > "${values_file}"
+          echo "values-file=${values_file}" >> "${GITHUB_OUTPUT}"
+          echo "Verified required LVMS path ${disk_path}"
 
       # Loops over the `components` JSON array so any number of components
       # (one, two, or the 5-8 this repo is headed toward) can be built from
@@ -641,9 +757,32 @@ jobs:
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+          LVMS_VALUES_FILE: ${{ steps.lvms-disk.outputs.values-file }}
+          USE_LVMS_BY_ID: ${{ steps.boot.outputs.lvms-by-id }}
         run: |
+          set -euo pipefail
           cd "${INSTALLER_DIR}"
-          make install-infra PLATFORM=openshift PROFILE=caas-ci NS="${INSTALLER_NAMESPACE}"
+          extra_values=()
+          if [[ "${USE_LVMS_BY_ID}" == true ]]; then
+            # INFRA_VALUES_EXTRA is a space-delimited Helm argument list.
+            if [[ ! "${LVMS_VALUES_FILE}" =~ ^/[A-Za-z0-9_./-]+$ || ! -s "${LVMS_VALUES_FILE}" ]]; then
+              echo "::error::Required LVMS values from disk preflight are missing or unusable."
+              exit 1
+            fi
+            # An older installer can accept the extra values but ignore
+            # paths. Check its actual vg1 selector before invoking make.
+            if ! helm template osac-infra charts/osac-infra --namespace osac-infra \
+              --values values/caas-ci/infra.yaml --values "${LVMS_VALUES_FILE}" \
+              --set "osacNamespace=${INSTALLER_NAMESPACE}" --show-only templates/lvms.yaml \
+              | yq -o=json '.data."config.yaml" | from_yaml | .spec.storage.deviceClasses[] | select(.name == "vg1") | .deviceSelector' \
+              | jq -es --slurpfile values "${LVMS_VALUES_FILE}" \
+                '. == [{paths: $values[0].lvms.deviceSelector.paths}]' >/dev/null; then
+              echo "::error::The selected installer must render vg1 with only the verified required LVMS path."
+              exit 1
+            fi
+            extra_values=("INFRA_VALUES_EXTRA=-f ${LVMS_VALUES_FILE}")
+          fi
+          make install-infra PLATFORM=openshift PROFILE=caas-ci NS="${INSTALLER_NAMESPACE}" "${extra_values[@]}"
 
           # The osac chart's pre-install validation requires a cluster-scoped
           # Metal3 Provisioning CR whenever bmf.metal3.enabled is set in the
