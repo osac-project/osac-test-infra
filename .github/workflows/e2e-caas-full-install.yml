@@ -429,104 +429,36 @@ jobs:
           sudo cp "${HOME}/.kube/${CLONE_NAME}.kubeconfig" "$RUNNER_TEMP/kubeconfig"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/kubeconfig"
           chmod 600 "$RUNNER_TEMP/kubeconfig"
+          if ${use_lvms_by_id}; then
+            helpers_dir=$(mktemp -d "${GITHUB_WORKSPACE}/.caas-lvms-workflow.XXXXXXXX")
+            echo "lvms-helpers-dir=${helpers_dir##*/}" >> "$GITHUB_OUTPUT"
+          fi
           echo "lvms-by-id=${use_lvms_by_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout management LVMS helpers
+        if: >-
+          steps.boot.outputs.lvms-by-id == 'true' && steps.boot.outputs.lvms-helpers-dir != '' &&
+          job.workflow_repository != '' && job.workflow_sha != ''
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # These helpers replace inline workflow code. The primary checkout
+          # can select caller-provided test content.
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: ${{ steps.boot.outputs.lvms-helpers-dir }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/caas-lvms-preflight.sh
+            /.github/scripts/caas-lvms-guest-probe.py
 
       - name: Preflight management LVMS disk
         id: lvms-disk
         if: steps.boot.outputs.lvms-by-id == 'true'
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
-        run: |
-          set -euo pipefail
-          node=$(oc get nodes -o json | jq -er '
-            .items | if length == 1 then .[0].metadata.name else error("LVMS preflight requires one management node") end
-          ')
-          # Pass static code as an argument because oc debug with an explicit
-          # command does not default to forwarding stdin.
-          probe=$(cat <<'PY'
-          import json
-          import os
-          import re
-          import stat
-          import subprocess
-          from pathlib import Path
-
-          def read(*args):
-              return subprocess.check_output(args, text=True).strip()
-
-          def role_serial(disk):
-              # QEMU SCSI VPD page 0x80 contains the raw unit serial. udev
-              # can decorate the serial when it builds persistent names.
-              path = Path("/sys/class/block") / Path(disk["kname"]).name / "device/vpd_pg80"
-              try:
-                  page = path.read_bytes()
-              except FileNotFoundError:
-                  return b""
-              if len(page) < 4 or page[1] != 0x80 or int.from_bytes(page[2:4], "big") != len(page) - 4:
-                  raise ValueError("invalid SCSI unit serial page")
-              return page[4:]
-
-          def device_numbers(device):
-              yield device["maj:min"]
-              for child in device.get("children", []):
-                  yield from device_numbers(child)
-
-          def select_path():
-              devices = json.loads(read(
-                  "lsblk", "--json", "--paths", "--output", "NAME,KNAME,TYPE,MAJ:MIN,RO,MOUNTPOINTS"
-              ))["blockdevices"]
-              disks = [device for device in devices if device["type"] == "disk"]
-              matches = [disk for disk in disks if role_serial(disk) == b"osac-lvms-data"]
-              if len(matches) != 1:
-                  raise ValueError(f"expected one whole disk with serial osac-lvms-data, found {len(matches)}")
-              disk = matches[0]
-              for mount in ("/boot", "/sysroot"):
-                  number = read("findmnt", "-rn", "-o", "MAJ:MIN", "--target", mount)
-                  parents = [d for d in disks if number in device_numbers(d)]
-                  if not parents:
-                      raise ValueError(f"cannot identify the disk backing {mount}")
-                  if disk in parents:
-                      raise ValueError(f"disk with serial osac-lvms-data backs {mount}")
-              path = Path(disk["name"])
-              holders = Path("/sys/class/block") / Path(disk["kname"]).name / "holders"
-              if disk["ro"] or disk.get("children") or any(disk["mountpoints"]) or any(holders.iterdir()):
-                  raise ValueError("disk with serial osac-lvms-data is read-only or in use")
-              if json.loads(read("wipefs", "--no-act", "--json", "--output", "TYPE", "--", str(path)))["signatures"]:
-                  raise ValueError("disk with serial osac-lvms-data has existing signatures")
-              links = read("udevadm", "info", "--query=symlink", "--root", "--name", str(path)).split()
-              for name in sorted(links):
-                  if not re.fullmatch(r"/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]*", name):
-                      continue
-                  link = Path(name)
-                  try:
-                      if not link.is_symlink() or link.resolve(strict=True) != path:
-                          continue
-                      info = link.stat()
-                  except (OSError, RuntimeError):
-                      continue
-                  numbers = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
-                  if stat.S_ISBLK(info.st_mode) and numbers == disk["maj:min"]:
-                      return name
-              raise ValueError("no usable whole-disk by-id symlink for serial osac-lvms-data")
-
-          try:
-              print(select_path())
-          except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
-              raise SystemExit(f"LVMS disk preflight: {exc}")
-          PY
-          )
-          if ! disk_path=$(oc debug --quiet "node/${node}" -t=false -- chroot /host python3 -c "${probe}"); then
-            echo "::error::Could not verify the management LVMS disk in RHCOS."
-            exit 1
-          fi
-          if [[ ! "${disk_path}" =~ ^/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]*$ ]]; then
-            echo "::error::Management LVMS preflight did not return a single by-id path."
-            exit 1
-          fi
-          values_file=$(mktemp "${RUNNER_TEMP}/caas-lvms.XXXXXXXX.json")
-          jq -n --arg path "${disk_path}" '{lvms:{deviceSelector:{paths:[$path],optionalPaths:[]}}}' > "${values_file}"
-          echo "values-file=${values_file}" >> "${GITHUB_OUTPUT}"
-          echo "Verified required LVMS path ${disk_path}"
+          LVMS_HELPERS_DIR: ${{ steps.boot.outputs.lvms-helpers-dir }}
+        run: bash "${GITHUB_WORKSPACE}/${LVMS_HELPERS_DIR:?}/.github/scripts/caas-lvms-preflight.sh"
 
       # Loops over the `components` JSON array so any number of components
       # (one, two, or the 5-8 this repo is headed toward) can be built from
