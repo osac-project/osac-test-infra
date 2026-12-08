@@ -37,9 +37,7 @@
 #                      NETBOX_NAMESPACE, verified against the router's CA
 #                      chain (openshift-ingress/router-certs-default).
 #   NETBOX_TOKEN     — NetBox API token. Default: the token key of the
-#                      netbox-api-token Secret in INSTALLER_NAMESPACE —
-#                      the one the osac-infra seed Job provisions and
-#                      keeps valid on every install.
+#                      netbox-api-token Secret in INSTALLER_NAMESPACE.
 #
 # The raw inventory is written to
 #   ${HOME}/virtual-bmh-inventory-${CLONE_NAME}.json
