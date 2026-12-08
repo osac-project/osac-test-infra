@@ -496,7 +496,7 @@ jobs:
           CLONE_NAME: ${{ steps.setup.outputs.clone-name }}
           E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
-          CLONE_BOOT_ATTEMPTED: ${{ steps.boot.outcome == 'success' || steps.boot.outcome == 'failure' }}
+          CLONE_BOOT_ATTEMPTED: ${{ steps.boot.outcome == 'success' || steps.boot.outcome == 'failure' || steps.boot.outcome == 'cancelled' }}
         run: bash .github/scripts/teardown-assisted.sh
 
       - name: Scan and upload private artifacts
