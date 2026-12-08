@@ -43,7 +43,7 @@ jobs:
     name: Discover runs to audit
     # workflow_dispatch lets anyone with write access pick *any* branch to
     # run this job against, executing that branch's own copy of this file
-    # with this job's full Vault/GH_ORG_TOKEN access -- a same-file `if:`
+    # with this job's access to the app's private key -- a same-file `if:`
     # guard can't close that gap, since an attacker dispatching against
     # their own branch controls that exact file and would just remove the
     # guard in their copy. Restricting the "audit-privileged" environment's
@@ -53,10 +53,9 @@ jobs:
     # boundary rather than a cosmetic one. schedule: always runs off the
     # default branch already; this only actually changes workflow_dispatch.
     environment: audit-privileged
-    # Still on osac-ci: audit needs Vault (GH_ORG_TOKEN + Slack path) at
-    # 127.0.0.1. Per-run scan-workflow-logs.yml already moved to ubuntu-latest
-    # + Docker; this job stays until audit secrets move off runner-local Vault.
-    runs-on: osac-ci
+    # GitHub-hosted: this job holds the app's private key, so it must not run
+    # where other jobs' code runs.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       # Only needed to check out the shared scripts (scan-run-logs.sh,
@@ -78,31 +77,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # --- Secret bootstrap (inline — must not run PR-controlled code) ---
-      - name: Read AppRole credentials
-        id: approle
-        run: |
-          APPROLE_DIR="${HOME}/.vault-server/.approle"
-          echo "role-id=$(cat "${APPROLE_DIR}/role-id")" >> "$GITHUB_OUTPUT"
-          echo "::add-mask::$(cat "${APPROLE_DIR}/secret-id")"
-          echo "secret-id=$(cat "${APPROLE_DIR}/secret-id")" >> "$GITHUB_OUTPUT"
-
-      - name: Retrieve secrets from Vault
-        id: vault
-        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+      # A 1h token of the OSAC CI app, for Actions only and only on the audited
+      # repositories and the private artifact repository: list, download, purge.
+      - name: Mint OSAC CI token for the audit
+        id: audit-token
+        uses: ./.github/actions/mint-github-app-token
         with:
-          url: http://127.0.0.1:8200
-          method: approle
-          roleId: ${{ steps.approle.outputs.role-id }}
-          secretId: ${{ steps.approle.outputs.secret-id }}
-          exportEnv: false
-          secrets: |
-            secret/data/osac/e2e/audit-log-cleaner-pat token | GH_ORG_TOKEN
+          app-id: ${{ secrets.OSAC_CI_APP_ID }}
+          private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
+          account-login: osac-project
+          repositories: osac,osac-test-infra,osac-ci-artifacts
+          permissions: '{"actions":"write"}'
 
       - name: List recent e2e runs
         id: list
         env:
-          GH_TOKEN: ${{ steps.vault.outputs.GH_ORG_TOKEN }}
+          GH_TOKEN: ${{ steps.audit-token.outputs.token }}
           # schedule: inputs are empty → 27h / all. workflow_dispatch uses the form values.
           LOOKBACK: ${{ inputs.lookback || '27h' }}
           TARGET_REPO: ${{ inputs.target-repo || 'all' }}
@@ -164,7 +154,9 @@ jobs:
     needs: discover
     if: needs.discover.outputs.has-runs == 'true'
     environment: audit-privileged
-    runs-on: osac-ci
+    # GitHub-hosted: this job holds the app's private key, so it must not run
+    # where other jobs' code runs.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read  # checkout only, no push
@@ -178,31 +170,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # --- Secret bootstrap (inline — must not run PR-controlled code) ---
-      - name: Read AppRole credentials
-        id: approle
-        run: |
-          APPROLE_DIR="${HOME}/.vault-server/.approle"
-          echo "role-id=$(cat "${APPROLE_DIR}/role-id")" >> "$GITHUB_OUTPUT"
-          echo "::add-mask::$(cat "${APPROLE_DIR}/secret-id")"
-          echo "secret-id=$(cat "${APPROLE_DIR}/secret-id")" >> "$GITHUB_OUTPUT"
-
-      - name: Retrieve secrets from Vault
-        id: vault
-        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+      # A 1h token of the OSAC CI app, for Actions only and only on the audited
+      # repositories and the private artifact repository: list, download, purge.
+      - name: Mint OSAC CI token for the audit
+        id: audit-token
+        uses: ./.github/actions/mint-github-app-token
         with:
-          url: http://127.0.0.1:8200
-          method: approle
-          roleId: ${{ steps.approle.outputs.role-id }}
-          secretId: ${{ steps.approle.outputs.secret-id }}
-          exportEnv: false
-          secrets: |
-            secret/data/osac/e2e/audit-log-cleaner-pat token | GH_ORG_TOKEN
+          app-id: ${{ secrets.OSAC_CI_APP_ID }}
+          private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
+          account-login: osac-project
+          repositories: osac,osac-test-infra,osac-ci-artifacts
+          permissions: '{"actions":"write"}'
 
       - name: Scan each run's logs
         id: scan
         env:
-          GH_TOKEN: ${{ steps.vault.outputs.GH_ORG_TOKEN }}
+          GH_TOKEN: ${{ steps.audit-token.outputs.token }}
           RUNS: ${{ matrix.runs }}
         run: |
           AUDIT_DIR="${RUNNER_TEMP}/audit"
