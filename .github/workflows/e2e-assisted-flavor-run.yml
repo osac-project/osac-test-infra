@@ -183,12 +183,9 @@ jobs:
           echo "Released flavor lock."
 
           # Destroy any leftover clone from a previous run attempt.
-          clone_destroyed=false
-          if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>&1; then
-            clone_destroyed=true
-          fi
-          if [[ "${clone_destroyed}" == true && "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
+          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}"
+          if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
+            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}"
           fi
 
       - name: Boot cluster clone

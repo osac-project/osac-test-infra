@@ -27,6 +27,7 @@ done
 
 # --- Destroy cluster clone ---
 clone_destroyed=false
+dns_cleaned=true
 if [[ -n "${CLONE_NAME:-}" ]]; then
   echo "Destroying clone '${CLONE_NAME}'..."
   if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>&1; then
@@ -35,7 +36,10 @@ if [[ -n "${CLONE_NAME:-}" ]]; then
     echo "ERROR: Failed to destroy clone '${CLONE_NAME}'." >&2
   fi
   if [[ "${clone_destroyed}" == true && "${CLUSTER_TOPOLOGY:-sno}" == mno ]]; then
-    /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
+    if ! /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}"; then
+      echo "ERROR: Failed to remove clone DNS for '${CLONE_NAME}'." >&2
+      dns_cleaned=false
+    fi
   fi
 
 fi
@@ -54,6 +58,9 @@ if [[ "${auth_cleaned}" != true ]]; then
 fi
 if [[ "${CLONE_BOOT_ATTEMPTED:-false}" == true && "${clone_destroyed}" != true ]]; then
   echo "ERROR: Clone '${CLONE_NAME}' may remain on the runner." >&2
+  teardown_status=1
+fi
+if [[ "${dns_cleaned}" != true ]]; then
   teardown_status=1
 fi
 exit "${teardown_status}"

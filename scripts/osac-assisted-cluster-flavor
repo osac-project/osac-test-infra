@@ -171,8 +171,8 @@ cleanup_source_cluster() {
   local status=$?
   local cleanup_failed=0
   local tfvars="${ATI_DIR}/build/terraform/${DOMAIN_PREFIX}/baremetal/terraform.tfvars.json"
-  local primary_network=""
-  local secondary_network=""
+  local primary_network="test-infra-net-${CLUSTER_ID}"
+  local secondary_network="test-infra-secondary-network-${CLUSTER_ID}"
   local source_iso=""
   local domain pool network volume resource_type resource_name remaining
   local -a list_command
@@ -188,8 +188,6 @@ cleanup_source_cluster() {
   if [[ -d "${ATI_DIR}" ]]; then
     echo "Cleaning Assisted Test Infra resources for '${CLUSTER_ID}'..."
     if [[ -s "${tfvars}" ]] && jq -e . "${tfvars}" >/dev/null 2>&1; then
-      primary_network=$(jq -r '.libvirt_network_name // empty' "${tfvars}" 2>/dev/null || true)
-      secondary_network=$(jq -r '.libvirt_secondary_network_name // empty' "${tfvars}" 2>/dev/null || true)
       source_iso=$(jq -r '.image_path // empty' "${tfvars}" 2>/dev/null || true)
     fi
     while IFS= read -r domain; do
@@ -221,9 +219,8 @@ cleanup_source_cluster() {
       fi
     fi
     while IFS= read -r network; do
-      [[ "${network}" == "${DOMAIN_PREFIX}"* ||
-         ( -n "${primary_network}" && "${network}" == "${primary_network}" ) ||
-         ( -n "${secondary_network}" && "${network}" == "${secondary_network}" ) ]] || continue
+      [[ "${network}" == "${primary_network}" ||
+         "${network}" == "${secondary_network}" ]] || continue
       virsh -c qemu:///system net-destroy "${network}" >/dev/null 2>&1 || true
       virsh -c qemu:///system net-undefine "${network}" >/dev/null 2>&1 || true
     done < <(virsh -c qemu:///system net-list --all --name)
@@ -256,9 +253,8 @@ cleanup_source_cluster() {
     fi
     while IFS= read -r resource_name; do
       if [[ "${resource_type}" == network ]]; then
-        [[ "${resource_name}" == "${DOMAIN_PREFIX}"* ||
-           ( -n "${primary_network}" && "${resource_name}" == "${primary_network}" ) ||
-           ( -n "${secondary_network}" && "${resource_name}" == "${secondary_network}" ) ]] || continue
+        [[ "${resource_name}" == "${primary_network}" ||
+           "${resource_name}" == "${secondary_network}" ]] || continue
       else
         [[ "${resource_name}" == "${DOMAIN_PREFIX}"* ]] || continue
       fi
