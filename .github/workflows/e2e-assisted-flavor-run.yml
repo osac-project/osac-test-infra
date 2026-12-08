@@ -89,7 +89,7 @@ jobs:
           git -C "$OSAC_SOURCE" checkout FETCH_HEAD
           test -d "$OSAC_SOURCE/tests/e2e/vmaas/sanity"
           if [[ -n "$TEST_SUITE" ]]; then
-            [[ "$TEST_SUITE" =~ ^[a-z0-9]+(/[a-z0-9-]+)*$ ]] || {
+            [[ "$TEST_SUITE" =~ ^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$ ]] || {
               echo "::error::Invalid E2E test suite: $TEST_SUITE"
               exit 2
             }
@@ -483,8 +483,12 @@ jobs:
         uses: ./.github/actions/upload-artifacts
         with:
           artifact-name: osac-logs-full-install-${{ github.run_id }}
-          known-secret-files: ${{ env.OSAC_ASSISTED_SOURCE_SECRET }}
+          known-secret-files: ${{ env.OSAC_ASSISTED_RELEASE_GATE_SECRET }}
           require-known-secret-files: "true"
           private-repo: osac-project/osac-ci-artifacts
           private-repo-app-id: ${{ secrets.osac-ci-app-id }}
           private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
+
+      - name: Remove artifact release-gate secret
+        if: always()
+        run: rm -f -- "${RUNNER_TEMP}/assisted-release-gate-secret.json"

@@ -26,8 +26,11 @@ python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' 
 
 install -m 0600 "${source_dir}/pull-secret.json" "${RUNNER_TEMP}/pull-secret.json"
 install -m 0600 "${source_dir}/aap-license.zip" "${RUNNER_TEMP}/aap-license.zip"
+# Keep the exact bytes used by this run until the artifact release gate finishes.
+# The runner's provisioned source can rotate while the cluster is installing.
+install -m 0600 "${RUNNER_TEMP}/pull-secret.json" "${RUNNER_TEMP}/assisted-release-gate-secret.json"
 /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-stage \
   "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${RUNNER_TEMP}/pull-secret.json"
 echo "REGISTRY_AUTH_FILE=${RUNNER_TEMP}/pull-secret.json" >> "${GITHUB_ENV}"
-echo "OSAC_ASSISTED_SOURCE_SECRET=${source_dir}/pull-secret.json" >> "${GITHUB_ENV}"
+echo "OSAC_ASSISTED_RELEASE_GATE_SECRET=${RUNNER_TEMP}/assisted-release-gate-secret.json" >> "${GITHUB_ENV}"
 echo "Local Assisted test secrets staged."

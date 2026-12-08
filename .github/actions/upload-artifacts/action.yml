@@ -289,6 +289,9 @@ runs:
         FAIL_ON_CENSOR: ${{ inputs.fail-on-censor }}
         MAX_FILE_MBYTES: ${{ inputs.max-file-mbytes }}
       run: |
+        # The inventory is sensitive even if the gate rejects another input.
+        inventory_file="${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}"
+        trap 'rm -f -- "${inventory_file}"' EXIT
         if [[ ! -d "${ARTIFACT_DIR}" ]]; then
           exit 0
         fi
@@ -307,7 +310,7 @@ runs:
         while IFS= read -r variable; do
           [[ -n "${variable}" ]] && args+=(--env "${variable}")
         done <<<"${KNOWN_SECRET_ENV}"
-        args+=(--k8s-secrets "${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}")
+        args+=(--k8s-secrets "${inventory_file}")
         if [[ "${FAIL_ON_CENSOR}" == "true" ]]; then
           args+=(--fail-on-find)
         fi
@@ -322,7 +325,6 @@ runs:
           "${ARTIFACT_DIR}" --max-file-mbytes "${MAX_FILE_MBYTES}" "${args[@]}" || status=$?
         # The snapshot of the cluster's Secrets has done its job; do not leave it
         # on a runner that outlives this job.
-        rm -f "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"
         if [[ ${status} -eq 1 ]]; then
           echo "::error::Release gate censored secrets that the collection should not have written"
           exit 1

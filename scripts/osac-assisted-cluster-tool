@@ -55,6 +55,19 @@ remove_clone_bridges() {
   done <<< "${bridges}"
 }
 
+remove_clone_networks() {
+  local clone="$1" network networks
+  networks=$(virsh -c qemu:///system net-list --all --name) ||
+    fail "Could not list clone networks for cleanup."
+  for network in "test-infra-net-${clone}" "test-infra-secondary-network-${clone}"; do
+    if grep -Fxq -- "${network}" <<< "${networks}"; then
+      virsh -c qemu:///system net-destroy "${network}" >/dev/null 2>&1 || true
+      virsh -c qemu:///system net-undefine "${network}" ||
+        fail "Could not undefine clone network '${network}'."
+    fi
+  done
+}
+
 require_no_clone_resources() {
   local clone="$1" domains networks bridges name data_root overlay state_has_clone
   state_has_clone=$(jq -r --arg clone "${clone}" '.clones | has($clone)' /root/.config/cluster-tool/state.json) ||
@@ -95,19 +108,47 @@ case "${1:-}" in
   destroy)
     [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool destroy CLONE"
     validate_clone "$2"
+    cleanup_dir=/var/tmp/osac-assisted-clone-cleanup
+    if [[ ! -e "${cleanup_dir}" && ! -L "${cleanup_dir}" ]]; then
+      install -d -o root -g root -m 0700 "${cleanup_dir}"
+    fi
+    [[ -d "${cleanup_dir}" && ! -L "${cleanup_dir}" ]] ||
+      fail "Invalid clone cleanup directory."
+    [[ "$(stat -c '%u:%a' -- "${cleanup_dir}")" == '0:700' ]] ||
+      fail "Invalid clone cleanup directory ownership or mode."
+    cleanup_record="${cleanup_dir}/${2}"
+    if [[ -e "${cleanup_record}" || -L "${cleanup_record}" ]]; then
+      [[ -f "${cleanup_record}" && ! -L "${cleanup_record}" &&
+         "$(stat -c '%u:%a' -- "${cleanup_record}")" == '0:600' ]] ||
+        fail "Invalid clone cleanup record."
+    fi
     flavor=$(jq -r --arg clone "$2" '.clones[$clone].flavor // empty' /root/.config/cluster-tool/state.json) ||
       fail "Could not inspect cluster-tool clone ownership."
     if [[ -z "${flavor}" ]]; then
-      require_no_clone_resources "$2"
-      echo "No Assisted clone state for '$2'; nothing to destroy."
-      exit 0
+      if [[ ! -f "${cleanup_record}" ]]; then
+        require_no_clone_resources "$2"
+        echo "No Assisted clone state for '$2'; nothing to destroy."
+        exit 0
+      fi
+      topology=$(cat -- "${cleanup_record}")
+      [[ "${topology}" == sno || "${topology}" == mno ]] || fail "Invalid clone cleanup record."
+    else
+      [[ "${flavor}" =~ ^osac-(sno|mno)-[1-9][0-9]*-[1-9][0-9]*$ ]] ||
+        fail "Refusing to destroy a clone not created by the Assisted workflow."
+      topology="${BASH_REMATCH[1]}"
+      if [[ -f "${cleanup_record}" ]]; then
+        [[ "$(cat -- "${cleanup_record}")" == "${topology}" ]] ||
+          fail "Clone cleanup topology changed."
+      else
+        install -m 0600 /dev/null "${cleanup_record}"
+        printf '%s\n' "${topology}" > "${cleanup_record}"
+      fi
+      /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
     fi
-    [[ "${flavor}" =~ ^osac-(sno|mno)-[1-9][0-9]*-[1-9][0-9]*$ ]] ||
-      fail "Refusing to destroy a clone not created by the Assisted workflow."
-    topology="${BASH_REMATCH[1]}"
-    /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
+    remove_clone_networks "$2"
     remove_clone_bridges "$2" "${topology}"
     require_no_clone_resources "$2"
+    rm -f -- "${cleanup_record}"
     ;;
   boot)
     [[ $# -eq 4 ]] ||
