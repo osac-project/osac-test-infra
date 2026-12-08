@@ -19,6 +19,10 @@ inputs:
       file that does not exist is skipped.
     required: false
     default: ""
+  require-known-secret-files:
+    description: "Fail closed when a listed known-secret file is missing or empty"
+    required: false
+    default: "false"
   known-secret-env:
     description: >-
       Newline-separated names of environment variables whose values are
@@ -279,6 +283,7 @@ runs:
       env:
         ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
         KNOWN_SECRET_FILES: ${{ inputs.known-secret-files }}
+        REQUIRE_KNOWN_SECRET_FILES: ${{ inputs.require-known-secret-files }}
         KNOWN_SECRET_ENV: ${{ inputs.known-secret-env }}
         K8S_SECRETS_FILE: ${{ inputs.k8s-secrets-file }}
         FAIL_ON_CENSOR: ${{ inputs.fail-on-censor }}
@@ -289,7 +294,15 @@ runs:
         fi
         args=()
         while IFS= read -r secret_file; do
-          [[ -n "${secret_file}" ]] && args+=(--secret-file "${secret_file}")
+          if [[ -n "${secret_file}" ]]; then
+            if [[ "${REQUIRE_KNOWN_SECRET_FILES}" == true &&
+                  ( ! -f "${secret_file}" || ! -s "${secret_file}" || -L "${secret_file}" ) ]]; then
+              echo "::error::Required known-secret file is unavailable; refusing to publish artifacts"
+              rm -rf "${ARTIFACT_DIR}"
+              exit 1
+            fi
+            args+=(--secret-file "${secret_file}")
+          fi
         done <<<"${KNOWN_SECRET_FILES:-${RUNNER_TEMP}/pull-secret.json}"
         while IFS= read -r variable; do
           [[ -n "${variable}" ]] && args+=(--env "${variable}")

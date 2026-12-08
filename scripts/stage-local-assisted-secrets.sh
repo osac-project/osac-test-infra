@@ -29,4 +29,5 @@ install -m 0600 "${source_dir}/aap-license.zip" "${RUNNER_TEMP}/aap-license.zip"
 /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-stage \
   "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${RUNNER_TEMP}/pull-secret.json"
 echo "REGISTRY_AUTH_FILE=${RUNNER_TEMP}/pull-secret.json" >> "${GITHUB_ENV}"
+echo "OSAC_ASSISTED_SOURCE_SECRET=${source_dir}/pull-secret.json" >> "${GITHUB_ENV}"
 echo "Local Assisted test secrets staged."

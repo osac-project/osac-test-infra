@@ -216,6 +216,7 @@ workflow keeps captured flavors local and does not publish images. Diagnostics
 are collected before clone teardown, then scanned and sent to the existing
 private artifact repository. The caller needs the `OSAC_CI_APP_ID` and
 `OSAC_CI_APP_PRIVATE_KEY` organization secrets for that upload.
+On cancellation, clone teardown takes priority and diagnostic upload is skipped.
 Provision the runner account with `~/.config/osac-assisted/pull-secret.json`
 and `~/.config/osac-assisted/aap-license.zip`, owned by that account with mode
 `0600`; the containing directory must be owned by the account. The job copies
@@ -223,6 +224,9 @@ them into its temporary workspace and stages pull-secret registry auth through
 the helper. The runner and root Podman auth paths are scoped to the workflow
 run; existing shared registry logins are left in place. This path does not use
 Vault or snapshot registry credentials.
+The artifact release gate reads the provisioned pull secret for exact-value
+redaction after the temporary copy is removed; publication fails if that source
+file is unavailable.
 The helper loads root's cluster-tool key into a short-lived SSH agent for
 source capture and clone boot.
 For MNO boots, its root-owned watchdog approves only CSRs whose signer,

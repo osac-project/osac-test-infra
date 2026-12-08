@@ -488,15 +488,6 @@ jobs:
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
           junit-path: ${{ runner.temp }}/test-output/junit.xml
 
-      - name: Gather cluster logs after cancellation
-        if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
-        uses: ./.github/actions/collect-artifacts
-        with:
-          namespace: ${{ inputs.namespace }}
-          kubeconfig-path: ${{ runner.temp }}/kubeconfig
-          junit-path: ${{ runner.temp }}/test-output/junit.xml
-          timeout-seconds: "120"
-
       - name: Teardown
         id: teardown
         if: always()
@@ -508,22 +499,12 @@ jobs:
         run: bash .github/scripts/teardown-assisted.sh
 
       - name: Scan and upload private artifacts
-        id: upload
         if: always() && !cancelled()
         uses: ./.github/actions/upload-artifacts
         with:
           artifact-name: osac-logs-full-install-${{ github.run_id }}
+          known-secret-files: ${{ env.OSAC_ASSISTED_SOURCE_SECRET }}
+          require-known-secret-files: "true"
           private-repo: osac-project/osac-ci-artifacts
           private-repo-app-id: ${{ secrets.osac-ci-app-id }}
           private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
-
-      - name: Scan and upload private artifacts after cancellation
-        if: cancelled() && (steps.upload.outcome == 'skipped' || steps.upload.outcome == 'cancelled')
-        timeout-minutes: 3
-        uses: ./.github/actions/upload-artifacts
-        with:
-          artifact-name: osac-logs-full-install-${{ github.run_id }}
-          private-repo: osac-project/osac-ci-artifacts
-          private-repo-app-id: ${{ secrets.osac-ci-app-id }}
-          private-repo-app-key: ${{ secrets.osac-ci-app-private-key }}
-          overwrite: "true"

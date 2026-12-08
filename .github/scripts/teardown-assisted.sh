@@ -7,6 +7,20 @@ set -euo pipefail
 
 : "${E2E_IMAGE:?E2E_IMAGE is required}"
 
+# Remove staged credentials before cluster-tool destroy, which may take most
+# of the remaining cancellation window.
+rm -f "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip" "$RUNNER_TEMP/kubeconfig"
+auth_cleaned=false
+for attempt in 1 2 3; do
+  if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-clean \
+      "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"; then
+    auth_cleaned=true
+    break
+  fi
+  echo "Registry auth cleanup failed (attempt ${attempt}/3)." >&2
+  sleep 2
+done
+
 # --- Destroy cluster clone ---
 clone_destroyed=false
 if [[ -n "${CLONE_NAME:-}" ]]; then
@@ -36,18 +50,7 @@ if [[ -n "${CLONE_NAME:-}" ]]; then
   fi
 fi
 
-# --- Clean up temporary files ---
-rm -f "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip" "$RUNNER_TEMP/kubeconfig"
-auth_cleaned=false
-for attempt in 1 2 3; do
-  if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-clean \
-      "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"; then
-    auth_cleaned=true
-    break
-  fi
-  echo "Registry auth cleanup failed (attempt ${attempt}/3)." >&2
-  sleep 2
-done
+# --- Clean up remaining temporary files ---
 rm -rf "$RUNNER_TEMP/osac-source"
 podman rmi "${E2E_IMAGE}" 2>/dev/null || true
 

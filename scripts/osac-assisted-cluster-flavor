@@ -165,14 +165,19 @@ PY_HOSTS
 
 cleanup_source_cluster() {
   local status=$?
+  local cleanup_failed=0
   local tfvars="${ATI_DIR}/build/terraform/${DOMAIN_PREFIX}/baremetal/terraform.tfvars.json"
   local primary_network=""
   local secondary_network=""
   local source_iso=""
-  local domain pool network volume
+  local domain pool network volume resource_type resource_name remaining
+  local -a list_command
   trap - EXIT INT TERM
   rm -f -- "${RUN_WORKDIR}/pull-secret.json" || true
-  update_source_host_alias remove || true
+  if ! update_source_host_alias remove; then
+    echo "::error::Could not remove the Assisted source host alias."
+    cleanup_failed=1
+  fi
   if [[ -d "${ATI_DIR}" ]]; then
     echo "Cleaning Assisted Test Infra resources for '${CLUSTER_ID}'..."
     if [[ -s "${tfvars}" ]] && jq -e . "${tfvars}" >/dev/null 2>&1; then
@@ -198,7 +203,10 @@ cleanup_source_cluster() {
     local storage_dir="/var/lib/libvirt/images/${DOMAIN_PREFIX}"
     if [[ -d "${storage_dir}" && ! -L "${storage_dir}" &&
           "$(stat -c '%u' "${storage_dir}")" == 0 ]]; then
-      rm -rf -- "${storage_dir}"
+      if ! rm -rf -- "${storage_dir}"; then
+        echo "::error::Could not remove Assisted source storage '${storage_dir}'."
+        cleanup_failed=1
+      fi
     fi
     while IFS= read -r network; do
       [[ "${network}" == "${DOMAIN_PREFIX}"* ||
@@ -209,10 +217,42 @@ cleanup_source_cluster() {
     done < <(virsh -c qemu:///system net-list --all --name)
     if [[ "${source_iso}" == /tmp/test_images/test-infra-infra-env-*-installer-image.iso &&
           -f "${source_iso}" && ! -L "${source_iso}" ]]; then
-      rm -f -- "${source_iso}"
+      if ! rm -f -- "${source_iso}"; then
+        echo "::error::Could not remove the Assisted source installer ISO."
+        cleanup_failed=1
+      fi
     fi
     delete_hub_namespace
-    rm -rf "${ATI_DIR}"
+    if ! rm -rf -- "${ATI_DIR}"; then
+      echo "::error::Could not remove the Assisted Test Infra work directory."
+      cleanup_failed=1
+    fi
+  fi
+  for resource_type in domain pool network; do
+    case "${resource_type}" in
+      domain) list_command=(virsh -c qemu:///system list --all --name) ;;
+      pool) list_command=(virsh -c qemu:///system pool-list --all --name) ;;
+      network) list_command=(virsh -c qemu:///system net-list --all --name) ;;
+    esac
+    if ! remaining=$("${list_command[@]}"); then
+      echo "::error::Could not verify Assisted source ${resource_type} cleanup."
+      cleanup_failed=1
+      continue
+    fi
+    while IFS= read -r resource_name; do
+      if [[ "${resource_type}" == network ]]; then
+        [[ "${resource_name}" == "${DOMAIN_PREFIX}"* ||
+           ( -n "${primary_network}" && "${resource_name}" == "${primary_network}" ) ||
+           ( -n "${secondary_network}" && "${resource_name}" == "${secondary_network}" ) ]] || continue
+      else
+        [[ "${resource_name}" == "${DOMAIN_PREFIX}"* ]] || continue
+      fi
+      echo "::error::Assisted source ${resource_type} '${resource_name}' remains after cleanup."
+      cleanup_failed=1
+    done <<< "${remaining}"
+  done
+  if [[ "${cleanup_failed}" -ne 0 && "${status}" -eq 0 ]]; then
+    status=1
   fi
   if [[ "${status}" -ne 0 || "${CLUSTER_TOPOLOGY}" == sno ||
         ! -s "${RUN_WORKDIR}/flavor-name" ]]; then
