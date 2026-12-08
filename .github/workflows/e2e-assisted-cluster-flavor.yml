@@ -12,8 +12,8 @@ on:
           - mno
         default: sno
       test-suite:
-        description: E2E suite under tests/e2e (default vmaas/sanity)
-        required: false
+        description: VMaaS E2E suite under tests/e2e/vmaas (default vmaas/sanity)
+        required: true
         type: string
         default: "vmaas/sanity"
       test-filter:

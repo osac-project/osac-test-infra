@@ -208,7 +208,8 @@ jobs:
 
 The on-demand Assisted flavor workflow runs on the `osac-ci-large` label.
 Its default E2E selection is the real `tests/e2e/vmaas/sanity` suite from the
-OSAC monorepo; the job records the source commit SHA. The `osac-ref` input
+OSAC monorepo. The `test-suite` input accepts only existing VMaaS suites under
+`tests/e2e/vmaas`; the job records the source commit SHA. The `osac-ref` input
 selects one commit for both installation and E2E tests.
 It uses a fixed root-owned helper through polkit for source-cluster creation,
 flavor capture, cluster-tool operations, and kubeconfig staging. The on-demand
