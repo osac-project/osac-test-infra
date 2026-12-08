@@ -170,3 +170,24 @@ def test_the_audit_asks_for_the_token_at_each_request_and_retry(monkeypatch):
     given = audit.GitHub("mine")
     given._urlopen("https://api.github.invalid/x")
     assert sent[-1] == "token mine", "a token handed to the client is kept"
+
+
+def test_the_retry_delay_starts_when_the_renewal_failed(app, monkeypatch):
+    """An attempt that took longer than the delay must not be retried at once."""
+    module, _ = app
+    clock = [time.time()]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    attempts = []
+
+    def slow_failure():
+        attempts.append(clock[0])
+        clock[0] += module.RETRY_AFTER_SECONDS + 30
+        raise OSError("timed out")
+
+    monkeypatch.setattr(module, "_new_token", slow_failure)
+    assert module.token("personal") == "personal"
+    assert module.token("personal") == "personal"
+    assert len(attempts) == 1
+    clock[0] += module.RETRY_AFTER_SECONDS + 1
+    assert module.token("personal") == "personal"
+    assert len(attempts) == 2
