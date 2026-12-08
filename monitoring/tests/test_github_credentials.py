@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -118,18 +118,55 @@ def test_the_collectors_ask_for_the_token_at_each_request(monkeypatch):
     assert ci_observe_trends.ArtifactFetcher().headers["Authorization"] == "Bearer fourth"
 
 
-def test_the_exporter_builds_its_headers_from_the_current_token(monkeypatch):
-    monkeypatch.syspath_prepend(str(SCRIPTS))
-    spec = importlib.util.spec_from_file_location("workflow_exporter_credentials", SCRIPTS / "workflow-exporter.py")
-    module = sys.modules.get("workflow_exporter")
-    if module is None:
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    exporter = module.WorkflowExporter.__new__(module.WorkflowExporter)
+def test_the_exporter_builds_its_headers_from_the_current_token(wfe, monkeypatch):
+    exporter = wfe.WorkflowExporter.__new__(wfe.WorkflowExporter)
     exporter._headers = None
     issued = iter(["one", "two"])
-    monkeypatch.setattr(module.github_credentials, "token", lambda fallback=None: next(issued))
+    monkeypatch.setattr(wfe.github_credentials, "token", lambda fallback=None: next(issued))
     assert exporter.headers["Authorization"] == "token one"
     assert exporter.headers["Authorization"] == "token two"
     exporter.headers = {"Authorization": "token given"}
     assert exporter.headers == {"Authorization": "token given"}
+
+
+def test_a_token_that_expired_while_renewal_was_failing_is_not_used(app, monkeypatch):
+    """A failing renewal can take as long as its timeouts: judge the old token by the time after it."""
+    module, _ = app
+    assert module.token("personal") == "app-token-1"
+    clock = [time.time()]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    module._cache["expires"] = clock[0] + 40
+
+    def slow_failure():
+        clock[0] += 90
+        raise OSError("timed out")
+
+    monkeypatch.setattr(module, "_new_token", slow_failure)
+    assert module.token("personal") == "personal"
+
+
+def test_the_audit_asks_for_the_token_at_each_request_and_retry(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import ci_observe_audit as audit
+    import github_credentials
+
+    issued = iter(["first", "second", "third"])
+    monkeypatch.setattr(github_credentials, "token", lambda fallback=None: next(issued))
+    monkeypatch.setattr(audit, "RETRY_PAUSES", (0,))
+    sent = []
+
+    def urlopen(request, timeout):
+        sent.append(request.get_header("Authorization"))
+        if len(sent) == 1:
+            raise OSError("connection reset")
+        answer = io.BytesIO(b"{}")
+        answer.headers = {}
+        return answer
+
+    monkeypatch.setattr(audit.urllib.request, "urlopen", urlopen)
+    audit.GitHub()._urlopen("https://api.github.invalid/x")
+    assert sent == ["token first", "token second"]
+
+    given = audit.GitHub("mine")
+    given._urlopen("https://api.github.invalid/x")
+    assert sent[-1] == "token mine", "a token handed to the client is kept"

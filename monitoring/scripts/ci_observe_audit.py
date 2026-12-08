@@ -121,11 +121,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, token, fetch=None, download=None):
-        self.token = token
+    def __init__(self, token=None, fetch=None, download=None):
+        self._given_token = token
         self.calls = 0
         self._fetch = fetch or self._urlopen
         self._download = download or self._urlopen_file
+
+    @property
+    def token(self):
+        """A token handed to the client, or else the current one: an app token
+        expires within the hour, so each request asks again."""
+        if self._given_token is not None:
+            return self._given_token
+        return github_credentials.token(os.getenv("PRIVATE_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
 
     def _urlopen_file(self, url, limit):
         """The body behind url in a temporary file, or None when it is larger
@@ -169,13 +177,12 @@ class GitHub:
         return self._download(url, limit)
 
     def _urlopen(self, url, body=None):
-        headers = {"Authorization": f"token {self.token}", "Accept": "application/vnd.github+json"}
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+        data = None if body is None else json.dumps(body).encode()
         for attempt in range(len(RETRY_PAUSES) + 1):
+            headers = {"Authorization": f"token {self.token}", "Accept": "application/vnd.github+json"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     return json.load(response), response.headers.get("Link") or ""
@@ -1422,10 +1429,9 @@ def main(argv=None, github=None, now=None, api_get=read_api):
     args = parser.parse_args(argv)
     now = now or datetime.now(UTC)
     if github is None:
-        token = github_credentials.token(os.getenv("PRIVATE_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
-        if not token:
+        github = GitHub()
+        if not github.token:
             raise SystemExit("no GitHub credential (the workflow exporter container has one)")
-        github = GitHub(token)
     seed = args.seed if args.seed is not None else int(now.strftime("%Y%m%d"))
     result = {"days": args.days, "now": iso(now), "seed": seed, "repo": args.repo, "e2e": None,
               "window": [], "pull_requests": [], "review_definitions": None}

@@ -93,8 +93,9 @@ def token(fallback: str | None = None) -> str | None:
             except Exception as error:  # noqa: BLE001 - a failure must not stop collection
                 _cache["retry_at"] = now + RETRY_AFTER_SECONDS
                 logger.error("no token from the monitoring GitHub app: %s", error)
-        # An older app token that has not expired yet is still good.
-        if _cache["token"] and _cache["expires"] > now:
+        # An older app token that has not expired yet is still good. Judged by
+        # the time now: a failing renewal can take as long as its timeouts.
+        if _cache["token"] and _cache["expires"] > time.time():
             return _cache["token"]
         return fallback
 
