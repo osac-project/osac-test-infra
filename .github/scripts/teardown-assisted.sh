@@ -9,7 +9,11 @@ set -euo pipefail
 
 # Remove staged credentials before cluster-tool destroy, which may take most
 # of the remaining cancellation window.
-rm -f "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip" "$RUNNER_TEMP/kubeconfig"
+secret_files_cleaned=true
+if ! rm -f "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip" "$RUNNER_TEMP/kubeconfig"; then
+  echo "ERROR: Could not remove staged Assisted credentials." >&2
+  secret_files_cleaned=false
+fi
 auth_cleaned=false
 for attempt in 1 2 3; do
   if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged auth-clean \
@@ -54,11 +58,16 @@ fi
 rm -rf "$RUNNER_TEMP/osac-source"
 podman rmi "${E2E_IMAGE}" 2>/dev/null || true
 
+teardown_status=0
+if [[ "${secret_files_cleaned}" != true ]]; then
+  teardown_status=1
+fi
 if [[ "${auth_cleaned}" != true ]]; then
   echo "ERROR: Job-scoped registry auth was not removed from the runner." >&2
-  exit 1
+  teardown_status=1
 fi
 if [[ "${CLONE_BOOT_ATTEMPTED:-false}" == true && "${clone_destroyed}" != true ]]; then
   echo "ERROR: Clone '${CLONE_NAME}' may remain on the runner." >&2
-  exit 1
+  teardown_status=1
 fi
+exit "${teardown_status}"
