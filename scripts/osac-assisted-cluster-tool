@@ -25,19 +25,50 @@ validate_clone() {
   [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$ ]] || fail "Invalid clone name."
 }
 
-remove_clone_bridges() {
+clone_bridge_names() {
   local clone="$1" links line bridge compact_prefix
   local sno_prefix="br-${clone:0:8}"
   compact_prefix="br-$(printf '%s' "${clone}" | sha256sum | cut -c1-8)"
-  links=$(ip -o link show) || fail "Could not list host bridges after clone destruction."
+  links=$(ip -o link show) || return 1
   while IFS= read -r line; do
     bridge=${line#*: }
     bridge=${bridge%%:*}
     bridge=${bridge%%@*}
     [[ "${bridge}" == "${sno_prefix}" || "${bridge}" == "${compact_prefix}" ]] || continue
+    printf '%s\n' "${bridge}"
+  done <<< "${links}"
+  return 0
+}
+
+remove_clone_bridges() {
+  local bridge bridges
+  bridges=$(clone_bridge_names "$1") || fail "Could not list host bridges after clone destruction."
+  while IFS= read -r bridge; do
+    [[ -n "${bridge}" ]] || continue
     ip link set "${bridge}" down || fail "Could not stop orphaned clone bridge '${bridge}'."
     ip link delete "${bridge}" || fail "Could not remove orphaned clone bridge '${bridge}'."
-  done <<< "${links}"
+  done <<< "${bridges}"
+}
+
+require_no_clone_resources() {
+  local clone="$1" domains networks bridges name
+  domains=$(virsh -c qemu:///system list --all --name) || fail "Could not verify clone domains."
+  networks=$(virsh -c qemu:///system net-list --all --name) || fail "Could not verify clone networks."
+  bridges=$(clone_bridge_names "${clone}") || fail "Could not verify clone bridges."
+  for name in "test-infra-cluster-${clone}-master-0" \
+              "test-infra-cluster-${clone}-master-0-0" \
+              "test-infra-cluster-${clone}-master-0-1" \
+              "test-infra-cluster-${clone}-master-0-2"; do
+    if grep -Fxq -- "${name}" <<< "${domains}"; then
+      fail "Clone domain '${name}' remains after destruction."
+    fi
+  done
+  for name in "test-infra-net-${clone}" "test-infra-secondary-network-${clone}"; do
+    if grep -Fxq -- "${name}" <<< "${networks}"; then
+      fail "Clone network '${name}' remains after destruction."
+    fi
+  done
+  [[ -z "${bridges}" ]] || fail "A clone bridge remains after destruction."
 }
 
 case "${1:-}" in
@@ -51,6 +82,7 @@ case "${1:-}" in
     flavor=$(jq -r --arg clone "$2" '.clones[$clone].flavor // empty' /root/.config/cluster-tool/state.json) ||
       fail "Could not inspect cluster-tool clone ownership."
     if [[ -z "${flavor}" ]]; then
+      require_no_clone_resources "$2"
       echo "No Assisted clone state for '$2'; nothing to destroy."
       exit 0
     fi
@@ -58,6 +90,7 @@ case "${1:-}" in
       fail "Refusing to destroy a clone not created by the Assisted workflow."
     /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
     remove_clone_bridges "$2"
+    require_no_clone_resources "$2"
     ;;
   boot)
     [[ $# -eq 4 ]] ||
