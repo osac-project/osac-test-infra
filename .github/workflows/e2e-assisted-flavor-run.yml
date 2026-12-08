@@ -182,30 +182,13 @@ jobs:
           exec 9>&-
           echo "Released flavor lock."
 
-          # --- Clean up stale clone resources ---
-          # Destroy any leftover clone from a previous run attempt, then
-          # remove orphaned Linux bridges that survive virsh net-destroy
-          # (e.g. from interrupted teardowns). Only targets bridges matching
-          # this clone's truncated name — safe with concurrent jobs.
+          # Destroy any leftover clone from a previous run attempt.
           clone_destroyed=false
           if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}" 2>&1; then
             clone_destroyed=true
           fi
           if [[ "${clone_destroyed}" == true && "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
             /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
-          fi
-          if [[ "${clone_destroyed}" == true ]]; then
-            SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
-            COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
-            while IFS= read -r bridge; do
-              if [[ "${bridge}" == "${SNO_BRIDGE_PREFIX}"* || "${bridge}" == "${COMPACT_BRIDGE_PREFIX}"* ]]; then
-                echo "Removing stale bridge ${bridge}..."
-                /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-down "${bridge}" 2>/dev/null || true
-                /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-delete "${bridge}" 2>/dev/null || true
-              fi
-            done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
-          else
-            echo "Preserving clone bridges because stale clone destruction failed."
           fi
 
       - name: Boot cluster clone

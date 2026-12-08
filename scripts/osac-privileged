@@ -113,14 +113,6 @@ case "${1:-}" in
        -d "${data_root}/overlays" ]] || fail "Invalid root cluster-tool overlay directory."
     exec df -B1 --output=avail -- "${data_root}/overlays"
     ;;
-  bridge-down|bridge-delete)
-    [[ $# -eq 2 && "$2" =~ ^br-[a-zA-Z0-9_.-]{1,12}$ ]] ||
-      fail "Expected one br-* interface name."
-    if [[ "$1" == "bridge-down" ]]; then
-      exec /usr/sbin/ip link set "$2" down
-    fi
-    exec /usr/sbin/ip link delete "$2"
-    ;;
   *)
     fail "Unsupported action."
     ;;

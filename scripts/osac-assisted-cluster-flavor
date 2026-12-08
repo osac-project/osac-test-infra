@@ -25,7 +25,7 @@ case "${ACTION}" in
        -s /root/.config/cluster-tool/cluster-tool.key &&
        -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
       fail "cluster-tool is not configured for root on this runner."
-    for command in git make kind skipper podman virsh terraform oc jq unzip qemu-img guestfish virt-ls virt-cat chronyc ssh-agent ssh-add; do
+    for command in git make kind skipper podman virsh terraform oc jq unzip qemu-img guestfish virt-ls virt-cat chronyc ssh-agent ssh-add ip; do
       command -v "${command}" >/dev/null 2>&1 || fail "Missing host prerequisite: ${command}."
     done
     systemctl is-active --quiet chronyd &&

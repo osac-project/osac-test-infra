@@ -25,6 +25,21 @@ validate_clone() {
   [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$ ]] || fail "Invalid clone name."
 }
 
+remove_clone_bridges() {
+  local clone="$1" links line bridge compact_prefix
+  local sno_prefix="br-${clone:0:8}"
+  compact_prefix="br-$(printf '%s' "${clone}" | sha256sum | cut -c1-8)"
+  links=$(ip -o link show) || fail "Could not list host bridges after clone destruction."
+  while IFS= read -r line; do
+    bridge=${line#*: }
+    bridge=${bridge%%:*}
+    bridge=${bridge%%@*}
+    [[ "${bridge}" == "${sno_prefix}" || "${bridge}" == "${compact_prefix}" ]] || continue
+    ip link set "${bridge}" down || fail "Could not stop orphaned clone bridge '${bridge}'."
+    ip link delete "${bridge}" || fail "Could not remove orphaned clone bridge '${bridge}'."
+  done <<< "${links}"
+}
+
 case "${1:-}" in
   flavors)
     [[ $# -eq 1 ]] || fail "Usage: osac-assisted-cluster-tool flavors"
@@ -33,7 +48,16 @@ case "${1:-}" in
   destroy)
     [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool destroy CLONE"
     validate_clone "$2"
-    exec /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
+    flavor=$(jq -r --arg clone "$2" '.clones[$clone].flavor // empty' /root/.config/cluster-tool/state.json) ||
+      fail "Could not inspect cluster-tool clone ownership."
+    if [[ -z "${flavor}" ]]; then
+      echo "No Assisted clone state for '$2'; nothing to destroy."
+      exit 0
+    fi
+    [[ "${flavor}" =~ ^osac-(sno|mno)-[1-9][0-9]*-[1-9][0-9]*$ ]] ||
+      fail "Refusing to destroy a clone not created by the Assisted workflow."
+    /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
+    remove_clone_bridges "$2"
     ;;
   boot)
     [[ $# -eq 4 ]] ||

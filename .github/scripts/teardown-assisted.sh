@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Destroy the cluster clone, remove orphaned bridges, clean up temporary
-# files, and remove the test container image.
+# Destroy the cluster clone, clean up temporary files, and remove the test
+# container image.
 #
 # Required env: E2E_IMAGE
 set -euo pipefail
@@ -38,20 +38,6 @@ if [[ -n "${CLONE_NAME:-}" ]]; then
     /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}" 2>/dev/null || true
   fi
 
-  # Remove orphaned bridges left behind by either SNO or compact teardown.
-  if [[ "${clone_destroyed}" == true ]]; then
-    SNO_BRIDGE_PREFIX="br-${CLONE_NAME:0:8}"
-    COMPACT_BRIDGE_PREFIX="br-$(printf '%s' "${CLONE_NAME}" | sha256sum | cut -c1-8)"
-    while IFS= read -r bridge; do
-      if [[ "${bridge}" == "${SNO_BRIDGE_PREFIX}"* || "${bridge}" == "${COMPACT_BRIDGE_PREFIX}"* ]]; then
-        echo "Removing orphaned bridge ${bridge}..."
-        /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-down "${bridge}" 2>/dev/null || true
-        /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged bridge-delete "${bridge}" 2>/dev/null || true
-      fi
-    done < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//')
-  else
-    echo "Preserving clone bridges because clone destruction failed."
-  fi
 fi
 
 # --- Clean up remaining temporary files ---
