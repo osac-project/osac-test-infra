@@ -92,6 +92,13 @@ on:
         required: false
         type: string
         default: ""
+      osac-cli-image:
+        description: >-
+          Published Fulfillment image used by the CLI extraction fallback.
+          Defaults to ghcr.io/osac-project/fulfillment-service:latest.
+        required: false
+        type: string
+        default: ""
       fork-pr-author-association:
         description: "PR author_association from the caller (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, etc). Passed by callers for fork PR authorization since github.event context is not inherited by reusable workflows."
         required: false
@@ -529,17 +536,17 @@ jobs:
       # ── CLI fallback: extract from the published fulfillment-service image ──
       # When no component build produced an OSAC CLI binary (e.g. the
       # default empty-components path from osac-test-infra main triggers),
-      # extract one from the latest published fulfillment-service image so
-      # the CLI always matches what is deployed.  Without this, the
-      # test-image Containerfile falls back to the latest GitHub release,
+      # extract one from the selected published fulfillment-service image.
+      # The test-image Containerfile otherwise uses the latest GitHub release,
       # which can be days behind main and may lack flags that the HEAD test
       # code depends on (e.g. osac-project/osac#1061 renamed --cores to
       # --vcpus, causing "unknown flag" failures — see osac#1015).
       - name: Extract OSAC CLI from published image (fallback)
         if: env.OSAC_CLI_BIN == ''
+        env:
+          IMAGE: ${{ inputs.osac-cli-image || 'ghcr.io/osac-project/fulfillment-service:latest' }}
         run: |
           echo "::group::Extract OSAC CLI from published image"
-          IMAGE="ghcr.io/osac-project/fulfillment-service:latest"
           echo "Pulling ${IMAGE}..."
           podman pull "${IMAGE}"
           cli_container=$(podman create "${IMAGE}")

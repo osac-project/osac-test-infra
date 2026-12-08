@@ -95,7 +95,14 @@ on:
         description: >-
           CLI release version (e.g. 0.0.73), secondary to a supplied image binary.
           Uses the component-built CLI, or extracts it from the published
-          fulfillment-service:latest image when no component CLI was built.
+          image selected by osac-cli-image when no component CLI was built.
+        required: false
+        type: string
+        default: ""
+      osac-cli-image:
+        description: >-
+          Published Fulfillment image used by the CLI extraction fallback.
+          Defaults to ghcr.io/osac-project/fulfillment-service:latest.
         required: false
         type: string
         default: ""
@@ -532,9 +539,10 @@ jobs:
 
       - name: Extract OSAC CLI from published image (fallback)
         if: env.OSAC_CLI_BIN == ''
+        env:
+          IMAGE: ${{ inputs.osac-cli-image || 'ghcr.io/osac-project/fulfillment-service:latest' }}
         run: |
           echo "::group::Extract OSAC CLI from published image"
-          IMAGE="ghcr.io/osac-project/fulfillment-service:latest"
           echo "Pulling ${IMAGE}..."
           podman pull "${IMAGE}"
           cli_container=$(podman create "${IMAGE}")
