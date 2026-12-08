@@ -116,7 +116,9 @@ jobs:
           set -uo pipefail
           REGISTRY="${HOME}/.monitoring-server/config/remote-runners.txt"
           KEY="${HOME}/.monitoring-server/.ssh/monitoring_ed25519"
-          SYNC_DIR="${HOME}/.monitoring-server-repo-sync"
+          # Relative to the home directory on the agent: its github-runner
+          # user does not share this runner's home.
+          SYNC_DIR=".monitoring-server-repo-sync"
           KNOWN_HOSTS="${HOME}/.monitoring-server/.ssh/known_hosts"
 
           if [[ ! -s "${REGISTRY}" ]]; then
@@ -187,7 +189,7 @@ jobs:
             fi
 
             if ! ssh "${SSH_OPTS[@]}" "github-runner@${host}" \
-                 "MONITORING_REPO_DIR=${SYNC_DIR}/monitoring bash ${SYNC_DIR}/monitoring/scripts/monitoring-setup.sh --update-agent" < /dev/null; then
+                 "MONITORING_REPO_DIR=\$HOME/${SYNC_DIR}/monitoring bash ${SYNC_DIR}/monitoring/scripts/monitoring-setup.sh --update-agent" < /dev/null; then
               echo "ERROR: --update-agent on ${label} (${host}) failed"
               FAILED_HOSTS+=("${label}")
               continue
