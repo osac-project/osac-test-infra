@@ -272,11 +272,11 @@ full incident writeups and fixes.
 **Vault secrets** (KV v2, paths shown in raw `secret/data/...` form as used
 by the ACL policy below and by `vault-action` in the workflow — note that
 the `vault kv` CLI subcommand omits the `data/` segment itself, e.g.
-`vault kv get secret/osac/monitoring/github-token`; read via the same
-`osac-e2e` AppRole `e2e-vmaas.yml` uses — reused deliberately rather than
-provisioning a second AppRole, since the actual trust boundary is "who can
-run workflows as `github-runner` on `osac-ci-1`", which a second role on
-the same box doesn't narrow):
+`vault kv get secret/osac/monitoring/github-token`). They are read through
+the `osac-monitoring` AppRole, which only the `monitoring` user on
+`osac-ci-1` holds. The central stack and the `monitoring-central` runner run
+as that user; the runner is in the `monitoring-central` runner group, which
+admits only the monitoring workflows on `main`):
 
 | Path | Field(s) | Used for |
 |---|---|---|
@@ -284,10 +284,10 @@ the same box doesn't narrow):
 | `secret/data/osac/monitoring/slack-webhook-url` | `url` | Alertmanager's Slack webhook |
 | `secret/data/osac/monitoring/grafana-oauth` | `client_id`, `client_secret`, `root_url`, `admin_password` | Grafana GitHub OAuth + root URL + admin password |
 
-Each path is granted individually in the `osac-e2e` policy
-(`vault/scripts/vault-setup.sh`), not as a wildcard, so adding unrelated
-monitoring secrets later doesn't implicitly grant this AppRole access to
-them.
+Each path is granted individually in the `osac-monitoring` policy
+(`vault/scripts/vault-setup.sh`). The `osac-e2e` role, which every runner job
+holds, reads none of the three above; of the monitoring secrets it has only
+`slack-bot`, for e2e failure alerts.
 
 ### The ci-observe live OTLP ingest (Caddy vhost + HAProxy route)
 
@@ -309,7 +309,7 @@ from this repository:
    - the `CI_OBSERVE_OTLP_HASH` environment variable,
    - the machine-local secret file
      `~/.monitoring-server/secrets/ci-observe-otlp-hash` (one line: the
-     bcrypt hash; create it root- or `github-runner`-readable, mode 600),
+     bcrypt hash; create it root- or `monitoring`-readable, mode 600),
    - the hash already present in the deployed live Caddyfile — so a
      re-deploy keeps the live credential instead of clobbering it.
 
@@ -352,7 +352,7 @@ from this repository:
    purpose: every hop in the routing path is loopback TCP, and rootless
    podman's (pasta) cross-container networking silently ate OTLP in the
    earlier container-based router attempts. Because it is a system unit
-   under `/etc/systemd/system/`, the `github-runner` user that runs
+   under `/etc/systemd/system/`, the `monitoring` user that runs
    `monitoring-setup.sh` cannot deploy it; run
    `sudo monitoring/scripts/deploy-otelcol-router.sh` on the central
    machine instead (it extracts the pinned otelcol-contrib 0.164.0 binary
