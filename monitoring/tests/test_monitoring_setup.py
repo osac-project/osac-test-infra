@@ -252,9 +252,20 @@ def test_the_internet_facing_vhost_never_reaches_the_mcp_server():
     assert "reverse_proxy 127.0.0.1:9105" in relay
 
 
-def test_the_relay_certificate_is_installed_only_as_a_pair(tmp_path):
-    """deploy_caddyfile ships a Caddyfile that loads this pair; without it the
-    function must fail so the deployed Caddyfile stays in place."""
+def make_pair(directory: Path) -> tuple[str, str]:
+    directory.mkdir()
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=relay",
+         "-keyout", str(directory / "key"), "-out", str(directory / "crt")],
+        check=True, capture_output=True,
+    )
+    return (directory / "crt").read_text(), (directory / "key").read_text()
+
+
+def test_only_a_usable_relay_certificate_pair_is_installed(tmp_path):
+    """deploy_caddyfile ships a Caddyfile that loads this pair, and Caddy
+    refuses the whole config when it cannot: anything unusable must fail the
+    function so the deployed Caddyfile stays in place."""
     function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
     assert function, "install_relay_certificate must stay a top-level function"
 
@@ -264,13 +275,26 @@ def test_the_relay_certificate_is_installed_only_as_a_pair(tmp_path):
             env={**os.environ, "MONITORING_HOME": str(tmp_path)},
         ).returncode
 
+    crt, key = make_pair(tmp_path / "first")
+    _, other_key = make_pair(tmp_path / "second")
     certs = tmp_path / "certs"
     certs.mkdir()
-    (certs / "grafana.crt").write_text("certificate")
-    assert run() != 0, "a certificate without its key must not count"
-
-    (certs / "grafana.key").write_text("key")
-    assert run() == 0
     installed = tmp_path / "data" / "caddy" / "relay-tls"
-    assert (installed / "relay.crt").read_text() == "certificate"
+
+    (certs / "grafana.crt").write_text(crt)
+    assert run() != 0, "a certificate without its key"
+    for bad_crt, bad_key, why in (
+        (crt, other_key, "another certificate's key"),
+        ("not a certificate", key, "a damaged certificate"),
+        (crt, "not a key", "a damaged key"),
+    ):
+        (certs / "grafana.crt").write_text(bad_crt)
+        (certs / "grafana.key").write_text(bad_key)
+        assert run() != 0, why
+        assert not installed.exists(), why
+
+    (certs / "grafana.crt").write_text(crt)
+    (certs / "grafana.key").write_text(key)
+    assert run() == 0
+    assert (installed / "relay.crt").read_text() == crt
     assert (installed / "relay.key").stat().st_mode & 0o777 == 0o600

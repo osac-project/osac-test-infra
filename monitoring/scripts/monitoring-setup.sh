@@ -346,6 +346,11 @@ install_relay_certificate() {
     local certs="${MONITORING_HOME}/certs"
     local target="${MONITORING_HOME}/data/caddy/relay-tls"
     [[ -r "${certs}/grafana.crt" && -r "${certs}/grafana.key" ]] || return 1
+    # Readable is not enough: a damaged or mismatched pair is refused too.
+    local cert_public key_public
+    cert_public="$(openssl x509 -in "${certs}/grafana.crt" -noout -pubkey 2>/dev/null)" || return 1
+    key_public="$(openssl pkey -in "${certs}/grafana.key" -pubout -passin pass: 2>/dev/null)" || return 1
+    [[ "${cert_public}" == "${key_public}" ]] || return 1
     # Chained: the caller tests this function, which suspends "set -e" here.
     mkdir -p "${target}" &&
         chmod 700 "${target}" &&
@@ -402,7 +407,7 @@ deploy_caddyfile() {
     fi
 
     if ! install_relay_certificate; then
-        echo "  WARNING: no relay certificate at ${MONITORING_HOME}/certs/grafana.{crt,key} --" \
+        echo "  WARNING: no usable relay certificate pair at ${MONITORING_HOME}/certs/grafana.{crt,key} --" \
              "leaving the deployed Caddyfile untouched."
         return 0
     fi
