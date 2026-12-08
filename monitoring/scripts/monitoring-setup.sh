@@ -351,11 +351,26 @@ install_relay_certificate() {
     cert_public="$(openssl x509 -in "${certs}/grafana.crt" -noout -pubkey 2>/dev/null)" || return 1
     key_public="$(openssl pkey -in "${certs}/grafana.key" -pubout -passin pass: 2>/dev/null)" || return 1
     [[ "${cert_public}" == "${key_public}" ]] || return 1
-    # Chained: the caller tests this function, which suspends "set -e" here.
-    mkdir -p "${target}" &&
-        chmod 700 "${target}" &&
-        install -m 644 "${certs}/grafana.crt" "${target}/relay.crt" &&
-        install -m 600 "${certs}/grafana.key" "${target}/relay.key"
+    # The deployed Caddyfile may already load this pair, so replace it as a
+    # whole: stage both files, then swap the directory. Each step is checked
+    # because the caller tests this function, which suspends "set -e" here.
+    local staged="${target}.new" previous="${target}.old"
+    rm -rf "${staged}" "${previous}" || return 1
+    if ! { install -d -m 700 "${staged}" &&
+        install -m 644 "${certs}/grafana.crt" "${staged}/relay.crt" &&
+        install -m 600 "${certs}/grafana.key" "${staged}/relay.key"; }; then
+        rm -rf "${staged}"
+        return 1
+    fi
+    if [[ -d "${target}" ]]; then
+        mv "${target}" "${previous}" || return 1
+    fi
+    if ! mv "${staged}" "${target}"; then
+        [[ -d "${previous}" ]] && mv "${previous}" "${target}"
+        rm -rf "${staged}"
+        return 1
+    fi
+    rm -rf "${previous}"
 }
 
 deploy_caddyfile() {

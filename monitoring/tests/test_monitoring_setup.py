@@ -16,8 +16,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 MONITORING = Path(__file__).resolve().parents[1]
 SCRIPT = MONITORING / "scripts" / "monitoring-setup.sh"
@@ -298,3 +301,55 @@ def test_only_a_usable_relay_certificate_pair_is_installed(tmp_path):
     assert run() == 0
     assert (installed / "relay.crt").read_text() == crt
     assert (installed / "relay.key").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    ("tool", "failing_argument"),
+    [("install", "*relay.key"), ("mv", "*relay-tls.new")],
+    ids=["copying-the-key-fails", "swapping-the-pair-in-fails"],
+)
+def test_a_failed_replacement_keeps_the_previous_relay_pair(tmp_path, tool, failing_argument):
+    """The deployed Caddyfile already loads these files, and the deploy goes on
+    to restart Caddy: a replacement that fails part-way must not leave a new
+    certificate beside the old key."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+    fake = tmp_path / "bin"
+    fake.mkdir()
+
+    def run(path=os.environ["PATH"]):
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path), "PATH": path},
+        ).returncode
+
+    def provision(name):
+        crt, key = make_pair(tmp_path / name)
+        (certs / "grafana.crt").write_text(crt)
+        (certs / "grafana.key").write_text(key)
+        return crt, key
+
+    def deployed():
+        return (installed / "relay.crt").read_text(), (installed / "relay.key").read_text()
+
+    first = provision("first")
+    assert run() == 0
+    second = provision("second")
+
+    # The real tool, except when an argument matches failing_argument.
+    (fake / tool).write_text(
+        "#!/usr/bin/env bash\n"
+        f'for argument in "$@"; do [[ "${{argument}}" == {failing_argument} ]] && exit 1; done\n'
+        f'exec {shutil.which(tool)} "$@"\n'
+    )
+    (fake / tool).chmod(0o755)
+
+    assert run(f"{fake}:{os.environ['PATH']}") != 0
+    assert deployed() == first
+    assert sorted(p.name for p in installed.parent.iterdir()) == ["relay-tls"], "no staging left behind"
+
+    assert run() == 0
+    assert deployed() == second
