@@ -422,6 +422,24 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/pytest
 ```
 
+### The monitoring GitHub app
+
+The collectors can read GitHub with a read-only app instead of a personal
+token. Its permissions are Actions, Issues, Pull requests and Metadata
+(read) on repositories and Self-hosted runners (read) on the organization,
+and it must be installed on `osac`, `osac-test-infra` and the private
+artifacts repository `osac-ci-artifacts`.
+
+On the central machine, as the `monitoring` user, put the app id in
+`~/.monitoring-server/secrets/github-app-id` and its private key in
+`~/.monitoring-server/secrets/github-app.pem` (both mode 600). The next
+monitoring deploy gives the exporters the app through Quadlet drop-ins and
+takes the personal token away from the runner exporter. Remove either file and
+deploy again to go back to `PRIVATE_GITHUB_TOKEN`.
+
+`PRIVATE_GITHUB_TOKEN` is still the fallback, and `ci-observe-sync.yml` still
+uses it.
+
 ### The ci-observe MCP server
 
 `monitoring/scripts/ci_observe_mcp.py` serves the ci-observe questions over

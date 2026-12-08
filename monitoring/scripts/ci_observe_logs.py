@@ -110,6 +110,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 
 import ci_observe_phases as phases
+import github_credentials
 from ci_observe_run_evidence import (
     SUITE_ARTIFACTS,
     EvidenceError,
@@ -598,11 +599,12 @@ def main(argv=None):
                              " every line in Loki.")
     args = parser.parse_args(argv)
 
-    if not TOKEN:
-        logger.error("PRIVATE_GITHUB_TOKEN is not set; the artifacts cannot be listed")
+    token = github_credentials.token(TOKEN)
+    if not token:
+        logger.error("no GitHub credential; the artifacts cannot be listed")
         return 1
     now = datetime.now(timezone.utc)
-    headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
     session = requests.Session()
 
     state = open_state(TRENDS_DB)

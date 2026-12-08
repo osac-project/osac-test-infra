@@ -71,6 +71,9 @@ import zipfile
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import github_credentials  # noqa: E402
+
 API = os.getenv("API_URL", "https://api.github.com")
 # The audit makes hundreds of GitHub calls over about half an hour, and one
 # transient answer (a 502 or 504 from GitHub's edge, a secondary rate limit)
@@ -1419,9 +1422,9 @@ def main(argv=None, github=None, now=None, api_get=read_api):
     args = parser.parse_args(argv)
     now = now or datetime.now(UTC)
     if github is None:
-        token = os.getenv("PRIVATE_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN")
+        token = github_credentials.token(os.getenv("PRIVATE_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
         if not token:
-            raise SystemExit("set PRIVATE_GITHUB_TOKEN (the workflow exporter container has it)")
+            raise SystemExit("no GitHub credential (the workflow exporter container has one)")
         github = GitHub(token)
     seed = args.seed if args.seed is not None else int(now.strftime("%Y%m%d"))
     result = {"days": args.days, "now": iso(now), "seed": seed, "repo": args.repo, "e2e": None,

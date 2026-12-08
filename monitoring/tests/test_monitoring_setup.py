@@ -491,3 +491,49 @@ def test_the_relay_pair_is_touched_by_one_run_at_a_time(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert restarted
     assert (saved.with_name("relay-tls") / "relay.crt").read_text() == "saved"
+
+
+def test_the_monitoring_app_is_used_only_with_its_two_files(tmp_path):
+    """With the id and a usable key, drop-ins give the collectors the app and
+    take the personal token from the runner exporter, which would prefer it.
+    Without them the drop-ins go away and the token is used again."""
+    function = re.search(r"(?ms)^configure_monitoring_app\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "configure_monitoring_app must stay a top-level function"
+    home, quadlets, fakes = tmp_path / "home", tmp_path / "quadlets", tmp_path / "bin"
+    secrets = home / "secrets"
+    secrets.mkdir(parents=True)
+    fakes.mkdir()
+    calls = tmp_path / "podman-calls"
+    (fakes / "podman").write_text(f'#!/usr/bin/env bash\necho "$*" >> {calls}\n')
+    (fakes / "podman").chmod(0o755)
+    drop_ins = [quadlets / f"{unit}.container.d" / "github-app.conf"
+                for unit in ("workflow-exporter", "org-runner-exporter")]
+
+    def run():
+        done = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\ninfo() { echo \"$*\"; }\n" + function.group(0)
+             + "\nconfigure_monitoring_app\n"],
+            env={**os.environ, "MONITORING_HOME": str(home), "QUADLET_DIR": str(quadlets),
+                 "PATH": f"{fakes}:{os.environ['PATH']}"},
+            capture_output=True, text=True,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done.stdout
+
+    assert "not configured" in run()
+    assert not any(path.exists() for path in drop_ins)
+
+    (secrets / "github-app-id").write_text("123\n")
+    subprocess.run(["openssl", "genrsa", "-out", str(secrets / "github-app.pem"), "2048"], check=True,
+                   capture_output=True)
+    assert "123 configured" in run()
+    exporter, runners = (path.read_text() for path in drop_ins)
+    assert "Environment=MONITORING_APP_ID=123\n" in exporter
+    assert "github-app.pem:/app/github-app.pem:ro" in exporter
+    assert "Environment=PRIVATE_GITHUB_TOKEN=\n" in runners
+    assert "Secret=monitoring-app-key,type=env,target=GITHUB_PRIVATE_KEY" in runners
+    assert "secret create --replace monitoring-app-key" in calls.read_text()
+
+    (secrets / "github-app.pem").write_text("not a key")
+    assert "not configured" in run()
+    assert not any(path.exists() for path in drop_ins)

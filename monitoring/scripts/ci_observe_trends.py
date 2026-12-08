@@ -93,6 +93,7 @@ import requests
 # sys.path the way workflow-exporter.py does before importing it.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+import github_credentials
 from ci_observe_run_evidence import (
     SUITE_ARTIFACTS,
     CIObserveRunEvidence,
@@ -672,21 +673,32 @@ class ArtifactFetcher:
     """
 
     def __init__(self, token=None, org=ORG, api_url=API_URL, reserve=None):
-        self.token = token if token is not None else TOKEN
+        self._given_token = token
         self.org = org
         self.api_url = api_url
         # What GitHub's last answer said is left of the shared budget.
         self.budget = GitHubBudget(GITHUB_RESERVE if reserve is None else reserve)
-        self.headers = {}
-        if self.token:
-            self.headers = {
-                "Authorization": f"Bearer {self.token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            }
         # Read through by CIObserveRunEvidence._download_artifact.
         self.NATIVE_MAX_DOWNLOAD_BYTES = CIObserveRunEvidence.NATIVE_MAX_DOWNLOAD_BYTES
         self._evidence = CIObserveRunEvidence(self)
+
+    @property
+    def token(self):
+        if self._given_token is not None:
+            return self._given_token
+        return github_credentials.token(TOKEN)
+
+    @property
+    def headers(self):
+        """Built for each request: an app token expires within the hour."""
+        token = self.token
+        if not token:
+            return {}
+        return {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
 
     def _update_rate_limit(self, response):
         """The evidence module reports rate-limit headers through its
@@ -1263,8 +1275,8 @@ def main(argv=None):
     args = parse_args(argv)
     exporter_db = args.exporter_db or EXPORTER_DB
     trends_db = args.trends_db or TRENDS_DB
-    if not TOKEN:
-        logger.error("PRIVATE_GITHUB_TOKEN is not set, so no artifact can be downloaded")
+    if not github_credentials.token(TOKEN):
+        logger.error("no GitHub credential, so no artifact can be downloaded")
         return 2
     if not os.path.exists(exporter_db):
         logger.error("the exporter DB %s does not exist", exporter_db)

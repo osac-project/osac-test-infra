@@ -289,6 +289,44 @@ enable_units() {
 # it refuses to run without them (fail fast, with the list of what is
 # missing). Saying so here beats a container restarting every 30 seconds
 # against an empty .env. Used by --central and --update-central alike.
+configure_monitoring_app() {
+    # The read-only monitoring GitHub app, used when its two files are on this
+    # machine: secrets/github-app-id and secrets/github-app.pem (mode 600).
+    # Drop-ins give the collectors the app; without the files they are removed
+    # and the collectors use PRIVATE_GITHUB_TOKEN as before.
+    local id_file="${MONITORING_HOME}/secrets/github-app-id"
+    local key_file="${MONITORING_HOME}/secrets/github-app.pem"
+    local exporter="${QUADLET_DIR}/workflow-exporter.container.d"
+    local runners="${QUADLET_DIR}/org-runner-exporter.container.d"
+    local app_id=""
+    if [[ -r "${id_file}" ]]; then
+        app_id="$(tr -d '[:space:]' < "${id_file}")"
+    fi
+    if ! [[ "${app_id}" =~ ^[0-9]+$ ]] ||
+        ! openssl rsa -in "${key_file}" -passin pass: -check -noout >/dev/null 2>&1; then
+        rm -f "${exporter}/github-app.conf" "${runners}/github-app.conf"
+        info "Monitoring GitHub app not configured: the collectors use PRIVATE_GITHUB_TOKEN."
+        return 0
+    fi
+    # The third-party runner exporter takes the key itself, as a variable, and
+    # prefers a personal token over the app, so that variable is emptied.
+    podman secret create --replace monitoring-app-key "${key_file}" >/dev/null
+    mkdir -p "${exporter}" "${runners}"
+    cat > "${exporter}/github-app.conf" <<APP
+[Container]
+Volume=%h/.monitoring-server/secrets/github-app.pem:/app/github-app.pem:ro,Z
+Environment=MONITORING_APP_ID=${app_id}
+Environment=MONITORING_APP_KEY_FILE=/app/github-app.pem
+APP
+    cat > "${runners}/github-app.conf" <<APP
+[Container]
+Environment=PRIVATE_GITHUB_TOKEN=
+Environment=GITHUB_APP_ID=${app_id}
+Secret=monitoring-app-key,type=env,target=GITHUB_PRIVATE_KEY
+APP
+    info "Monitoring GitHub app ${app_id} configured for the collectors."
+}
+
 start_mcp_if_configured() {
     local mcp_missing="" key value
     for key in MCP_GITHUB_CLIENT_ID MCP_GITHUB_CLIENT_SECRET MCP_GRAFANA_URL \
@@ -768,6 +806,8 @@ if [[ "${MODE}" == "update-central" ]]; then
     # and the span rollup the ci-observe-spans timer runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
        "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+    cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
+       "${MONITORING_HOME}/scripts/github_credentials.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
        "${MONITORING_HOME}/scripts/ci_observe_insights.py"
     # The incident records and their rules; ci_observe_insights imports it.
@@ -842,6 +882,7 @@ if [[ "${MODE}" == "update-central" ]]; then
     # yet started.
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
        "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
+    configure_monitoring_app
     systemctl --user daemon-reload
     while read -r tunnel_unit; do
         [[ -z "${tunnel_unit}" ]] && continue
@@ -1058,6 +1099,8 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
    "${MONITORING_HOME}/scripts/ci_observe_history.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
    "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
+   "${MONITORING_HOME}/scripts/github_credentials.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
    "${MONITORING_HOME}/scripts/ci_observe_insights.py"
 # The incident records and their rules; ci_observe_insights imports it, and
@@ -1139,6 +1182,7 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
        "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
     info "Installed monitoring-tunnel@.service template"
+    configure_monitoring_app
 fi
 
 systemctl --user daemon-reload
