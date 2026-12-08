@@ -92,7 +92,15 @@ trap 'rm -f -- "${RUN_WORKDIR}/pull-secret.json"' EXIT
 ATI_REF=83fab407fb19efe9191e85ecbea5babcc53b8028
 CLUSTER_TOOL_REF=8d3be5059469ec8c6e6d5b224a53eea3864ecdb0
 CLUSTER_ID=$(printf '%s' "${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" | sha256sum | cut -c1-8)
-SOURCE_ISO="/tmp/test_images/osac-assisted-${CLUSTER_ID}-installer-image.iso"
+# ATI makes its ISO directory world-readable. Keep it below the private run
+# directory, separate from the pull secret, so the runner cannot plant a link.
+ISO_DIR="${RUN_WORKDIR}/iso"
+SOURCE_ISO="${ISO_DIR}/installer-image.iso"
+install -d -o root -g root -m 0700 "${ISO_DIR}"
+[[ -d "${ISO_DIR}" && ! -L "${ISO_DIR}" &&
+   "$(stat -c '%u:%a' -- "${ISO_DIR}")" == '0:700' &&
+   ! -e "${SOURCE_ISO}" && ! -L "${SOURCE_ISO}" ]] ||
+  fail "Invalid source ISO directory or pre-existing ISO path."
 ATI_NAMESPACE="osac-e2e-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 ATI_DIR="${RUN_WORKDIR}/assisted-test-infra"
 CLUSTER_TOOL_DIR="${RUN_WORKDIR}/cluster-tool"
@@ -223,20 +231,29 @@ cleanup_source_cluster() {
       virsh -c qemu:///system net-destroy "${network}" >/dev/null 2>&1 || true
       virsh -c qemu:///system net-undefine "${network}" >/dev/null 2>&1 || true
     done < <(virsh -c qemu:///system net-list --all --name)
-    if [[ -e "${SOURCE_ISO}" || -L "${SOURCE_ISO}" ]]; then
-      if [[ -f "${SOURCE_ISO}" && ! -L "${SOURCE_ISO}" ]]; then
-        if ! rm -f -- "${SOURCE_ISO}"; then
-          echo "::error::Could not remove the Assisted source installer ISO."
-          cleanup_failed=1
-        fi
-      else
-        echo "::error::Assisted source installer ISO has an unexpected type."
-        cleanup_failed=1
-      fi
-    fi
     if ! delete_hub_namespace; then
       cleanup_failed=1
     fi
+  fi
+  if [[ -e "${SOURCE_ISO}" || -L "${SOURCE_ISO}" ]]; then
+    if [[ -f "${SOURCE_ISO}" && ! -L "${SOURCE_ISO}" ]]; then
+      if ! rm -f -- "${SOURCE_ISO}"; then
+        echo "::error::Could not remove the Assisted source installer ISO."
+        cleanup_failed=1
+      fi
+    else
+      echo "::error::Assisted source installer ISO has an unexpected type."
+      cleanup_failed=1
+    fi
+  fi
+  if [[ -d "${ISO_DIR}" && ! -L "${ISO_DIR}" ]]; then
+    if ! rmdir -- "${ISO_DIR}"; then
+      echo "::error::Could not remove the Assisted source ISO directory."
+      cleanup_failed=1
+    fi
+  else
+    echo "::error::Assisted source ISO directory has an unexpected type."
+    cleanup_failed=1
   fi
   for resource_type in domain pool network; do
     case "${resource_type}" in
