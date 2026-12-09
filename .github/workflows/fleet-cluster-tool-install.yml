@@ -7,7 +7,11 @@ name: Fleet cluster-tool install
 #   gh workflow run fleet-cluster-tool-install.yml -f tag=v1.0.1
 #   gh workflow run fleet-cluster-tool-install.yml -f tag=v1.0.1 -f hosts=osac-9   # canary
 #
-# On-demand only: no schedule, no push or PR trigger.
+# On-demand only: no schedule, no push or PR trigger (dispatching from a
+# non-main branch fails). It can also be called from the OSAC CI Large
+# workflow (e2e-vmaas-ci-large-caller.yml), which uses it to refresh
+# cluster-tool on the runner host before the E2E job boots the cluster.
+# Called runs must pass an explicit tag and a single host.
 #
 # Each host runs the root-owned /usr/local/sbin/osac-install-cluster-tool
 # helper through sudo (scripts/osac-install-cluster-tool; the runner user's
@@ -34,19 +38,35 @@ on:
         required: false
         type: string
         default: "all"
+  workflow_call:
+    inputs:
+      tag:
+        description: "cluster-tool release tag to install, e.g. v1.0.1 (must be on cluster-tool's main branch)"
+        required: true
+        type: string
+      hosts:
+        description: "Comma-separated hosts to install on, e.g. osac-ci-large. 'all' is not allowed for called runs."
+        required: true
+        type: string
 
 permissions: {}
 
 jobs:
   plan:
     # workflow_dispatch can target any branch; only main may touch the fleet.
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       hosts: ${{ steps.plan.outputs.hosts }}
     steps:
+      - name: Refuse to run outside main
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::fleet installs only run against main (got '${GITHUB_REF}')" >&2
+            exit 1
+          fi
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -58,6 +78,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           HOSTS_INPUT: ${{ inputs.hosts }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -78,15 +99,26 @@ jobs:
           fi
 
           wanted="$(tr -d '[:space:]' <<<"${HOSTS_INPUT:-all}")"
+          # Called runs (CI Large) may install on exactly one host: the one
+          # the caller is about to run its E2E job on. Manual dispatch keeps
+          # multi-host and 'all' support.
+          if [[ "${EVENT_NAME}" == "workflow_call" ]] &&
+             { [[ "${wanted}" == "all" ]] || [[ "${wanted}" == *,* ]]; }; then
+            echo "::error::called runs may target exactly one host (got '${wanted}')" >&2
+            exit 1
+          fi
           if [[ -z "${wanted}" || "${wanted}" == "all" ]]; then
             hosts="${fleet}"
           else
+            # Explicit hosts: the osac-<N> fleet plus osac-ci-large (the CI
+            # Large runner). Anything else is rejected.
             hosts="$(jq -c -n --argjson fleet "${fleet}" --arg wanted "${wanted}" '
-              ($wanted | split(",")) as $w
-              | ($w - $fleet) as $unknown
+              ($fleet + ["osac-ci-large"]) as $allowed
+              | ($wanted | split(",")) as $w
+              | ($w - $allowed) as $unknown
               | if ($unknown | length) > 0
                 then error("unknown hosts: " + ($unknown | join(", ")))
-                else [$fleet[] | select(IN($w[]))] end')"
+                else [$allowed[] | select(IN($w[]))] end')"
           fi
 
           echo "Installing ${TAG} on $(jq length <<<"${hosts}") host(s): $(jq -r 'join(", ")' <<<"${hosts}")"

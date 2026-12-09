@@ -153,6 +153,33 @@ The `cluster-tool` step above (`--tags cluster-tool`) is for provisioning: it
 checks out `main` in `/opt/cluster-tool` and leaves an installed binary alone, so
 it does not change the installed version.
 
+### CI Large refreshes cluster-tool automatically
+
+The [`e2e-vmaas-ci-large-caller.yml`](../.github/workflows/e2e-vmaas-ci-large-caller.yml)
+workflow (OSAC CI Large) updates cluster-tool on its runner before the E2E job
+boots the cluster. It resolves the newest release tag, compares it on the
+runner against `/usr/local/share/cluster-tool/VERSION`, and calls this
+workflow only when they differ — so a scheduled run starts from a current
+`cluster-tool` without reinstalling on every run. Set the
+`cluster-tool-version` input to pin an explicit tag (`v1.0.4`) or to `none` to
+skip the refresh entirely. The refresh runs on the host named by `runner-label`
+(default `osac-ci-large`) and must have the helper and scoped sudo rule in
+place (see above). Rolling back after a bad release is a manual dispatch of
+this workflow with the older tag, or dispatching CI Large with
+`cluster-tool-version` pinned to it.
+
+Notes:
+
+- On scheduled runs the refresh happens with no human in the loop — the
+  runner always gets the newest tag. Pin `cluster-tool-version` to control
+  this.
+- CI Large can only refresh the runner when the workflow runs on `main`.
+  Dispatching from a branch makes the refresh impossible (this workflow
+  refuses non-`main` refs); when the runner is not already current the
+  E2E job is then blocked — dispatch on `main`, or set
+  `cluster-tool-version` to `none` to skip the refresh. An already-current
+  runner skips the refresh and the E2E job proceeds normally.
+
 ## Not (yet) included
 
 Intentionally out of scope for this Ansible layer today — see the project
