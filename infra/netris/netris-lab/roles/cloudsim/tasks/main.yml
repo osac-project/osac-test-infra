@@ -60,7 +60,7 @@
 - name: Show the lab VM apt mirror
   ansible.builtin.debug:
     msg: >-
-      Lab VM apt mirror: {{ _lab_apt_mirror_url or 'the image default (archive.ubuntu.com, security.ubuntu.com)' }}
+      Lab VM apt mirror: {{ _lab_apt_mirror_url or 'none' }}, then archive.ubuntu.com (security.ubuntu.com) and public fallbacks
       {%- if _lab_mirror_check.stdout is defined %}; {{ _lab_mirror_check.stdout or _lab_mirror_check.stderr }}{% endif %}
 
 - name: Render Pulumi config

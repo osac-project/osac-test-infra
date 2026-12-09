@@ -49,11 +49,23 @@
 # while after cloud-init itself reports done -- retries are cheap here
 # (a lock-contention failure returns in ~1s, not the 10m ssh timeout), so
 # the retry count gives that other process real time to finish.
+#
+# The ISP server has no route out until "Add gateway IP on br-public" above,
+# so an apt-get update started at boot (cloud-init's packages step or
+# apt-daily) can only fail, and it fails slowly: it works through every
+# mirror in /etc/apt/osac-mirrors before it lets go of the lists lock, and on
+# 2026-12-08 that outlasted all the retries below. Stop it: an update
+# changes no installed package, and the install below runs its own update.
+# A dpkg run is left alone, and the retries wait for it.
 - name: Install and start FRR on ISP server
   when: isp_frr_check.stdout is not defined or isp_frr_check.stdout != "active"
   shell: |
     timeout -s 9 10m ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o ServerAliveInterval=30 root@192.168.122.15 "
       set -e -o pipefail
+      if pkill -f '^(/usr/bin/)?apt-get .*update( |\$)'; then
+        echo 'frr-install: stopped an apt-get update started before the ISP server had a route' >&2
+        sleep 2
+      fi
       echo 'Acquire::ForceIPv4 \"true\";' > /etc/apt/apt.conf.d/99force-ipv4
       apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y frr 2>&1 | tail -3
       sed -i '/bgpd=no/c\bgpd=yes' /etc/frr/daemons

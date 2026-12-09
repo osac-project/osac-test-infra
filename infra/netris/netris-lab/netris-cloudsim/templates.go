@@ -14,9 +14,17 @@ type TmplMapEachDevBlock map[string]interface{}
 // install their packages from the internet on first boot, and a stalled or failed
 // apt download left a VM half set up with no error until a later wait timed out.
 //
-//   - "apt" makes apt retry each download and give up on a stalled one after 30s,
-//     and, when aptMirror is set, uses that mirror for both the main archive and
-//     the security pocket (the EC2 regional mirror carries both).
+//   - "apt" makes apt give up on a stalled download after 30s and retry it once,
+//     and reads the main archive and the security pocket through mirror lists
+//     ("aptMirrorLists", written by write_files before apt runs): aptMirror
+//     first when set (the EC2 regional mirror carries both pockets), then the
+//     Ubuntu mirror, then public full mirrors. apt's mirror method fetches each
+//     file from the next mirror when one fails or stalls: some EC2 mirror hosts
+//     stopped answering while others worked, and the softgates' installs never
+//     finished. Mixing mirrors cannot mix package sets: apt picks every version
+//     from one Canonical-signed index and checks each download against its hash.
+//     apt tries a mirror Retries+1 times before the next one, so one retry: five
+//     cost over three minutes per dead mirror at a 30s timeout.
 //   - "aptWaitInstallDhclient" waits for the mirror's name to resolve before the
 //     first apt-get update: a softgate reaches the internet through the
 //     mgmt-server, which may still be setting up, and an update that finds no
@@ -31,17 +39,40 @@ const aptTemplate = `
 {{- define "apt" -}}
 apt:
   conf: |
-    Acquire::Retries "5";
+    Acquire::Retries "1";
     Acquire::http::Timeout "30";
     Acquire::https::Timeout "30";
-{{- with .aptMirror }}
   primary:
     - arches: [default]
-      uri: {{ . }}
+      uri: mirror+file:/etc/apt/osac-mirrors/primary.list
   security:
     - arches: [default]
-      uri: {{ . }}
+      uri: mirror+file:/etc/apt/osac-mirrors/security.list
 {{- end }}
+{{- define "aptPublicMirrors" }}
+      http://mirrors.edge.kernel.org/ubuntu	priority:3
+      http://ubuntu.mirror.constant.com	priority:3
+      http://mirrors.mit.edu/ubuntu	priority:3
+      http://mirrors.ocf.berkeley.edu/ubuntu	priority:3
+      http://mirror.us.leaseweb.net/ubuntu	priority:3
+{{- end }}
+{{- define "aptMirrorLists" }}
+  - path: /etc/apt/osac-mirrors/primary.list
+    permissions: '0644'
+    content: |
+{{- with .aptMirror }}
+      {{ . }}	priority:1
+{{- end }}
+      http://archive.ubuntu.com/ubuntu	priority:2
+{{- template "aptPublicMirrors" }}
+  - path: /etc/apt/osac-mirrors/security.list
+    permissions: '0644'
+    content: |
+{{- with .aptMirror }}
+      {{ . }}	priority:1
+{{- end }}
+      http://security.ubuntu.com/ubuntu	priority:2
+{{- template "aptPublicMirrors" }}
 {{- end }}
 {{- define "aptHost" }}{{ if .aptMirror }}{{ (urlParse .aptMirror).hostname }}{{ else }}archive.ubuntu.com{{ end }}{{ end }}
 {{- define "aptWaitInstallDhclient" }}
@@ -278,7 +309,7 @@ runcmd:
         sleep 10
     done
     sudo sed -i '/preserve_hostname: false/c\preserve_hostname: true' /etc/cloud/cloud.cfg
-write_files:
+write_files:{{ template "aptMirrorLists" . }}
   - path: /root/netris-public.key
     permissions: '0644'
     content: |
@@ -620,21 +651,47 @@ runcmd:
     # Download the installer to a file first: piped into sh, a failed download ran
     # nothing and the softgate rebooted without an agent, with no error anywhere.
     # The result lands in cloud-init-output.log; a failed download fails cloud-init.
-    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 300 \
+    # About eight minutes of retries: get.netris.io was unreachable from every softgate
+    # for longer than the old 5 retries (about four minutes) once.
+    if ! curl -fsSL --retry 12 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 300 \
         -w 'netris-download: %{url_effective} http=%{http_code} ip=%{remote_ip} time=%{time_total}s\n' \
         -o /root/netris-install.sh https://get.netris.io; then
         echo "netris-download: FAILED https://get.netris.io" >&2
+        # Tell a Netris outage from lost lab egress: DNS for the installer host, then
+        # one other Netris host and one unrelated public host.
+        echo "netris-download: probe getent get.netris.io: $(getent hosts get.netris.io || echo 'no answer')" >&2
+        for probe in https://repo.netris.ai/ https://github.com/; do
+            curl -sS -o /dev/null --connect-timeout 10 --max-time 20 \
+                -w "netris-download: probe $probe http=%{http_code} ip=%{remote_ip}\n" "$probe" >&2 \
+                || echo "netris-download: probe $probe failed" >&2
+        done
         exit 1
     fi
-    sh /root/netris-install.sh --lo $MAINIP --controller 10.8.0.2 --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --node-type softgate_hs --apt-repo $APT_REPO --debug
-    echo "netris-install: installer exited $?"
+    # The installer downloads more packages itself; a reset connection (curl exit 56)
+    # left the softgate without an agent. Run it up to three times, then fail cloud-init.
+    # Each attempt starts with the lab resolver, which the installer replaces.
+    rc=1
+    for attempt in 1 2 3; do
+        echo 'nameserver {{ .dnsServer }}' > /etc/resolv.conf
+        echo "netris-install: attempt $attempt started $(date -u +%H:%M:%S)"
+        sh /root/netris-install.sh --lo $MAINIP --controller 10.8.0.2 --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --node-type softgate_hs --apt-repo $APT_REPO --debug
+        rc=$?
+        echo "netris-install: installer exited $rc at $(date -u +%H:%M:%S) (attempt $attempt)"
+        [ "$rc" -eq 0 ] && break
+        sleep 30
+    done
+    if [ "$rc" -ne 0 ]; then
+        echo "netris-install: FAILED after 3 attempts" >&2
+        echo 'nameserver {{ .dnsServer }}' > /etc/resolv.conf
+        exit 1
+    fi
 
     # Installer hardcodes DNS to 1.1.1.1 — restore lab DNS
     echo 'nameserver {{ .dnsServer }}' > /etc/resolv.conf
 
     reboot
 
-write_files:
+write_files:{{ template "aptMirrorLists" . }}
   - path: /etc/network_nics_up.sh
     permissions: '0744'
     content: |
@@ -780,7 +837,7 @@ runcmd:
     apt-get purge unattended-upgrades needrestart -y || true
 
 
-write_files:
+write_files:{{ template "aptMirrorLists" . }}
   - path: /tmp/frr.conf
     permissions: '0644'
     content: |
@@ -978,7 +1035,7 @@ runcmd:
     systemctl disable unattended-upgrades || true
     apt-get purge unattended-upgrades needrestart -y || true
 
-write_files:
+write_files:{{ template "aptMirrorLists" . }}
   - path: /tmp/frr.conf
     permissions: '0644'
     content: |
@@ -1185,7 +1242,7 @@ runcmd:
     systemctl disable unattended-upgrades || true
     apt-get purge unattended-upgrades needrestart -y || true
 
-write_files:
+write_files:{{ template "aptMirrorLists" . }}
   - path: /tmp/ovpn-server.conf
     content: |
       port 1194

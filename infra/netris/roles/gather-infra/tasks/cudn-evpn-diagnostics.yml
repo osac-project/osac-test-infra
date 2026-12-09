@@ -43,6 +43,14 @@
       argv: [oc, --request-timeout=15s, get, frrconfigurations.frrk8s.metallb.io, -n, openshift-frr-k8s, -o, yaml]
     - file: bgp-session-states.yaml
       argv: [oc, --request-timeout=15s, get, bgpsessionstates.frrk8s.metallb.io, -n, openshift-frr-k8s, -o, yaml]
+    # Running interfaces and routes (kernel routes included), to check the uplink address and the
+    # connected route to the BGP peer after the NNCP applied.
+    - file: node-network-states.yaml
+      argv: [oc, --request-timeout=15s, get, nodenetworkstates.nmstate.io, -o, yaml]
+    - file: nncp-enactments.yaml
+      argv: [oc, --request-timeout=15s, get, nodenetworkconfigurationenactments.nmstate.io, -o, yaml]
+    - file: evpn-hook-jobs.yaml
+      argv: [oc, --request-timeout=15s, get, jobs, -A, -l, job-name=osac-infra-configure-evpn, -o, yaml]
 
 - name: Redact credentials from OpenShift resource YAML
   ansible.builtin.command:
@@ -156,13 +164,17 @@
                 return private_key.sub("<PRIVATE KEY REDACTED>", value)
             return value
 
+        import base64
+
         try:
-            payload = json.load(sys.stdin)
+            payload = json.loads(base64.b64decode(sys.stdin.read()))
         except Exception:
             payload = {"diagnostic": "unavailable or non-JSON response"}
         json.dump(redact(payload), sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
-    stdin: "{{ item.content | default(item.json | default({'diagnostic': 'Netris API request unavailable', 'status': item.status | default('unavailable')}, true) | to_json, true) }}"
+    # Base64: a JSON body passed as a bare template is turned into a dict by Ansible and
+    # reaches stdin as a Python repr, which json.load rejects.
+    stdin: "{{ (item.content | default(item.json | default({'diagnostic': 'Netris API request unavailable', 'status': item.status | default('unavailable')}, true) | to_json, true)) | b64encode }}"
   register: _gather_cudn_netris_records_sanitized
   changed_when: false
   failed_when: false
@@ -200,7 +212,7 @@
 
 - name: Redact credentials from FRR-K8s logs
   ansible.builtin.command:
-    argv:
+    argv: &cudn_evpn_redact_text
       - python3
       - -c
       - |
@@ -254,6 +266,50 @@
   failed_when: false
   no_log: true
 
+# The osac-infra configure-EVPN Helm hook fails the install when BGP/BFD do not come up;
+# its own log says which wait failed (it prints node/uplink indexes, not addresses).
+- name: Capture EVPN install hook pod logs
+  ansible.builtin.shell:
+    cmd: |
+      if ! pods=$(oc --request-timeout=15s get pods -A -l job-name=osac-infra-configure-evpn \
+        -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>&1); then
+        echo "Listing osac-infra-configure-evpn hook pods failed: ${pods}"
+        exit 0
+      fi
+      if [ -z "$pods" ]; then
+        echo "No osac-infra-configure-evpn hook pods found."
+      fi
+      for ref in $pods; do
+        echo "=== pod/${ref} status ==="
+        oc --request-timeout=15s get pod -n "${ref%%/*}" "${ref#*/}" -o wide 2>&1 || true
+        echo "=== pod/${ref} logs (last 1000 lines) ==="
+        oc --request-timeout=15s logs -n "${ref%%/*}" "${ref#*/}" --all-containers=true --timestamps --tail=1000 2>&1 || true
+      done
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
+  register: _gather_cudn_evpn_hook_logs
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Redact credentials from EVPN install hook logs
+  ansible.builtin.command:
+    argv: *cudn_evpn_redact_text
+    stdin: "{{ (_gather_cudn_evpn_hook_logs.stdout | default('')) ~ '\n' ~ (_gather_cudn_evpn_hook_logs.stderr | default('')) }}"
+  register: _gather_cudn_evpn_hook_logs_sanitized
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Write sanitized EVPN install hook logs
+  ansible.builtin.copy:
+    dest: "{{ _gather_dir }}/cudn-evpn/evpn-hook-logs.txt"
+    mode: "0644"
+    content: "{{ _gather_cudn_evpn_hook_logs_sanitized.stdout | default('unavailable') }}"
+  changed_when: false
+  failed_when: false
+  no_log: true
+
 - name: Capture FRR BGP and EVPN operational summaries
   ansible.builtin.shell:
     cmd: |
@@ -268,6 +324,22 @@
         echo "=== pod/$pod: show bgp l2vpn evpn ==="
         oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show bgp l2vpn evpn' 2>&1 || true
         echo
+        # Neighbor detail names the connect state, last reset reason and nexthop/connected check.
+        echo "=== pod/$pod: show bgp neighbors ==="
+        oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show bgp neighbors' 2>&1 || true
+        echo
+        echo "=== pod/$pod: show bfd peers ==="
+        oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show bfd peers' 2>&1 || true
+        echo
+        echo "=== pod/$pod: show ip route ==="
+        oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show ip route' 2>&1 || true
+        echo
+        # frr-k8s runs with host networking, so these are the node's addresses, routes and neighbors.
+        for cmd in 'ip -br link' 'ip -br addr' 'ip route show table all' 'ip neigh'; do
+          echo "=== pod/$pod (host network): $cmd ==="
+          oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- $cmd 2>&1 || true
+          echo
+        done
       done
   environment:
     KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"

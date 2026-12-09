@@ -491,11 +491,20 @@
       - -i
       - "{{ snapshot_flavor_dir }}/crypto/cluster-tool.key"
       - "core@{{ ocp_vm_mgmt_ip_resolved }}"
+      # ip -4 hides a link without IPv4 (2026-12-07: only lo and ens4 showed), so also list
+      # every link with its MAC, the recert markers and the recert/NetworkManager state.
       - >-
+        echo "uptime $(cut -d' ' -f1 /proc/uptime)s";
+        ip -br link;
         ip -4 addr show;
-        ip route get {{ ocp_gateway | ansible.utils.ipaddr('address') }} from {{ ocp_node_ip }};
+        ip route get {{ ocp_gateway | ansible.utils.ipaddr('address') }} from {{ ocp_node_ip }} 2>&1;
         ip neigh show {{ ocp_gateway | ansible.utils.ipaddr('address') }};
-        systemctl is-active snapshot-recert.service
+        echo "markers:"; ls -l --time-style=+%H:%M:%S /var/lib/snapshot-recert/markers/ 2>&1;
+        echo "snapshot-recert: $(systemctl is-active snapshot-recert.service)";
+        sudo -n journalctl -u snapshot-recert.service -b --no-pager -n 25 -o short-iso 2>&1
+        | cut -c1-200
+        | sed -E 's/((key|token|password|secret)[A-Za-z_]*["]?[ ]*[:=][ ]*)[^ ]+/\1<masked>/Ig';
+        nmcli -t -f NAME,DEVICE,STATE,TYPE con show 2>&1
   register: _ocp_gateway_diagnostics
   changed_when: false
   failed_when: false
@@ -508,6 +517,7 @@
       {{ ocp_server_port }} cannot reach gateway {{ ocp_gateway }} from
       {{ ocp_node_ip }}. Guest network state:
       {{ _ocp_gateway_diagnostics.stdout | default(_ocp_gateway_diagnostics.stderr, true) | default('unavailable', true) }}
+      Last check error: {{ _ocp_gateway_check.stderr | default('') | trim }}
   when: _ocp_gateway_check.rc != 0
 
 # Use DNAT IP after verifying the management path and restored data uplink.

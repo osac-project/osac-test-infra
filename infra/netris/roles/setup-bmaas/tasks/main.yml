@@ -8,6 +8,50 @@
 # the same L2 segment. This mirrors dev-scripts' pattern where provisioning
 # and rootfs traffic share a single network.
 
+# Ironic serves nothing until the provisioning IP is on a node interface. On
+# 2026-12-06 the OCP node had no {{ bmc_net_ocp_ip }} for ~55 minutes, which only
+# showed as BMHs stuck in inspection. Check it first and say why it is missing.
+# ARP, not the ping reply, decides: a node that filters ICMP still answers ARP.
+- name: Wait for the OCP node to answer on its provisioning IP
+  ansible.builtin.shell:
+    cmd: |
+      ping -c 1 -W 2 {{ bmc_net_ocp_ip }} >/dev/null 2>&1
+      ip neigh show {{ bmc_net_ocp_ip }} | grep -qE 'REACHABLE|STALE|DELAY|PROBE'
+  register: _prov_ip_ping
+  until: _prov_ip_ping.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Report why the provisioning IP is missing
+  when: _prov_ip_ping.rc != 0
+  block:
+    - name: Read the bmc-net DHCP and node address state
+      ansible.builtin.shell:
+        cmd: |
+          vm=$(virsh list --all --name | grep -E '{{ ocp_vm_name_pattern }}' | head -n 1)
+          bridge=$(virsh net-info {{ bmc_net_name }} 2>/dev/null | awk '/^Bridge:/ {print $2}')
+          echo "== lab host bridge ${bridge:-unknown} of {{ bmc_net_name }}"; ip -br addr show "${bridge}" 2>&1
+          echo "== OCP VM $vm interfaces"; virsh domiflist "$vm" 2>&1
+          echo "== {{ bmc_net_name }} DHCP reservations and leases"
+          virsh net-dumpxml {{ bmc_net_name }} 2>&1 | grep -E '<host |<range ' || true
+          virsh net-dhcp-leases {{ bmc_net_name }} 2>&1
+          echo "== neighbors on ${bridge:-unknown}"; ip neigh show dev "${bridge}" 2>&1
+          node=$(oc get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+          echo "== node $node addresses, connections and recent DHCP log"
+          timeout 180 oc debug "node/$node" -q -- chroot /host sh -c \
+            'ip -br addr; nmcli -t -f NAME,DEVICE,STATE,TYPE con show; journalctl -u NetworkManager -b --no-pager | grep -iE "dhcp4|state change" | tail -30' 2>&1
+      environment:
+        KUBECONFIG: /root/.kube/config
+      register: _prov_ip_report
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with the provisioning IP state
+      ansible.builtin.fail:
+        msg: "{{ (['OCP node has no provisioning IP ' ~ bmc_net_ocp_ip ~ ' after 10 minutes'] + _prov_ip_report.stdout_lines) | join('\n') }}"
+
 - name: Apply Provisioning CR
   ansible.builtin.shell:
     cmd: |
@@ -568,19 +612,57 @@
   changed_when: "'created' in _bmh_create.stdout or 'configured' in _bmh_create.stdout"
 
 # Phase 4: Wait for BMH availability (IPA can now pull its image via SNAT)
+# One wait for all hosts: inspection runs in parallel, and a per-host loop of
+# 20 minutes each could outlast the CI step (60 minutes) before naming the host.
 - name: Wait for BMHs to reach available state
   ansible.builtin.shell:
     cmd: >-
-      oc get bmh {{ item }} -n {{ bmaas_bmh_namespace }}
-      -o jsonpath='{.status.provisioning.state}'
+      oc get bmh -n {{ bmaas_bmh_namespace }}
+      -o jsonpath='{range .items[*]}{.metadata.name}={.status.provisioning.state}{"\n"}{end}'
   environment:
     KUBECONFIG: /root/.kube/config
-  register: _bmh_state
-  until: _bmh_state.stdout == 'available'
-  retries: 120
+  register: _bmh_states
+  until: >-
+    bmaas_vms | difference(_bmh_states.stdout_lines
+    | select('match', '^[^=]+=available$') | map('regex_replace', '=available$', '') | list)
+    | length == 0
+  retries: 150
   delay: 10
   changed_when: false
-  loop: "{{ bmaas_vms }}"
+  failed_when: false
+
+- name: Report BMHs that did not become available
+  when: >-
+    bmaas_vms | difference(_bmh_states.stdout_lines | default([])
+    | select('match', '^[^=]+=available$') | map('regex_replace', '=available$', '') | list)
+    | length > 0
+  block:
+    # Ironic waits for the provisioning IP to be on a node interface before it
+    # serves anything (2026-12-06: ~55 minutes). Say whether that is the cause.
+    - name: Read the BMH, Ironic and provisioning IP state
+      ansible.builtin.shell:
+        cmd: |
+          echo "== BMH states"
+          oc get bmh -n {{ bmaas_bmh_namespace }} -o wide 2>&1
+          oc get bmh -n {{ bmaas_bmh_namespace }} \
+            -o jsonpath='{range .items[*]}{.metadata.name}: {.status.operationalStatus} {.status.errorType} {.status.errorMessage}{"\n"}{end}' 2>&1
+          echo "== provisioning IP {{ bmc_net_ocp_ip }} from the lab host"
+          ping -c 1 -W 2 {{ bmc_net_ocp_ip }} >/dev/null 2>&1
+          ip neigh show {{ bmc_net_ocp_ip }} 2>&1
+          echo "== Ironic waiting for its IP (last matching lines)"
+          oc logs -n openshift-machine-api deploy/metal3 -c metal3-ironic --tail=400 2>&1 \
+            | grep -E 'IFACE_OF_IP|interface-of-ip' | tail -3
+          echo "== metal3 pods"
+          oc get pods -n openshift-machine-api -o wide 2>&1 | grep -E 'NAME|metal3|ironic'
+      environment:
+        KUBECONFIG: /root/.kube/config
+      register: _bmh_report
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with the BMH and Ironic state
+      ansible.builtin.fail:
+        msg: "{{ (['BMHs not available after 25 minutes'] + _bmh_report.stdout_lines) | join('\n') }}"
 
 # Phase 6: BMF secrets are created by prep-bmaas (runs before deploy-osac)
 # so the BMF pod can start without Helm --wait timing out.
