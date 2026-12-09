@@ -47,9 +47,15 @@ if [ -f "${INFRA_DIR}/.mgmt-network" ]; then
     # shellcheck source=use-kubeconfig.sh
     source "${SCRIPT_DIR}/use-kubeconfig.sh"
     use_kubeconfig "${INFRA_DIR}/.mgmt-network"
-    require_recorded_cluster
-    oc delete configmap agentless-net-inventory -n "$OSAC_NAMESPACE" --ignore-not-found 2>/dev/null || true
-    info "Cleaned up inventory ConfigMap"
+    if require_recorded_cluster; then
+        if oc delete configmap agentless-net-inventory -n "$OSAC_NAMESPACE" --ignore-not-found 2>/dev/null; then
+            info "Cleaned up inventory ConfigMap"
+        else
+            echo "WARN: could not remove the inventory ConfigMap; continuing fabric teardown." >&2
+        fi
+    else
+        echo "WARN: the recorded management cluster is unavailable; skipping inventory ConfigMap cleanup." >&2
+    fi
 fi
 
 info "destroy-fabric complete."

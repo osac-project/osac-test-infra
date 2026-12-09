@@ -179,6 +179,11 @@ if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     add_split_image "${BMF_OPERATOR_IMAGE:-}" bmf.image.repository bmf.image.tag bmf.image.pullPolicy
     add_image "${OSAC_AAP_IMAGE:-}" aap.bootstrap.image
     add_image "${OSAC_AAP_IMAGE:-}" aap.configAsCode.eeImage
+    # Keep the AAP playbook project on the same resolved revision as the images.
+    # Otherwise AAP could check out default-branch playbooks with these images.
+    aap_git_uri="${OSAC_REPO%.git}"
+    extra_helm+=" --set-string aap.configAsCode.projectGitUri=${aap_git_uri}"
+    extra_helm+=" --set-string aap.configAsCode.projectGitBranch=${installed_revision}"
     # The AAP worker runs on the SNO node, where build-osac-images.sh loaded
     # this EE locally. Tell AAP to use that copy without trying an unreachable
     # registry (the other three components use IfNotPresent above).

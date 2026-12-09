@@ -68,6 +68,90 @@ state_file_is_trusted() {
     return 0
 }
 
+state_value() {
+    local key="$1"
+    sudo sed -n "s/^${key}=//p" "$STATE_FILE" | head -n 1
+}
+
+validate_state_checkpoint() {
+    local version ipt ip6 file_existed mode uid gid contents
+    version="$(state_value state_version)"
+    ipt="$(state_value net.bridge.bridge-nf-call-iptables)"
+    ip6="$(state_value net.bridge.bridge-nf-call-ip6tables)"
+    file_existed="$(state_value sysctl_file_existed)"
+    if [[ "$version" != "2" || ! "$ipt" =~ ^[01]$ || ! "$ip6" =~ ^[01]$ ]]; then
+        echo "ERROR: ${STATE_FILE} is missing a valid version-2 bridge sysctl checkpoint." >&2
+        return 1
+    fi
+    if [[ "$file_existed" != "0" && "$file_existed" != "1" ]]; then
+        echo "ERROR: ${STATE_FILE} has no valid saved ${SYSCTL_FILE} existence state." >&2
+        return 1
+    fi
+    if [[ "$file_existed" == "1" ]]; then
+        mode="$(state_value sysctl_file_mode)"
+        uid="$(state_value sysctl_file_uid)"
+        gid="$(state_value sysctl_file_gid)"
+        contents="$(state_value sysctl_file_base64)"
+        if [[ ! "$mode" =~ ^[0-7]{3,4}$ || ! "$uid" =~ ^[0-9]+$ || ! "$gid" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: ${STATE_FILE} has invalid saved ${SYSCTL_FILE} ownership or permissions." >&2
+            return 1
+        fi
+        if ! printf '%s' "$contents" | base64 --decode >/dev/null 2>&1; then
+            echo "ERROR: ${STATE_FILE} has an invalid saved ${SYSCTL_FILE} copy." >&2
+            return 1
+        fi
+    fi
+}
+
+restore_persistent_sysctl_file() {
+    local file_existed mode uid gid contents restored
+    file_existed="$(state_value sysctl_file_existed)"
+    if [[ "$file_existed" == "0" ]]; then
+        if sudo test -L "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if sudo test -e "$SYSCTL_FILE" && ! sudo rm -f "$SYSCTL_FILE"; then
+            echo "ERROR: failed to remove ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} is still present; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [[ "$file_existed" != "1" ]]; then
+        echo "ERROR: ${STATE_FILE} has no saved ${SYSCTL_FILE} existence state." >&2
+        return 1
+    fi
+    if sudo test -L "$SYSCTL_FILE"; then
+        echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    mode="$(state_value sysctl_file_mode)"
+    uid="$(state_value sysctl_file_uid)"
+    gid="$(state_value sysctl_file_gid)"
+    contents="$(state_value sysctl_file_base64)"
+    restored="$(mktemp)"
+    if ! printf '%s' "$contents" | base64 --decode >"$restored"; then
+        rm -f "$restored"
+        echo "ERROR: could not decode the saved ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    if ! sudo install -o "$uid" -g "$gid" -m "$mode" "$restored" "$SYSCTL_FILE"; then
+        rm -f "$restored"
+        echo "ERROR: could not restore ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    if ! sudo cmp -s "$restored" "$SYSCTL_FILE"; then
+        rm -f "$restored"
+        echo "ERROR: ${SYSCTL_FILE} does not match its saved contents; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
+    rm -f "$restored"
+}
+
 restore_host_bridge_sysctls() {
     trap - ERR
     if ! sudo -n true; then
@@ -78,6 +162,9 @@ restore_host_bridge_sysctls() {
         return 0
     fi
     if ! state_file_is_trusted; then
+        return 1
+    fi
+    if ! validate_state_checkpoint; then
         return 1
     fi
     local ipt ip6
@@ -96,14 +183,8 @@ restore_host_bridge_sysctls() {
         echo "ERROR: failed to restore net.bridge.bridge-nf-call-ip6tables; keeping ${STATE_FILE}." >&2
         return 1
     fi
-    # This function runs under "||", so a failed rm does not abort on its own.
-    # Remove the override first and keep the checkpoint until that removal is verified.
-    if ! sudo rm -f "$SYSCTL_FILE"; then
-        echo "ERROR: failed to remove ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
-        return 1
-    fi
-    if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
-        echo "ERROR: ${SYSCTL_FILE} is still present; keeping ${STATE_FILE}." >&2
+    # Restore the previous file contents, or remove our override if there was no file before.
+    if ! restore_persistent_sysctl_file; then
         return 1
     fi
     if ! sudo rm -f "$STATE_FILE"; then
@@ -125,8 +206,6 @@ checkpoint_created=0
 attempt_ipt=0
 attempt_ip6=0
 sysctl_file_written=0
-sysctl_file_existed=0
-sysctl_backup=""
 prepare_failed() {
     local status=$?
     local ipt_restored=0
@@ -142,22 +221,9 @@ prepare_failed() {
     fi
     if [[ "$sysctl_file_written" -eq 1 ]]; then
         persistent_restored=0
-        if [[ "$sysctl_file_existed" -eq 1 && -n "$sysctl_backup" ]]; then
-            if sudo tee "$SYSCTL_FILE" <"$sysctl_backup" >/dev/null; then
-                persistent_restored=1
-            else
-                echo "ERROR: failed to restore ${SYSCTL_FILE}; keeping ${sysctl_backup}." >&2
-            fi
-        elif sudo rm -f "$SYSCTL_FILE"; then
+        if restore_persistent_sysctl_file; then
             persistent_restored=1
-        else
-            echo "ERROR: failed to remove ${SYSCTL_FILE}." >&2
         fi
-        if [[ "$persistent_restored" -eq 1 && -n "$sysctl_backup" ]]; then
-            rm -f "$sysctl_backup" || true
-        fi
-    elif [[ -n "$sysctl_backup" ]]; then
-        rm -f "$sysctl_backup" || true
     fi
     # Remove a checkpoint created by this failed attempt only after its host
     # settings are known to be back at their original values. Preserve an
@@ -199,23 +265,52 @@ info "Disabling bridge netfilter so DHCP discovers are forwarded"
 ensure_private_state_dir
 if sudo test -e "$STATE_FILE" || sudo test -L "$STATE_FILE"; then
     state_file_is_trusted
+    validate_state_checkpoint
 else
+    # Store the original runtime settings and persistent override together so
+    # retries and teardown can restore the host exactly as it was before setup.
     ipt="$(sudo sysctl -n net.bridge.bridge-nf-call-iptables)"
     ip6="$(sudo sysctl -n net.bridge.bridge-nf-call-ip6tables)"
     if [[ ! "$ipt" =~ ^[01]$ || ! "$ip6" =~ ^[01]$ ]]; then
         echo "ERROR: refusing to change bridge sysctls; current values are not 0 or 1." >&2
         exit 1
     fi
+    file_existed=0
+    file_mode=""
+    file_uid=""
+    file_gid=""
+    file_base64=""
+    if sudo test -L "$SYSCTL_FILE"; then
+        echo "ERROR: ${SYSCTL_FILE} is a symlink; refusing to replace it." >&2
+        exit 1
+    fi
+    if sudo test -e "$SYSCTL_FILE"; then
+        if ! sudo test -f "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} is not a regular file; refusing to replace it." >&2
+            exit 1
+        fi
+        file_existed=1
+        file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"
+        file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"
+        file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"
+        file_base64="$(sudo base64 "$SYSCTL_FILE" | tr -d '\n')"
+    fi
     state_tmp="$(mktemp)"
-    printf 'net.bridge.bridge-nf-call-iptables=%s\nnet.bridge.bridge-nf-call-ip6tables=%s\n' "$ipt" "$ip6" >"$state_tmp"
+    {
+        printf 'state_version=2\n'
+        printf 'net.bridge.bridge-nf-call-iptables=%s\n' "$ipt"
+        printf 'net.bridge.bridge-nf-call-ip6tables=%s\n' "$ip6"
+        printf 'sysctl_file_existed=%s\n' "$file_existed"
+        if [[ "$file_existed" == "1" ]]; then
+            printf 'sysctl_file_mode=%s\n' "$file_mode"
+            printf 'sysctl_file_uid=%s\n' "$file_uid"
+            printf 'sysctl_file_gid=%s\n' "$file_gid"
+            printf 'sysctl_file_base64=%s\n' "$file_base64"
+        fi
+    } >"$state_tmp"
     sudo install -m 600 -o root -g root "$state_tmp" "$STATE_FILE"
     checkpoint_created=1
     rm -f "$state_tmp"
-fi
-if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
-    sysctl_file_existed=1
-    sysctl_backup="$(mktemp)"
-    sudo cat "$SYSCTL_FILE" | tee "$sysctl_backup" >/dev/null
 fi
 sysctl_file_written=1
 sudo tee "$SYSCTL_FILE" >/dev/null <<'EOF'
@@ -233,7 +328,4 @@ fi
 changed_sysctls=1
 sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
 sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
-if [[ -n "$sysctl_backup" ]]; then
-    rm -f "$sysctl_backup"
-fi
 sysctl_file_written=0
