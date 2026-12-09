@@ -24,10 +24,10 @@ on:
         required: false
         type: boolean
         default: false
-      aws-region:
-        description: "AWS region to scan -- must match wherever suite-specific callers (e.g. e2e-bmaas-netris-full-install-caller.yml) actually launch instances"
+      aws-regions:
+        description: "Space-separated AWS regions to scan -- every region provision.sh can launch in (its caller's region plus FALLBACK_REGIONS)"
         required: false
-        default: "us-east-1"
+        default: "us-east-1 us-east-2 us-west-2 us-west-1"
       max-age-minutes:
         description: "Terminate any osac-ephemeral instance older than this regardless of its run's status (safety net) -- see reap-orphans.sh's header comment for how this default was chosen"
         required: false
@@ -75,7 +75,18 @@ jobs:
           GH_TOKEN: ${{ steps.gh-app-token.outputs.GH_TOKEN }}
           AWS_ACCESS_KEY_ID: ${{ steps.aws-creds.outputs.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-creds.outputs.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ inputs.aws-region || 'us-east-1' }}
+          AWS_REGIONS: ${{ inputs.aws-regions || 'us-east-1 us-east-2 us-west-2 us-west-1' }}
           DRY_RUN: ${{ inputs.dry-run || false }}
           MAX_INSTANCE_AGE_MINUTES: ${{ inputs.max-age-minutes || '720' }}
-        run: ./scripts/ec2-runner/reap-orphans.sh
+        # provision.sh falls back to other regions, so an orphan can be in any
+        # of them. A failure in one region does not stop the others.
+        run: |
+          failed=""
+          for region in ${AWS_REGIONS}; do
+            echo "=== ${region}"
+            AWS_DEFAULT_REGION="${region}" ./scripts/ec2-runner/reap-orphans.sh || failed="${failed} ${region}"
+          done
+          if [ -n "${failed}" ]; then
+            echo "::error::reap-orphans.sh failed in:${failed}"
+            exit 1
+          fi

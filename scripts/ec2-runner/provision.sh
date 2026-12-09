@@ -9,11 +9,13 @@
 # trust-on-first-use host-key checking (no pre-shared host key exists for a
 # box that didn't exist a minute ago).
 #
-# EC2 tracks capacity per instance type per Availability Zone. On
+# EC2 tracks capacity per instance type per Availability Zone, and a subnet
+# lives in one AZ. SUBNET_ID may list several subnets (one per AZ); on
 # InsufficientInstanceCapacity (or a type the subnet's AZ doesn't offer) this
-# tries INSTANCE_TYPE and then each FALLBACK_INSTANCE_TYPES entry in order, in
-# the same subnet; if every type is out of capacity it waits
-# CAPACITY_RETRY_WAIT_SECONDS and tries the whole list again, up to
+# tries the same type in the next subnet, and only when every subnet refused
+# it does it move on to the next type: INSTANCE_TYPE first, then each
+# FALLBACK_INSTANCE_TYPES entry in order. If every type is out of capacity in
+# every subnet it waits CAPACITY_RETRY_WAIT_SECONDS and tries again, up to
 # CAPACITY_RETRY_ROUNDS rounds -- AWS's own first advice for this error is to
 # wait a few minutes and retry.
 #
@@ -22,10 +24,17 @@
 # or InstanceLimitExceeded) this waits QUOTA_RETRY_WAIT_SECONDS and tries
 # again, for up to QUOTA_WAIT_SECONDS in all: the quota frees up as other
 # runs finish. It does not try the fallback types then, because they share
-# the quota and are bigger. Any other RunInstances error fails at once.
-# This needs no IAM permission beyond RunInstances and no subnet in another
-# AZ. Launching across AZs (EC2 Fleet over one subnet per AZ) is the next step
-# if capacity errors persist, at the cost of AWS-side setup.
+# the quota and are bigger.
+#
+# Both limits are per region, so before waiting it tries up to three fallback
+# regions (FALLBACK_REGIONS), each with its own AMI, subnet, security group
+# and key pair from FALLBACK_REGION_CONFIGS. A pass tries every region in
+# order; it waits only when every region refused. A fallback region with no
+# config is skipped, and one that fails for any other reason (a missing AMI,
+# no permission) is dropped for the rest of the run, so a region that is not
+# set up cannot break runs. A subnet that fails for any other reason is
+# dropped by itself; when a region has no subnet left it is dropped too, and
+# in the caller's own region the run fails.
 #
 # Required env vars:
 #   AMI_ID              AMI to launch (stock, no pre-baked tooling for now --
@@ -33,7 +42,9 @@
 #                        Confirmed working against a Rocky Linux 9.6 AMI in
 #                        a real end-to-end acceptance run.)
 #   INSTANCE_TYPE        e.g. c5n.metal
-#   SUBNET_ID            existing subnet to launch into
+#   SUBNET_ID            existing subnet to launch into, or several
+#                        (comma- or space-separated), tried in order; use
+#                        one per AZ, all in the security group's VPC
 #   SECURITY_GROUP_ID    existing security group (must allow SSH from the
 #                        orchestrator's egress)
 #   RUN_ID               unique per-run identifier (e.g. GitHub Actions run id
@@ -60,7 +71,19 @@
 #                        racing on the same file. teardown.sh removes it.
 #
 # Optional env vars:
-#   AWS_REGION           defaults to the AWS CLI's configured region
+#   AWS_REGION           the caller's region, tried first (default
+#                        AWS_DEFAULT_REGION; one of the two is required)
+#   FALLBACK_REGIONS     space-separated regions tried after it, in order
+#                        (default "us-east-2 us-west-2 us-west-1"); at most
+#                        four regions are used in all
+#   FALLBACK_REGION_CONFIGS  JSON object keyed by region (an entry may also be
+#                        a JSON string holding the object), each with ami_id,
+#                        subnet_id (one subnet, a comma-separated list or a
+#                        JSON array, as for SUBNET_ID), security_group_id
+#                        and optional ec2_key_pair, e.g.
+#                        {"us-east-2": {"ami_id": "ami-...", "subnet_id":
+#                        ["subnet-a...", "subnet-b..."], "security_group_id":
+#                        "sg-...", "ec2_key_pair": "..."}}
 #   SSH_USER             login user (default: root -- confirmed working
 #                         against the real AMI used in end-to-end testing;
 #                         override if a different AMI is used)
@@ -75,7 +98,7 @@
 #                        c5n.metal's 72 vCPU and 192 GiB, which the labs are
 #                        sized for). Set it to "" to try INSTANCE_TYPE only.
 #                        A type equal to INSTANCE_TYPE is skipped.
-#   CAPACITY_RETRY_ROUNDS  rounds over the whole type list (default 3)
+#   CAPACITY_RETRY_ROUNDS  rounds over every type in every subnet (default 3)
 #   CAPACITY_RETRY_WAIT_SECONDS  wait between rounds (default 300)
 #   QUOTA_WAIT_SECONDS   longest total wait for vCPU quota (default 3600).
 #                        The provision job's 120-minute timeout leaves room
@@ -98,6 +121,8 @@
 # can still find and terminate the instance if this script fails partway
 # through, e.g. an SSH timeout after the instance is already running):
 #   ssh-user      emitted immediately (known before any AWS call)
+#   region        emitted once RunInstances returns an id: where the
+#                 instance runs, which teardown.sh must use
 #   instance-id   emitted once RunInstances returns an id
 #   public-ip     emitted once the instance reports one
 
@@ -126,6 +151,23 @@ CAPACITY_RETRY_ROUNDS="${CAPACITY_RETRY_ROUNDS:-3}"
 CAPACITY_RETRY_WAIT_SECONDS="${CAPACITY_RETRY_WAIT_SECONDS:-300}"
 QUOTA_WAIT_SECONDS="${QUOTA_WAIT_SECONDS:-3600}"
 QUOTA_RETRY_WAIT_SECONDS="${QUOTA_RETRY_WAIT_SECONDS:-60}"
+PRIMARY_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+FALLBACK_REGIONS="${FALLBACK_REGIONS-us-east-2 us-west-2 us-west-1}"
+FALLBACK_REGION_CONFIGS="${FALLBACK_REGION_CONFIGS:-}"
+MAX_REGIONS=4
+if [ -z "$PRIMARY_REGION" ]; then
+    echo -e "${RED}${BOLD}ERROR: AWS_REGION or AWS_DEFAULT_REGION is required.${RESET}" >&2
+    exit 1
+fi
+if [ -n "$FALLBACK_REGION_CONFIGS" ] && ! jq -e 'type == "object"' <<< "$FALLBACK_REGION_CONFIGS" > /dev/null 2>&1; then
+    echo -e "${RED}${BOLD}ERROR: FALLBACK_REGION_CONFIGS is not a JSON object.${RESET}" >&2
+    exit 1
+fi
+# Vault may hold a region's entry as a JSON string rather than an object.
+if [ -n "$FALLBACK_REGION_CONFIGS" ]; then
+    FALLBACK_REGION_CONFIGS=$(jq -c 'map_values(if type == "string" then (try fromjson catch .) else . end)' \
+        <<< "$FALLBACK_REGION_CONFIGS")
+fi
 for var in CAPACITY_RETRY_ROUNDS CAPACITY_RETRY_WAIT_SECONDS QUOTA_WAIT_SECONDS QUOTA_RETRY_WAIT_SECONDS; do
     if [[ ! "${!var}" =~ ^[0-9]+$ ]] || { [ "$var" = CAPACITY_RETRY_ROUNDS ] && [ "${!var}" -lt 1 ]; }; then
         echo -e "${RED}${BOLD}ERROR: ${var} '${!var}' is not a valid count.${RESET}" >&2
@@ -195,95 +237,211 @@ runcmd:
     chmod 600 /root/.ssh/authorized_keys
 EOF
 
-if ! aws ec2 describe-images \
-        --image-ids "$AMI_ID" \
-        --query 'Images[0].RootDeviceName' \
-        --output text \
-        > "$DESCRIBE_IMAGES_OUTPUT" 2>&1; then
-    echo -e "${RED}${BOLD}ERROR: describe-images failed for AMI ${AMI_ID}:${RESET}" >&2
-    cat "$DESCRIBE_IMAGES_OUTPUT" >&2
-    exit 1
-fi
-ROOT_DEVICE_NAME=$(cat "$DESCRIBE_IMAGES_OUTPUT")
-if [ -z "$ROOT_DEVICE_NAME" ] || [ "$ROOT_DEVICE_NAME" = "None" ]; then
-    echo -e "${RED}${BOLD}ERROR: could not determine root device name for AMI ${AMI_ID}${RESET}" >&2
-    exit 1
-fi
+# Splits a subnet list (comma- and/or space-separated) into a
+# space-separated one.
+subnet_list() {
+    local list
+    list=$(tr ',' ' ' <<< "$1" | xargs)
+    printf '%s' "$list"
+}
 
-# Returns 0 on launch, 2 when the type has no capacity in (or isn't offered
-# by) the subnet's AZ, 3 when the launch would go over the account's quota,
-# and 1 on any other error.
+# Regions to launch in, in order. The first is the caller's region with
+# AMI_ID, SUBNET_ID, SECURITY_GROUP_ID and EC2_KEY_PAIR. Each fallback region
+# needs its own entry in FALLBACK_REGION_CONFIGS; a region without one is
+# skipped. REGION_SUBNETS holds each region's subnets, space-separated.
+REGIONS=("$PRIMARY_REGION")
+REGION_AMI=("$AMI_ID")
+REGION_SUBNETS=("$(subnet_list "$SUBNET_ID")")
+if [ -z "${REGION_SUBNETS[0]}" ]; then
+    echo -e "${RED}${BOLD}ERROR: SUBNET_ID names no subnet.${RESET}" >&2
+    exit 1
+fi
+REGION_SG=("$SECURITY_GROUP_ID")
+REGION_KEY=("${EC2_KEY_PAIR:-}")
+for region in $FALLBACK_REGIONS; do
+    if [ "${#REGIONS[@]}" -ge "$MAX_REGIONS" ]; then
+        echo -e "${YELLOW}Using at most ${MAX_REGIONS} regions; ignoring ${region}.${RESET}" >&2
+        continue
+    fi
+    if [[ " ${REGIONS[*]} " == *" ${region} "* ]]; then
+        continue
+    fi
+    if [ -z "$FALLBACK_REGION_CONFIGS" ] \
+        || ! jq -e --arg r "$region" \
+            '.[$r] | (.ami_id // "") != "" and ((.subnet_id // "") | if type == "array" then join(",") else . end) != "" and (.security_group_id // "") != ""' \
+            <<< "$FALLBACK_REGION_CONFIGS" > /dev/null; then
+        echo -e "${YELLOW}No launch config for fallback region ${region}; skipping it.${RESET}" >&2
+        continue
+    fi
+    REGIONS+=("$region")
+    REGION_AMI+=("$(jq -r --arg r "$region" '.[$r].ami_id' <<< "$FALLBACK_REGION_CONFIGS")")
+    REGION_SUBNETS+=("$(subnet_list "$(jq -r --arg r "$region" '.[$r].subnet_id | if type == "array" then join(",") else . end' <<< "$FALLBACK_REGION_CONFIGS")")")
+    REGION_SG+=("$(jq -r --arg r "$region" '.[$r].security_group_id' <<< "$FALLBACK_REGION_CONFIGS")")
+    REGION_KEY+=("$(jq -r --arg r "$region" '.[$r].ec2_key_pair // ""' <<< "$FALLBACK_REGION_CONFIGS")")
+done
+# Vault masks each secret value as a whole, not the ids inside it (one fallback
+# JSON, or a comma-separated subnet list). Mask every id on its own before any
+# of them reaches the public log.
+for i in "${!REGIONS[@]}"; do
+    for id in ${REGION_SUBNETS[$i]} "${REGION_AMI[$i]}" "${REGION_SG[$i]}" "${REGION_KEY[$i]}"; do
+        if [ -n "$id" ]; then echo "::add-mask::${id}"; fi
+    done
+done
+for i in "${!REGIONS[@]}"; do
+    read -ra _subnets <<< "${REGION_SUBNETS[$i]}"
+    echo -e "${GREEN}Region ${REGIONS[$i]}: ${#_subnets[@]} subnet(s), in order: ${REGION_SUBNETS[$i]}${RESET}"
+done
+REGION_ROOT_DEVICE=()
+REGION_DROPPED=()
+
+# Prints why a fallback region is dropped and marks it. The caller's own
+# region is never dropped: a setup error there fails the run, as before.
+drop_region() {
+    local i="$1" reason="$2"
+    if [ "$i" -eq 0 ]; then
+        echo -e "${RED}${BOLD}ERROR: ${reason}${RESET}" >&2
+        exit 1
+    fi
+    echo -e "${YELLOW}Dropping fallback region ${REGIONS[$i]}: ${reason}${RESET}" >&2
+    REGION_DROPPED[$i]=1
+}
+
+# Removes subnet $2 from region $1 after a setup error. Returns 1 when the
+# region has no subnet left, which drops it (or, for the caller's region,
+# fails the run).
+drop_subnet() {
+    local i="$1" subnet="$2" kept="" s
+    for s in ${REGION_SUBNETS[$i]}; do
+        [ "$s" = "$subnet" ] || kept="${kept:+$kept }$s"
+    done
+    REGION_SUBNETS[$i]="$kept"
+    if [ -z "$kept" ]; then
+        drop_region "$i" "RunInstances failed in every subnet of ${REGIONS[$i]}."
+        return 1
+    fi
+    echo -e "${YELLOW}Dropping subnet ${subnet} in ${REGIONS[$i]}; trying the others.${RESET}" >&2
+}
+
+# Looks up the AMI's root device name in region $1 once. Returns 1 if the
+# region was dropped.
+region_root_device() {
+    local i="$1" name
+    [ -n "${REGION_ROOT_DEVICE[$i]:-}" ] && return 0
+    if ! aws ec2 describe-images \
+            --region "${REGIONS[$i]}" \
+            --image-ids "${REGION_AMI[$i]}" \
+            --query 'Images[0].RootDeviceName' \
+            --output text \
+            > "$DESCRIBE_IMAGES_OUTPUT" 2>&1; then
+        cat "$DESCRIBE_IMAGES_OUTPUT" >&2
+        drop_region "$i" "describe-images failed for the AMI in ${REGIONS[$i]}."
+        return 1
+    fi
+    name=$(cat "$DESCRIBE_IMAGES_OUTPUT")
+    if [ -z "$name" ] || [ "$name" = "None" ]; then
+        drop_region "$i" "could not determine the AMI's root device name in ${REGIONS[$i]}."
+        return 1
+    fi
+    REGION_ROOT_DEVICE[$i]="$name"
+}
+
+# Launches type $2 in subnet $3 of region $1. Returns 0 on launch, 2 when the
+# type has no capacity in (or isn't offered by) the subnet's AZ, 3 when the
+# launch would go over the account's quota in that region, 4 when the region
+# was dropped and 5 when only the subnet was dropped.
 launch_instance() {
-    local instance_type="$1"
-    echo -e "${GREEN}Launching ${instance_type} (root volume: ${ROOT_VOLUME_SIZE_GB}GB on ${ROOT_DEVICE_NAME})...${RESET}"
+    local i="$1" instance_type="$2" subnet="$3"
+    local region="${REGIONS[$i]}" key="${REGION_KEY[$i]}"
+    region_root_device "$i" || return 4
+    echo -e "${GREEN}Launching ${instance_type} in ${region}, subnet ${subnet} (root volume: ${ROOT_VOLUME_SIZE_GB}GB on ${REGION_ROOT_DEVICE[$i]})...${RESET}"
     if aws ec2 run-instances \
-        --image-id "$AMI_ID" \
+        --region "$region" \
+        --image-id "${REGION_AMI[$i]}" \
         --instance-type "$instance_type" \
-        --subnet-id "$SUBNET_ID" \
-        --security-group-ids "$SECURITY_GROUP_ID" \
+        --subnet-id "$subnet" \
+        --security-group-ids "${REGION_SG[$i]}" \
         --user-data "file://${USER_DATA_FILE}" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${INSTANCE_NAME}},{Key=osac-ephemeral,Value=true},{Key=osac-run-id,Value=${RUN_ID}}]" \
-        --block-device-mappings "[{\"DeviceName\":\"${ROOT_DEVICE_NAME}\",\"Ebs\":{\"VolumeSize\":${ROOT_VOLUME_SIZE_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
-        ${EC2_KEY_PAIR:+--key-name "$EC2_KEY_PAIR"} \
+        --block-device-mappings "[{\"DeviceName\":\"${REGION_ROOT_DEVICE[$i]}\",\"Ebs\":{\"VolumeSize\":${ROOT_VOLUME_SIZE_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+        ${key:+--key-name "$key"} \
         --count 1 \
         --output json \
         > "$RUN_INSTANCES_OUTPUT" 2>&1; then
         return 0
     fi
     if grep -q -E "InsufficientInstanceCapacity|Unsupported" "$RUN_INSTANCES_OUTPUT"; then
-        echo -e "${YELLOW}No ${instance_type} capacity in this AZ:${RESET}" >&2
+        echo -e "${YELLOW}No ${instance_type} capacity in the AZ of ${region} subnet ${subnet}:${RESET}" >&2
         cat "$RUN_INSTANCES_OUTPUT" >&2
         return 2
     fi
     if grep -q -E "VcpuLimitExceeded|InstanceLimitExceeded" "$RUN_INSTANCES_OUTPUT"; then
-        echo -e "${YELLOW}Launching ${instance_type} would go over the account's quota:${RESET}" >&2
+        echo -e "${YELLOW}Launching ${instance_type} in ${region} would go over the account's quota there:${RESET}" >&2
         cat "$RUN_INSTANCES_OUTPUT" >&2
         return 3
     fi
-    echo -e "${RED}${BOLD}ERROR: RunInstances failed:${RESET}" >&2
     cat "$RUN_INSTANCES_OUTPUT" >&2
-    return 1
+    drop_subnet "$i" "$subnet" || return 4
+    return 5
 }
 
+# Each pass tries every region in order. In a region it tries each type in
+# every subnet before the next type: "no capacity" moves on to the next
+# subnet, then the next type, and "over quota" moves on to the next region:
+# the quota covers every AZ, and the other types share it and are bigger. Only when every region has
+# refused does it wait, for quota (QUOTA_RETRY_WAIT_SECONDS, up to
+# QUOTA_WAIT_SECONDS in all) if any region was over quota, otherwise for
+# capacity (CAPACITY_RETRY_WAIT_SECONDS, up to CAPACITY_RETRY_ROUNDS passes).
 LAUNCHED_TYPE=""
+LAUNCHED_REGION=""
 QUOTA_WAITED=0
 round=1
 while [ "$round" -le "$CAPACITY_RETRY_ROUNDS" ]; do
     over_quota=false
-    for instance_type in "${INSTANCE_TYPES[@]}"; do
-        status=0
-        launch_instance "$instance_type" || status=$?
-        if [ "$status" -eq 0 ]; then
-            LAUNCHED_TYPE="$instance_type"
-            break 2
-        fi
-        if [ "$status" -eq 3 ]; then
-            over_quota=true
-            break
-        fi
-        [ "$status" -eq 2 ] || exit 1
+    for i in "${!REGIONS[@]}"; do
+        [ -z "${REGION_DROPPED[$i]:-}" ] || continue
+        for instance_type in "${INSTANCE_TYPES[@]}"; do
+            for subnet in ${REGION_SUBNETS[$i]}; do
+                status=0
+                launch_instance "$i" "$instance_type" "$subnet" || status=$?
+                case "$status" in
+                    0)
+                        LAUNCHED_TYPE="$instance_type"
+                        LAUNCHED_REGION="${REGIONS[$i]}"
+                        break 4
+                        ;;
+                    2 | 5) ;;
+                    3)
+                        over_quota=true
+                        break 2
+                        ;;
+                    4) break 2 ;;
+                    *) exit 1 ;;
+                esac
+            done
+        done
     done
     if [ "$over_quota" = true ]; then
         if [ "$QUOTA_WAITED" -ge "$QUOTA_WAIT_SECONDS" ]; then
-            echo -e "${RED}${BOLD}ERROR: still over the account's vCPU quota after waiting ${QUOTA_WAITED}s; too many instances are running in this region.${RESET}" >&2
+            echo -e "${RED}${BOLD}ERROR: still no room in any region (${REGIONS[*]}) after waiting ${QUOTA_WAITED}s for vCPU quota.${RESET}" >&2
             exit 1
         fi
-        echo -e "${YELLOW}Over the account's vCPU quota (waited ${QUOTA_WAITED}s of ${QUOTA_WAIT_SECONDS}s); other runs free it as they finish, retrying in ${QUOTA_RETRY_WAIT_SECONDS}s...${RESET}" >&2
+        echo -e "${YELLOW}No room in any region; over the account's vCPU quota (waited ${QUOTA_WAITED}s of ${QUOTA_WAIT_SECONDS}s). Other runs free it as they finish; retrying in ${QUOTA_RETRY_WAIT_SECONDS}s...${RESET}" >&2
         sleep "$QUOTA_RETRY_WAIT_SECONDS"
         QUOTA_WAITED=$((QUOTA_WAITED + QUOTA_RETRY_WAIT_SECONDS))
         continue
     fi
     if [ "$round" -lt "$CAPACITY_RETRY_ROUNDS" ]; then
-        echo -e "${YELLOW}No capacity for any of ${INSTANCE_TYPES[*]} (round ${round}/${CAPACITY_RETRY_ROUNDS}); retrying in ${CAPACITY_RETRY_WAIT_SECONDS}s...${RESET}" >&2
+        echo -e "${YELLOW}No capacity for any of ${INSTANCE_TYPES[*]} in any subnet of any region (round ${round}/${CAPACITY_RETRY_ROUNDS}); retrying in ${CAPACITY_RETRY_WAIT_SECONDS}s...${RESET}" >&2
         sleep "$CAPACITY_RETRY_WAIT_SECONDS"
     fi
     round=$((round + 1))
 done
 if [ -z "$LAUNCHED_TYPE" ]; then
-    echo -e "${RED}${BOLD}ERROR: InsufficientInstanceCapacity for every type (${INSTANCE_TYPES[*]}) after ${CAPACITY_RETRY_ROUNDS} rounds in this AZ.${RESET}" >&2
+    echo -e "${RED}${BOLD}ERROR: InsufficientInstanceCapacity for every type (${INSTANCE_TYPES[*]}) in every subnet of every region (${REGIONS[*]}) after ${CAPACITY_RETRY_ROUNDS} rounds.${RESET}" >&2
     exit 1
 fi
-echo -e "${GREEN}Launched instance type: ${LAUNCHED_TYPE}${RESET}"
+echo -e "${GREEN}Launched instance type: ${LAUNCHED_TYPE} in ${LAUNCHED_REGION}${RESET}"
+emit_output region "$LAUNCHED_REGION"
 
 INSTANCE_ID=$(jq -r '.Instances[0].InstanceId' "$RUN_INSTANCES_OUTPUT")
 if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "null" ]; then
@@ -298,6 +456,7 @@ ELAPSED=0
 POLL_INTERVAL=15
 while true; do
     read -r INSTANCE_STATUS SYSTEM_STATUS <<< "$(aws ec2 describe-instance-status \
+        --region "$LAUNCHED_REGION" \
         --instance-ids "$INSTANCE_ID" \
         --query 'InstanceStatuses[0].[InstanceStatus.Status,SystemStatus.Status]' \
         --output text 2>/dev/null || echo "None None")"
@@ -317,6 +476,7 @@ while true; do
 done
 
 PUBLIC_IP=$(aws ec2 describe-instances \
+    --region "$LAUNCHED_REGION" \
     --instance-ids "$INSTANCE_ID" \
     --query 'Reservations[0].Instances[0].PublicIpAddress' \
     --output text)

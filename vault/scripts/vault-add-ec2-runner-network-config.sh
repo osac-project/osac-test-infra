@@ -43,7 +43,7 @@ fi
 ###############################################################################
 if [[ -t 0 ]]; then
     read -r -p "AMI id: " AMI_ID
-    read -r -p "Subnet id: " SUBNET_ID
+    read -r -p "Subnet id(s), comma-separated, one per AZ, tried in order: " SUBNET_ID
     read -r -p "Security group id: " SECURITY_GROUP_ID
 else
     read -r AMI_ID

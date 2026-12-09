@@ -52,6 +52,9 @@ on:
         type: string
         default: ""
     outputs:
+      region:
+        description: "AWS region the instance was launched in; it can differ from aws-region, and teardown must use it"
+        value: ${{ jobs.provision.outputs.region }}
       instance-id:
         value: ${{ jobs.provision.outputs.instance-id }}
       public-ip:
@@ -81,6 +84,7 @@ jobs:
       # available in any job regardless of which file it lives in.
       KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}${{ inputs.run-key != '' && format('-{0}', inputs.run-key) || '' }}-${{ github.run_attempt }}
     outputs:
+      region: ${{ steps.provision.outputs.region }}
       instance-id: ${{ steps.provision.outputs.instance-id }}
       public-ip: ${{ steps.provision.outputs.public-ip }}
       ssh-user: ${{ steps.provision.outputs.ssh-user }}
@@ -151,6 +155,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-creds.outputs.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ inputs.aws-region }}
           EC2_KEY_PAIR: ${{ steps.network-config.outputs.EC2_KEY_PAIR }}
+          FALLBACK_REGION_CONFIGS: ${{ steps.network-config.outputs.FALLBACK_REGION_CONFIGS }}
         run: |
           export ORCHESTRATOR_PUBKEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator.pub"
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"

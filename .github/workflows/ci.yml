@@ -65,7 +65,7 @@ jobs:
           bash .github/scripts/fabric-snapshot-test.sh
           bash .github/scripts/build-components-test.sh
           bash .github/scripts/router_gather_test.sh
-          bash .github/scripts/ec2-provision-quota-test.sh
+          bash .github/scripts/ec2-provision-launch-test.sh
 
   CI:
     name: CI

@@ -22,6 +22,12 @@ outputs:
     value: ${{ steps.vault.outputs.SECURITY_GROUP_ID }}
   EC2_KEY_PAIR:
     value: ${{ steps.vault.outputs.EC2_KEY_PAIR }}
+  FALLBACK_REGION_CONFIGS:
+    description: >-
+      JSON object keyed by region with the same four values for each fallback
+      region (see scripts/ec2-runner/provision.sh), or empty when Vault has
+      none yet.
+    value: ${{ steps.vault-fallback.outputs.FALLBACK_REGION_CONFIGS }}
 
 runs:
   using: composite
@@ -40,3 +46,33 @@ runs:
           secret/data/osac/e2e/ec2-runner-network-config subnet_id | SUBNET_ID ;
           secret/data/osac/e2e/ec2-runner-network-config security_group_id | SECURITY_GROUP_ID ;
           secret/data/osac/e2e/ec2-runner-network-config ec2_key_pair | EC2_KEY_PAIR
+
+    # Optional: with no entry, provision.sh launches in the caller's region
+    # only, as before. The secret holds one key per fallback region (e.g.
+    # us-east-2), each an object or a JSON string with ami_id, subnet_id,
+    # security_group_id and ec2_key_pair. A selector names one key; the
+    # JSONata selector $$.data.data returns the whole secret as one JSON
+    # object (vault-action puts data.data. in front of it for KV v2).
+    # ignoreNotFound covers a missing path only, so a read that still fails
+    # must not stop launches in the caller's region either.
+    - name: Retrieve fallback region config from Vault
+      id: vault-fallback
+      continue-on-error: true
+      uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+      with:
+        url: http://127.0.0.1:8200
+        method: approle
+        roleId: ${{ inputs.role-id }}
+        secretId: ${{ inputs.secret-id }}
+        exportEnv: false
+        ignoreNotFound: true
+        secrets: |
+          secret/data/osac/e2e/ec2-runner-fallback-regions $$.data.data | FALLBACK_REGION_CONFIGS
+
+    - name: Warn when the fallback region config could not be read
+      if: steps.vault-fallback.outcome == 'failure'
+      shell: bash
+      run: >-
+        echo "::warning::Could not read
+        secret/osac/e2e/ec2-runner-fallback-regions; launching in the
+        caller's region only."
