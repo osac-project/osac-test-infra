@@ -3,12 +3,25 @@ set -Eeuo pipefail
 
 RUNNER_USER="${OSAC_CALLER_USER:-}"
 CLUSTER_TOOL_BIN=/usr/local/bin/cluster-tool
-WORK_ROOT=/var/tmp/osac-assisted-cluster-flavor
+# Use libvirt's SELinux-labeled image tree for the root-owned run work directory.
+WORK_ROOT=/var/lib/libvirt/images/osac-assisted-cluster-flavor
 ACTION="${1:-}"
 
 fail() {
   echo "ERROR: $*" >&2
   exit 1
+}
+
+libvirt_qemu_user() {
+  local configured_user=""
+  if [[ -r /etc/libvirt/qemu.conf ]]; then
+    configured_user=$(awk -F= '/^[[:space:]]*user[[:space:]]*=/ {
+      gsub(/[[:space:]"]/, "", $2)
+      print $2
+      exit
+    }' /etc/libvirt/qemu.conf)
+  fi
+  printf '%s\n' "${configured_user:-qemu}"
 }
 
 [[ "${EUID}" -eq 0 && -n "${RUNNER_USER}" && "${PKEXEC_UID:-}" == "${OSAC_CALLER_UID:-}" &&
@@ -25,9 +38,11 @@ case "${ACTION}" in
        -s /root/.config/cluster-tool/cluster-tool.key &&
        -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
       fail "cluster-tool is not configured for root on this runner."
-    for command in git make kind skipper podman virsh terraform oc jq unzip qemu-img guestfish virt-ls virt-cat chronyc ssh-agent ssh-add ip; do
+    for command in git make kind skipper podman virsh terraform oc jq unzip qemu-img guestfish virt-ls virt-cat chronyc ssh-agent ssh-add ip getent id restorecon kubectl; do
       command -v "${command}" >/dev/null 2>&1 || fail "Missing host prerequisite: ${command}."
     done
+    qemu_user=$(libvirt_qemu_user)
+    getent passwd "${qemu_user}" >/dev/null || fail "Configured libvirt QEMU user '${qemu_user}' does not exist."
     systemctl is-active --quiet chronyd &&
       chronyc tracking | grep -Eq '^Leap status[[:space:]]*:[[:space:]]*Normal$' &&
       chronyc accheck 192.168.127.10 | grep -q 'Access allowed' ||
@@ -60,6 +75,8 @@ esac
 [[ "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,19}$ ]] || fail "Invalid workflow run ID."
 [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]{0,3}$ ]] || fail "Invalid workflow run attempt."
 RUN_WORKDIR="${WORK_ROOT}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+SECRET_DIR="${RUN_WORKDIR}/secrets"
+SOURCE_PULL_SECRET="${SECRET_DIR}/pull-secret.json"
 
 [[ "${ACTION}" == "create" ]] || fail "Unsupported action."
 [[ "${OPENSHIFT_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
@@ -73,6 +90,10 @@ RUN_WORKDIR="${WORK_ROOT}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
    -f /root/.config/cluster-tool/state.json && -s /root/.config/cluster-tool/cluster-tool.key &&
    -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
   fail "cluster-tool is not configured for root on this runner."
+LIBVIRT_QEMU_USER=$(libvirt_qemu_user)
+getent passwd "${LIBVIRT_QEMU_USER}" >/dev/null || fail "Configured libvirt QEMU user '${LIBVIRT_QEMU_USER}' does not exist."
+LIBVIRT_QEMU_GID=$(id -g "${LIBVIRT_QEMU_USER}")
+LIBVIRT_QEMU_GROUP=$(id -gn "${LIBVIRT_QEMU_USER}")
 
 RUNNER_HOME=$(getent passwd "${RUNNER_USER}" | cut -d: -f6)
 RUNNER_UID=$(id -u "${RUNNER_USER}")
@@ -83,22 +104,31 @@ RUNNER_TEMP_DIR="${PULL_SECRET_FILE%/pull-secret.json}"
    "$(stat -c '%u' -- "${RUNNER_TEMP_DIR}")" == "${RUNNER_UID}" ]] ||
   fail "Runner temp directory is not a runner-owned directory."
 [[ ! -L "${WORK_ROOT}" ]] || fail "Refusing to use a symlinked helper work root."
-install -d -o root -g root -m 0700 "${WORK_ROOT}"
-[[ "$(stat -c '%u:%a' "${WORK_ROOT}")" == "0:700" ]] || fail "Invalid helper work-root ownership or mode."
+if [[ ! -e "${WORK_ROOT}" ]]; then
+  install -d -o root -g "${LIBVIRT_QEMU_GROUP}" -m 0710 "${WORK_ROOT}"
+fi
+[[ -d "${WORK_ROOT}" && ! -L "${WORK_ROOT}" &&
+   "$(stat -c '%u:%g:%a' "${WORK_ROOT}")" == "0:${LIBVIRT_QEMU_GID}:710" ]] ||
+  fail "Invalid helper work-root type, ownership, or access permissions."
+restorecon -F "${WORK_ROOT}"
 [[ ! -e "${RUN_WORKDIR}" ]] || fail "Work directory for this run already exists."
-install -d -o root -g root -m 0700 "${RUN_WORKDIR}"
-trap 'rm -f -- "${RUN_WORKDIR}/pull-secret.json"' EXIT
+install -d -o root -g "${LIBVIRT_QEMU_GROUP}" -m 0710 "${RUN_WORKDIR}"
+install -d -o root -g root -m 0700 "${SECRET_DIR}"
+[[ -d "${SECRET_DIR}" && ! -L "${SECRET_DIR}" &&
+   "$(stat -c '%u:%g:%a' "${SECRET_DIR}")" == '0:0:700' ]] ||
+  fail "Invalid private source secret directory."
+trap 'rm -f -- "${SOURCE_PULL_SECRET}"' EXIT
 
 ATI_REF=83fab407fb19efe9191e85ecbea5babcc53b8028
 CLUSTER_TOOL_REF=8d3be5059469ec8c6e6d5b224a53eea3864ecdb0
 CLUSTER_ID=$(printf '%s' "${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" | sha256sum | cut -c1-8)
-# ATI makes its ISO directory world-readable. Keep it below the private run
-# directory, separate from the pull secret, so the runner cannot plant a link.
+# Keep ATI's ISO separate from the pull secret beneath the root-owned run
+# directory. The runner can traverse but cannot write this path.
 ISO_DIR="${RUN_WORKDIR}/iso"
 SOURCE_ISO="${ISO_DIR}/installer-image.iso"
-install -d -o root -g root -m 0700 "${ISO_DIR}"
+install -d -o root -g "${LIBVIRT_QEMU_GROUP}" -m 2750 "${ISO_DIR}"
 [[ -d "${ISO_DIR}" && ! -L "${ISO_DIR}" &&
-   "$(stat -c '%u:%a' -- "${ISO_DIR}")" == '0:700' &&
+   "$(stat -c '%u:%g:%a' -- "${ISO_DIR}")" == "0:${LIBVIRT_QEMU_GID}:2750" &&
    ! -e "${SOURCE_ISO}" && ! -L "${SOURCE_ISO}" ]] ||
   fail "Invalid source ISO directory or pre-existing ISO path."
 ATI_NAMESPACE="osac-e2e-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -131,9 +161,18 @@ case "${CLUSTER_TOPOLOGY}" in
 esac
 
 delete_hub_namespace() {
-  command -v kubectl >/dev/null 2>&1 || return 0
+  # The hub namespace is created whenever the Assisted hub comes up, so a
+  # missing tool or kubeconfig means the cleanup cannot be verified — fail
+  # loudly instead of leaking the hub namespace.
+  if ! command -v kubectl >/dev/null 2>&1; then
+    echo "::error::kubectl is missing; cannot remove the Assisted hub namespace in '${ATI_NAMESPACE}'." >&2
+    return 1
+  fi
   local hub_kubeconfig=/root/.kube/config
-  [[ -s "${hub_kubeconfig}" ]] || return 0
+  if [[ ! -s "${hub_kubeconfig}" ]]; then
+    echo "::error::Root kubeconfig is missing; cannot remove the Assisted hub namespace in '${ATI_NAMESPACE}'." >&2
+    return 1
+  fi
   local context contexts failed=0
   if ! contexts=$(KUBECONFIG="${hub_kubeconfig}" kubectl config get-contexts -o name); then
     echo "::error::Could not list Assisted hub contexts."
@@ -187,8 +226,12 @@ cleanup_source_cluster() {
   local domain pool network volume resource_type resource_name remaining
   local -a list_command
   trap - EXIT INT TERM
-  if ! rm -f -- "${RUN_WORKDIR}/pull-secret.json"; then
+  if ! rm -f -- "${SOURCE_PULL_SECRET}"; then
     echo "::error::Could not remove the Assisted source pull-secret copy."
+    cleanup_failed=1
+  fi
+  if [[ -d "${SECRET_DIR}" && ! -L "${SECRET_DIR}" ]] && ! rmdir -- "${SECRET_DIR}"; then
+    echo "::error::Could not remove the empty Assisted source secret directory."
     cleanup_failed=1
   fi
   if ! update_source_host_alias remove; then
@@ -297,10 +340,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 /usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
-  "${PULL_SECRET_FILE}" "${RUN_WORKDIR}/pull-secret.json"
-PULL_SECRET_FILE="${RUN_WORKDIR}/pull-secret.json"
+  "${PULL_SECRET_FILE}" "${SOURCE_PULL_SECRET}"
+PULL_SECRET_FILE="${SOURCE_PULL_SECRET}"
 
 git clone --quiet https://github.com/openshift/assisted-test-infra.git "${ATI_DIR}"
+chmod 0700 "${ATI_DIR}"
 git -C "${ATI_DIR}" checkout --detach "${ATI_REF}"
 git -C "${ATI_DIR}" submodule update --init --recursive
 
@@ -388,7 +432,27 @@ if content.count(old) != 1:
 script.write_text(content.replace(old, new, 1))
 PY_NTP
 
+python3 - "${ATI_DIR}/src/assisted_test_infra/test_infra/utils/utils.py" <<'PY_ISO_PERMISSIONS'
+from pathlib import Path
+import sys
+
+script = Path(sys.argv[1])
+old = '''            with open(local_filename, "wb") as f:
+                shutil.copyfileobj(r.raw, f)
+'''
+new = old + '''            if os.path.abspath(local_filename) == os.path.abspath(os.environ.get("ISO", "")):
+                iso_group = os.stat(os.path.dirname(local_filename)).st_gid
+                os.chown(local_filename, 0, iso_group)
+                os.chmod(local_filename, 0o640)
+'''
+content = script.read_text()
+if content.count(old) != 1:
+    raise SystemExit("Could not locate ATI's installer ISO download")
+script.write_text(content.replace(old, new, 1))
+PY_ISO_PERMISSIONS
+
 git clone --quiet https://github.com/osac-project/cluster-tool.git "${CLUSTER_TOOL_DIR}"
+chmod 0700 "${CLUSTER_TOOL_DIR}"
 git -C "${CLUSTER_TOOL_DIR}" checkout --detach "${CLUSTER_TOOL_REF}"
 
 if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
@@ -977,7 +1041,6 @@ ATI_ENV=(
   "PULL_SECRET_FILE=${PULL_SECRET_FILE}"
   "SERVICE_COMMIT_REF=a5ab7940a2c933e1bff481c46a82f0f7e9743819"
   "USE_LOCAL_SERVICE=true"
-  "SSH_PUB_KEY=${SSH_PUBLIC_KEY}"
   "PRIVATE_KEY_PATH=${CLUSTER_TOOL_KEY}"
   "NUM_MASTERS=${NUM_MASTERS}"
   "NUM_WORKERS=0"
@@ -987,8 +1050,16 @@ ATI_ENV=(
   "MASTER_DISK_COUNT=${MASTER_DISK_COUNT}"
 )
 
+# ATI delegates node deployment through recursive make/Skipper invocations.
+# Pass the public key as a make command-line variable so the selected key
+# remains explicit throughout that recursion instead of relying only on the
+# environment variable being forwarded by each layer.
+make_ati() {
+  env "${ATI_ENV[@]}" make -C "${ATI_DIR}" "SSH_PUB_KEY=${SSH_PUBLIC_KEY}" "$@"
+}
+
 echo "Creating ${CLUSTER_TOPOLOGY^^} source cluster with ${NUM_MASTERS} master node(s)."
-env "${ATI_ENV[@]}" make -C "${ATI_DIR}" bring_assisted_service
+make_ati bring_assisted_service
 python3 - "${ATI_DIR}/assisted-service/hack/hub_cluster.sh" <<'PY'
 from pathlib import Path
 import sys
@@ -1019,15 +1090,22 @@ if content.count(old) != 1:
 script.write_text(content.replace(old, new, 1))
 PY
 for attempt in 1 2 3; do
-  if env "${ATI_ENV[@]}" make -C "${ATI_DIR}" image_build; then
+  if make_ati image_build; then
     break
   fi
   [[ "${attempt}" -lt 3 ]] || fail "Assisted Test Infra image build failed after 3 attempts."
   echo "::warning::Assisted Test Infra image build failed; retrying (${attempt}/3)."
   sleep $((attempt * 15))
 done
-env "${ATI_ENV[@]}" make -C "${ATI_DIR}" run
-env "${ATI_ENV[@]}" make -C "${ATI_DIR}" deploy_nodes_with_install
+restorecon -F "${WORK_ROOT}" "${RUN_WORKDIR}" "${ISO_DIR}"
+make_ati run
+make_ati deploy_nodes_with_install
+[[ -f "${SOURCE_ISO}" && ! -L "${SOURCE_ISO}" ]] ||
+  fail "Assisted Test Infra did not produce a regular installer ISO."
+chown "root:${LIBVIRT_QEMU_GROUP}" -- "${SOURCE_ISO}"
+chmod 0640 -- "${SOURCE_ISO}"
+[[ "$(stat -c '%u:%g:%a' -- "${SOURCE_ISO}")" == "0:${LIBVIRT_QEMU_GID}:640" ]] ||
+  fail "Assisted Test Infra installer ISO has unexpected type, owner, or permissions."
 
 SOURCE_TFVARS="${ATI_DIR}/build/terraform/${DOMAIN_PREFIX}/baremetal/terraform.tfvars.json"
 [[ -s "${SOURCE_TFVARS}" ]] || fail "Assisted Test Infra did not produce source VM metadata."

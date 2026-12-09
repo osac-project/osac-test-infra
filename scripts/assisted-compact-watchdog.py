@@ -225,6 +225,16 @@ def repair_ovn_and_controller():
     if etcd is not None:
         pending.extend((pod, "openshift-etcd") for pod in etcd.get("items", [])
                        if pod.get("metadata", {}).get("name", "").startswith("installer-"))
+    # The kube-controller-manager and scheduler installers can hit the same
+    # stale OVN sandbox failure as MCO and etcd installers during compact boot.
+    for namespace in ("openshift-kube-controller-manager", "openshift-kube-scheduler"):
+        operator_pods = get_json("pods", "-n", namespace)
+        if operator_pods is not None:
+            pending.extend(
+                (pod, namespace)
+                for pod in operator_pods.get("items", [])
+                if pod.get("metadata", {}).get("name", "").startswith("installer-")
+            )
     for pod, namespace in pending:
         metadata, spec, status = pod.get("metadata") or {}, pod.get("spec") or {}, pod.get("status") or {}
         name, node = metadata.get("name", ""), spec.get("nodeName", "")
@@ -371,7 +381,11 @@ def repair_etcd_endpoints():
         restart_etcd_operator_if_confirmed()
 
 
-deadline = time.monotonic() + 50 * 60
+# The pinned compact-boot path can spend up to 40 minutes in its etcd, API, and
+# machine-config install-readiness gate after cloning and Recert. Keep recovery
+# active through setup and that full gate, with a short margin before the parent
+# exits.
+deadline = time.monotonic() + 70 * 60
 while running and boot_alive() and time.monotonic() < deadline:
     if (clone_dir.is_dir() and not clone_dir.is_symlink() and clone_dir.stat().st_uid == 0
             and kubeconfig.is_file() and not kubeconfig.is_symlink()

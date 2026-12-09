@@ -100,10 +100,43 @@ require_no_clone_resources() {
     fail "Compact clone storage remains after destruction."
 }
 
+prune_assisted_flavors() {
+  # Captured Assisted flavors are kept local to the runner and would
+  # otherwise accumulate until the disk-space gate fails every run. Delete
+  # only the flavors this workflow captures (osac-{sno,mno}-<run-id>-<attempt>)
+  # and only those older than the retention window; foreign and CI Large
+  # flavors (e.g. mno-3node-24gb) are never matched. Flavors younger than
+  # the window cannot belong to an in-flight run.
+  local days="$1" cutoff row name created created_epoch pruned=0
+  [[ "${days}" =~ ^[1-9][0-9]{0,3}$ ]] || fail "Retention days must be a number between 1 and 999."
+  cutoff=$(date -d "${days} days ago" +%s) || fail "Could not compute the retention cutoff."
+  while IFS= read -r row; do
+    name=$(awk '{print $1}' <<<"${row}")
+    created=$(awk '{print $NF}' <<<"${row}")
+    [[ "${name}" =~ ^osac-(sno|mno)-[1-9][0-9]{0,19}-[1-9][0-9]{0,3}$ ]] || continue
+    created_epoch=$(date -d "${created}" +%s 2>/dev/null) ||
+      fail "Could not parse the creation time '${created}' of flavor '${name}'."
+    if (( created_epoch >= cutoff )); then
+      continue
+    fi
+    /usr/bin/python3 "${CLUSTER_TOOL}" flavors --delete "${name}" --server local >/dev/null ||
+      fail "Could not delete expired Assisted flavor '${name}'."
+    echo "Deleted expired Assisted flavor '${name}' (created ${created})."
+    pruned=1
+  done < <(/usr/bin/python3 "${CLUSTER_TOOL}" flavors --server local | tail -n +3)
+  if (( pruned == 0 )); then
+    echo "No Assisted flavors older than ${days} days to prune."
+  fi
+}
+
 case "${1:-}" in
   flavors)
     [[ $# -eq 1 ]] || fail "Usage: osac-assisted-cluster-tool flavors"
     exec /usr/bin/python3 "${CLUSTER_TOOL}" flavors
+    ;;
+  prune-flavors)
+    [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool prune-flavors DAYS"
+    prune_assisted_flavors "$2"
     ;;
   destroy)
     [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool destroy CLONE"
@@ -187,6 +220,6 @@ case "${1:-}" in
       --flavor "$2" --name "$3" --pull-secret "${secret_dir}/pull-secret.json"
     ;;
   *)
-    fail "Unsupported operation. Use flavors, destroy, or boot."
+    fail "Unsupported operation. Use flavors, prune-flavors, destroy, or boot."
     ;;
 esac

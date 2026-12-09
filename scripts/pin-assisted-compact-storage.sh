@@ -66,13 +66,33 @@ done
 oc label tenant tenant1 -n "${OSAC_NAMESPACE}" \
   osac.openshift.io/tenant-id=tenant1 osac.openshift.io/tenant-uuid=tenant1 --overwrite
 
-for ((attempt = 1; attempt <= 120; attempt++)); do
-  if oc get storageclass osac-tenant1-local >/dev/null 2>&1; then
+# The local StorageClasses are created asynchronously by AAP after the
+# fulfillment StorageTier is registered. The VMaaS profile can take longer
+# than ten minutes to finish that work, so wait for the controller's actual
+# readiness condition instead of treating class existence as readiness.
+namespace_storage_ready=""
+tenant1_storage_ready=""
+for ((attempt = 1; attempt <= 180; attempt++)); do
+  namespace_storage_ready=$(oc get tenant "${OSAC_NAMESPACE}" -n "${OSAC_NAMESPACE}" \
+    -o jsonpath='{range .status.conditions[?(@.type=="ClusterStorageReady")]}{.status}{end}' 2>/dev/null || true)
+  tenant1_storage_ready=$(oc get tenant tenant1 -n "${OSAC_NAMESPACE}" \
+    -o jsonpath='{range .status.conditions[?(@.type=="ClusterStorageReady")]}{.status}{end}' 2>/dev/null || true)
+  if [[ "${namespace_storage_ready}" == "True" && "${tenant1_storage_ready}" == "True" ]]; then
     break
   fi
-  sleep 5
+  if (( attempt % 6 == 0 )); then
+    echo "Waiting for cluster storage readiness (${attempt}/180; namespace=${namespace_storage_ready:-unset}; tenant1=${tenant1_storage_ready:-unset})."
+  fi
+  sleep 10
 done
-oc get storageclass osac-tenant1-local >/dev/null
+if [[ "${namespace_storage_ready}" != "True" || "${tenant1_storage_ready}" != "True" ]]; then
+  echo "::error::Cluster storage did not become ready within 30 minutes (namespace=${namespace_storage_ready:-unset}; tenant1=${tenant1_storage_ready:-unset})."
+  oc get tenant "${OSAC_NAMESPACE}" tenant1 -n "${OSAC_NAMESPACE}" -o wide || true
+  oc get storageclass "osac-${OSAC_NAMESPACE}-local" osac-tenant1-local || true
+  exit 1
+fi
+
+oc get storageclass "osac-${OSAC_NAMESPACE}-local" osac-tenant1-local >/dev/null
 
 node=$(python3 - <<'PY'
 import json
@@ -119,11 +139,12 @@ for node in masters:
 if not choices:
     raise SystemExit("No Ready, schedulable compact master is available")
 best_free, best_node = max(choices)
-# virt-launcher asks for 8500Mi. Keep a small margin for storage jobs.
-minimum = quantity("8628Mi")
+# Match the VM launcher's actual scheduler request so the preflight cannot
+# reject a master that Kubernetes can schedule the test VM on.
+minimum = quantity("8500Mi")
 if best_free < minimum:
     detail = ", ".join(f"{name}={free // 1024**2}Mi" for free, name in sorted(choices))
-    raise SystemExit(f"No master has 8628Mi free requested memory ({detail})")
+    raise SystemExit(f"No master has 8500Mi free requested memory ({detail})")
 print(best_node)
 PY
 )

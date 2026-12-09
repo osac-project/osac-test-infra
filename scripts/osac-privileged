@@ -113,6 +113,10 @@ case "${1:-}" in
        -d "${data_root}/overlays" ]] || fail "Invalid root cluster-tool overlay directory."
     exec df -B1 --output=avail -- "${data_root}/overlays"
     ;;
+  prune-flavors)
+    [[ $# -eq 2 ]] || fail "Usage: osac-privileged prune-flavors DAYS"
+    exec /usr/local/sbin/osac-assisted-cluster-tool prune-flavors "$2"
+    ;;
   *)
     fail "Unsupported action."
     ;;

@@ -51,10 +51,11 @@ done
 
 [[ "${flavor}" =~ ^osac-mno-([1-9][0-9]{0,19})-([1-9][0-9]{0,3})$ ]] ||
   { echo "Expected an Assisted MNO flavor name" >&2; exit 2; }
-run_dir="/var/tmp/osac-assisted-cluster-flavor/${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+run_root=/var/lib/libvirt/images/osac-assisted-cluster-flavor
+run_dir="${run_root}/${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
 cluster_tool_dir="${run_dir}/cluster-tool"
 cluster_tool_path="${cluster_tool_dir}/cluster-tool"
-for dir in /var/tmp/osac-assisted-cluster-flavor "${run_dir}" "${cluster_tool_dir}"; do
+for dir in "${run_root}" "${run_dir}" "${cluster_tool_dir}"; do
   [[ -d "${dir}" && ! -L "${dir}" && "$(stat -c '%u' -- "${dir}")" == 0 ]] ||
     { echo "Invalid Assisted cluster-tool directory" >&2; exit 1; }
 done

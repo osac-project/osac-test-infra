@@ -225,9 +225,13 @@ The job copies them into its temporary workspace and stages pull-secret
 registry auth through the helper. The runner and root Podman auth paths are
 scoped to the workflow run; existing shared registry logins are left in place.
 This path does not use Vault or snapshot registry credentials.
-The artifact release gate reads the provisioned pull secret for exact-value
-redaction after the temporary copy is removed; publication fails if that source
-file is unavailable.
+At staging time the job also writes a run-scoped snapshot,
+`assisted-release-gate-secret.json`, into its temporary workspace. The
+artifact release gate redacts by exact value using that snapshot, not the
+provisioned source, so the provisioned source rotating mid-run cannot leave
+the credential the run actually used uncensored; publication fails if the
+snapshot is unavailable. The workflow removes the snapshot after the upload
+step finishes (whether it succeeds or the job is cancelled).
 The helper loads root's cluster-tool key into a short-lived SSH agent for
 source capture and clone boot.
 For MNO boots, its root-owned watchdog approves only CSRs whose signer,
@@ -283,8 +287,14 @@ The Assisted workflow checks free space on the cluster-tool overlay
 filesystem before creating the source cluster and again after booting the
 test clone: at least 160 GiB for SNO or 240 GiB for MNO. These limits leave
 room for the installer and E2E test VMs. A run exits before installation when
-the host has less space; local captured flavors remain available for later
-testing.
+the host has less space.
+Captured Assisted flavors are kept local to the runner, so the workflow
+prunes flavors named `osac-<topology>-<run-id>-<attempt>` that are older than
+seven days before creating each new source cluster; foreign and shared flavors
+(such as `mno-3node-24gb`) are never matched. A prune failure only warns; the
+disk-space gate still blocks the run when space is low. To reclaim space
+manually or adjust the window, run
+`pkexec --disable-internal-agent /usr/local/sbin/osac-privileged prune-flavors <days>`.
 
 ## Remove Runners
 

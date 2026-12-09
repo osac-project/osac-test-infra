@@ -148,6 +148,16 @@ jobs:
       - name: Stage local Assisted secrets
         uses: ./.github/actions/stage-local-assisted-secrets
 
+      - name: Prune expired Assisted flavors
+        # Captured Assisted flavors are kept local to this runner and would
+        # otherwise accumulate until the disk-space gate fails every run.
+        # Only flavors named osac-{sno,mno}-<run-id>-<attempt> older than
+        # seven days are deleted. A prune failure only warns; the disk-space
+        # gate before flavor creation still blocks the run when space is low.
+        run: |
+          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged prune-flavors 7 || \
+            echo "::warning::Could not prune expired Assisted flavors; the disk-space gate will still block this run if space is low."
+
       - name: Create Assisted Test Infra cluster and capture flavor
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
@@ -212,10 +222,37 @@ jobs:
           fi
           chmod 600 "$RUNNER_TEMP/kubeconfig"
 
+      - name: Resolve OSAC CLI release
+        id: osac-cli-release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ -n "${GITHUB_TOKEN}" ]] || {
+            echo "::error::GitHub token is unavailable for the public release lookup."
+            exit 1
+          }
+          auth_config=$(mktemp "${RUNNER_TEMP}/osac-release-auth.XXXXXX")
+          trap 'rm -f -- "${auth_config}"' EXIT
+          chmod 0600 "${auth_config}"
+          printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" > "${auth_config}"
+          OSAC_TAG=$(curl --retry 5 --retry-delay 2 --config "${auth_config}" \
+            -H "Accept: application/vnd.github+json" \
+            -fsSL "https://api.github.com/repos/osac-project/osac/releases?per_page=100" |
+            jq -er '[.[] | select(.tag_name | test("^fulfillment-service/v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].tag_name // empty')
+          [[ "${OSAC_TAG}" =~ ^fulfillment-service/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::No fulfillment-service CLI release was found."
+            exit 1
+          }
+          echo "version=${OSAC_TAG#fulfillment-service/v}" >> "${GITHUB_OUTPUT}"
+          rm -f -- "${auth_config}"
+          trap - EXIT
+
       - name: Build test image
         env:
           E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
-        run: podman build --no-cache -t "${E2E_IMAGE}" -f Containerfile .
+          OSAC_VERSION: ${{ steps.osac-cli-release.outputs.version }}
+        run: podman build --no-cache --build-arg "OSAC_VERSION=${OSAC_VERSION}" -t "${E2E_IMAGE}" -f Containerfile .
 
       - name: Check space for Assisted OSAC install
         env:
@@ -294,7 +331,10 @@ jobs:
             exit 1
           fi
           oc wait --for=condition=Ready nodes --all --timeout=900s
-          oc wait --for=condition=Updated mcp/master --timeout=1800s
+          # No plain `oc wait --for=condition=Updated mcp/master` here: it can
+          # pass on the previous rendered configuration. The until loop above
+          # already blocks until the configuration rendered by this apply is
+          # active and reported Updated.
           echo "Cluster prerequisites applied."
 
       - name: Reserve compact capacity for VMaaS
