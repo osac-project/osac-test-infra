@@ -91,9 +91,16 @@ validate_state_checkpoint() {
         mode="$(state_value sysctl_file_mode)"
         uid="$(state_value sysctl_file_uid)"
         gid="$(state_value sysctl_file_gid)"
-        contents="$(state_value sysctl_file_base64)"
-        if [[ ! "$mode" =~ ^[0-7]{3,4}$ || ! "$uid" =~ ^[0-9]+$ || ! "$gid" =~ ^[0-9]+$ ]]; then
+        if [[ ! "$mode" =~ ^[0-7]{1,4}$ || ! "$uid" =~ ^[0-9]+$ || ! "$gid" =~ ^[0-9]+$ ]]; then
             echo "ERROR: ${STATE_FILE} has invalid saved ${SYSCTL_FILE} ownership or permissions." >&2
+            return 1
+        fi
+        if ! sudo grep -q '^sysctl_file_base64=' "$STATE_FILE"; then
+            echo "ERROR: ${STATE_FILE} has no saved ${SYSCTL_FILE} contents." >&2
+            return 1
+        fi
+        if ! contents="$(state_value sysctl_file_base64)"; then
+            echo "ERROR: could not read the saved ${SYSCTL_FILE} contents from ${STATE_FILE}." >&2
             return 1
         fi
         if ! printf '%s' "$contents" | base64 --decode >/dev/null 2>&1; then
@@ -132,7 +139,14 @@ restore_persistent_sysctl_file() {
     mode="$(state_value sysctl_file_mode)"
     uid="$(state_value sysctl_file_uid)"
     gid="$(state_value sysctl_file_gid)"
-    contents="$(state_value sysctl_file_base64)"
+    if ! sudo grep -q '^sysctl_file_base64=' "$STATE_FILE"; then
+        echo "ERROR: ${STATE_FILE} has no saved ${SYSCTL_FILE} contents; keeping the checkpoint." >&2
+        return 1
+    fi
+    if ! contents="$(state_value sysctl_file_base64)"; then
+        echo "ERROR: could not read saved ${SYSCTL_FILE} contents; keeping ${STATE_FILE}." >&2
+        return 1
+    fi
     restored="$(mktemp)"
     if ! printf '%s' "$contents" | base64 --decode >"$restored"; then
         rm -f "$restored"
@@ -150,6 +164,78 @@ restore_persistent_sysctl_file() {
         return 1
     fi
     rm -f "$restored"
+}
+
+capture_attempt_sysctl_file() {
+    attempt_sysctl_file_existed=0
+    attempt_sysctl_file_mode=""
+    attempt_sysctl_file_uid=""
+    attempt_sysctl_file_gid=""
+    attempt_sysctl_file_backup=""
+    if sudo test -L "$SYSCTL_FILE"; then
+        echo "ERROR: ${SYSCTL_FILE} is a symlink; refusing to replace it." >&2
+        return 1
+    fi
+    if ! sudo test -e "$SYSCTL_FILE"; then
+        return 0
+    fi
+    if ! sudo test -f "$SYSCTL_FILE"; then
+        echo "ERROR: ${SYSCTL_FILE} is not a regular file; refusing to replace it." >&2
+        return 1
+    fi
+    attempt_sysctl_file_existed=1
+    attempt_sysctl_file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"
+    attempt_sysctl_file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"
+    attempt_sysctl_file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"
+    attempt_sysctl_file_backup="$(mktemp)"
+    if ! sudo cat "$SYSCTL_FILE" | tee "$attempt_sysctl_file_backup" >/dev/null; then
+        rm -f "$attempt_sysctl_file_backup"
+        attempt_sysctl_file_backup=""
+        echo "ERROR: could not back up ${SYSCTL_FILE} for this preparation attempt." >&2
+        return 1
+    fi
+}
+
+restore_attempt_sysctl_file() {
+    if [[ "$attempt_sysctl_file_existed" == "1" ]]; then
+        if [[ -z "$attempt_sysctl_file_backup" || ! -f "$attempt_sysctl_file_backup" ]]; then
+            echo "ERROR: attempt backup for ${SYSCTL_FILE} is missing; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if sudo test -L "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if ! sudo install -o "$attempt_sysctl_file_uid" -g "$attempt_sysctl_file_gid" \
+            -m "$attempt_sysctl_file_mode" "$attempt_sysctl_file_backup" "$SYSCTL_FILE"; then
+            echo "ERROR: could not restore this attempt's ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if ! sudo cmp -s "$attempt_sysctl_file_backup" "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} does not match this attempt's backup; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+    else
+        if sudo test -L "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if sudo test -e "$SYSCTL_FILE" && ! sudo rm -f "$SYSCTL_FILE"; then
+            echo "ERROR: could not remove this attempt's ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+        if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
+            echo "ERROR: ${SYSCTL_FILE} is still present; keeping ${STATE_FILE}." >&2
+            return 1
+        fi
+    fi
+    if [[ -n "$attempt_sysctl_file_backup" ]]; then
+        if ! rm -f "$attempt_sysctl_file_backup"; then
+            echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}." >&2
+        fi
+        attempt_sysctl_file_backup=""
+    fi
+    return 0
 }
 
 restore_host_bridge_sysctls() {
@@ -206,6 +292,11 @@ checkpoint_created=0
 attempt_ipt=0
 attempt_ip6=0
 sysctl_file_written=0
+attempt_sysctl_file_existed=0
+attempt_sysctl_file_mode=""
+attempt_sysctl_file_uid=""
+attempt_sysctl_file_gid=""
+attempt_sysctl_file_backup=""
 prepare_failed() {
     local status=$?
     local ipt_restored=0
@@ -221,9 +312,11 @@ prepare_failed() {
     fi
     if [[ "$sysctl_file_written" -eq 1 ]]; then
         persistent_restored=0
-        if restore_persistent_sysctl_file; then
+        if restore_attempt_sysctl_file; then
             persistent_restored=1
         fi
+    elif [[ -n "$attempt_sysctl_file_backup" ]]; then
+        rm -f "$attempt_sysctl_file_backup" || true
     fi
     # Remove a checkpoint created by this failed attempt only after its host
     # settings are known to be back at their original values. Preserve an
@@ -312,6 +405,7 @@ else
     checkpoint_created=1
     rm -f "$state_tmp"
 fi
+capture_attempt_sysctl_file
 sysctl_file_written=1
 sudo tee "$SYSCTL_FILE" >/dev/null <<'EOF'
 # Host bridges br-host1 and br-host2 carry tenant DHCP. Bridged frames
@@ -329,3 +423,7 @@ changed_sysctls=1
 sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
 sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
 sysctl_file_written=0
+if [[ -n "$attempt_sysctl_file_backup" ]]; then
+    rm -f "$attempt_sysctl_file_backup" || echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}." >&2
+    attempt_sysctl_file_backup=""
+fi

@@ -71,6 +71,8 @@ require_cluster_tool_kubeconfig
 use_kubeconfig "${INFRA_DIR}/.mgmt-network"
 KUBECONFIG="${HOME}/.kube/${MGMT_CLONE_NAME:-agentless-lab-mgmt}.kubeconfig"
 export KUBECONFIG
+# Verify the selected kubeconfig still points at this recorded lab before installing charts or patching secrets.
+require_recorded_cluster
 
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
 OSAC_VALUES_FILE="${OSAC_VALUES_FILE:-values/caas-ci/values.yaml}"
