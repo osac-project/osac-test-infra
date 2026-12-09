@@ -53,7 +53,7 @@ class TestProcessCompletedRun:
 
     def test_upsert_race_returns_false(self, exporter, github, R, monkeypatch):
         github.add(R("osac/actions/runs/100/attempts/1/jobs?per_page=30"), FakeResponse(payload={"jobs": []}))
-        monkeypatch.setattr(exporter, "_upsert_job", lambda record: False)
+        monkeypatch.setattr(exporter, "_upsert_job", lambda record, conn: False)
         assert not exporter._process_completed_run("osac", make_run(run_started_at=None))
 
 

@@ -661,7 +661,21 @@ def e2e_recount(rows, served):
         held = kept.get(key)
         if held is None or (row.get("run_attempt") or 1) > (held.get("run_attempt") or 1):
             kept[key] = row
-    counted = {row["id"] for row in kept.values()}
+    executions = {}
+    for row in kept.values():
+        suite = documented_suite(row.get("workflow"))
+        name = run_unit(row)
+        if suite == "it-fulfillment":
+            name = re.sub(r"-group-[1-9][0-9]*$", "", name)
+        elif suite == "it-bmf":
+            name = re.sub(r"(?:Metal3|NetBox) / (?=it-bare-metal-fulfillment-operator$)", "", name)
+        executions.setdefault((row_run_id(row), suite, name), []).append(row)
+    counted = {}
+    for members in executions.values():
+        results = {RESULTS.get((row.get("conclusion") or "").lower()) for row in members}
+        result = "failed" if "failed" in results else "cancelled" if "cancelled" in results else "passed"
+        if None not in results:
+            counted[members[0]["id"]] = result
     mine = {suite: Counter() for suite in (*SUITES, "all")}
     families = {}
     for row in rows:
@@ -673,8 +687,8 @@ def e2e_recount(rows, served):
         family["rows"] += 1
         family["gate_rows"] += int(gate)
         family["conclusions"][row.get("conclusion") or "(none)"] += 1
-        result = RESULTS.get((row.get("conclusion") or "").lower())
-        if not suite or gate or not result or row["id"] not in counted:
+        result = counted.get(row["id"])
+        if not suite or gate or not result:
             continue
         if run_trigger(row) == "flake":
             # The campaigns are counted only when asked for by name, and
@@ -991,9 +1005,10 @@ def test_step(row):
         steps = json.loads(row.get("steps_json") or "[]")
     except ValueError:
         return False, False, True
-    # The E2E suites run "Run E2E tests"; the Tests workflow's integration
-    # legs run "Run integration tests" and "Run CaaS integration tests".
-    test_steps = ("e2e tests", "integration tests")
+    # The integration suites run either one test step or Fulfillment phases.
+    test_steps = ("run e2e tests", "run caas e2e tests", "run integration tests", "run caas integration tests",
+                  "run service-only tests", "run networking-operator tests",
+                  "run bmaas-disabled tests", "run compute-storage tests", "run compute/storage tests")
     ran = any(any(word in (step.get("name") or "").lower() for word in test_steps)
               and (step.get("duration_s") or 0) > 0
               for step in steps if isinstance(step, dict))
@@ -1027,8 +1042,8 @@ def junit_failures(body):
     for name in files:
         try:
             root = ET.fromstring(XML_CONTROL.sub(b"", archive.read(name)))
-        except ET.ParseError:
-            return None, 0, f"{name} is not valid XML"
+        except (ET.ParseError, zipfile.BadZipFile):
+            return None, 0, f"{name} is not readable JUnit XML"
         for case in root.iter("testcase"):
             tests += 1
             if case.find("failure") is not None or case.find("error") is not None:
@@ -1081,27 +1096,85 @@ def artifact_failures(github, repo, run_id, suite, trigger):
         if status != 200:
             answer = f"answered HTTP {status}" if status else "did not answer"
             return {"failed": None, "tests": 0, "where": where, "note": f"{where} {answer}"}
-        artifacts = [a for a in (listing or {}).get("artifacts") or [] if a.get("name") == name]
+        artifacts = [a for a in (listing or {}).get("artifacts") or []
+                     if a.get("name") == name or (isinstance(a.get("name"), str) and (
+                         (suite == "it-fulfillment" and re.fullmatch(
+                             rf"{re.escape(name)}-group-[1-9][0-9]*(?:-repeat-[1-9][0-9]*)?", a["name"]))
+                         or (suite == "it-bmf" and re.fullmatch(
+                             rf"{re.escape(name)}-bmf(?:-netbox)?-attempt-[1-9][0-9]*(?:-repeat-[1-9][0-9]*)?",
+                             a["name"]))))]
         if artifacts:
             break
     if not artifacts:
         return {"failed": None, "tests": 0, "where": where,
                 "note": f"no {name} in {places[0][0]} or in {places[1][0]}"}
-    artifact = max(artifacts, key=lambda a: a.get("created_at") or "")
-    if artifact.get("expired"):
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} has expired"}
-    if (artifact.get("size_in_bytes") or 0) > ARTIFACT_LIMIT:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
-    try:
-        body = github.download(artifact.get("archive_download_url") or "", ARTIFACT_LIMIT)
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name}: download failed ({error})"}
-    if body is None:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
-    with body:
-        failed, tests, reason = junit_failures(body)
-    if failed is None:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name}: {reason}"}
+    latest = {}
+    for artifact in sorted(artifacts, key=lambda a: a.get("created_at") or ""):
+        match = re.fullmatch(
+            rf"({re.escape(name)}-bmf(?:-netbox)?)-attempt-([1-9][0-9]*)(-repeat-[1-9][0-9]*)?", artifact["name"]
+        ) if suite == "it-bmf" else None
+        key, attempt = (match[1] + (match[3] or ""), int(match[2])) if match else (artifact["name"], 0)
+        if key not in latest or attempt >= latest[key][0]:
+            latest[key] = (attempt, artifact)
+    if suite in ("it-fulfillment", "it-bmf"):
+        kind = "it-fulfillment-service" if suite == "it-fulfillment" else "it-bare-metal-fulfillment-operator"
+        jobs = {}
+        for job in run_jobs(github, repo, run_id):
+            job_name = job.get("name") or ""
+            leaf = re.sub(r"-group-[1-9][0-9]*$", "", job_name.rsplit(" / ", 1)[-1].lower())
+            if leaf != kind or job.get("conclusion") not in ("success", "failure", "timed_out"):
+                continue
+            held = jobs.get(job_name)
+            if held is None or (job.get("run_attempt") or 1) > (held.get("run_attempt") or 1):
+                jobs[job_name] = job
+        expected = {}
+        for job_name, job in jobs.items():
+            report = name
+            group = re.search(r"-group-([1-9][0-9]*)$", job_name) if suite == "it-fulfillment" else None
+            inventory = re.search(r"(?:^| / )(Metal3|NetBox) / it-bare-metal-fulfillment-operator$", job_name) if suite == "it-bmf" else None
+            attempt = job.get("run_attempt") or 1
+            if group:
+                report += f"-group-{group[1]}"
+            elif inventory:
+                report += f"-{'bmf-netbox' if inventory[1] == 'NetBox' else 'bmf'}-attempt-{attempt}"
+            repeat = re.search(r"\(([1-9][0-9]*)/[1-9][0-9]*\)", job_name)
+            if repeat:
+                report += f"-repeat-{repeat[1]}"
+            expected[report] = job
+        selected = {}
+        for attempt, artifact in latest.values():
+            job = expected.get(artifact["name"])
+            if job is None:
+                continue
+            if (job.get("run_attempt") or 1) > 1 and not attempt and job.get("started_at"):
+                uploaded = ts(artifact.get("created_at"))
+                if uploaded is None or uploaded < ts(job["started_at"]):
+                    continue
+            selected[artifact["name"]] = (attempt, artifact)
+        missing = sorted(set(expected) - set(selected))
+        if missing or not expected:
+            return {"failed": None, "tests": 0, "where": where,
+                    "note": "missing reports: " + ", ".join(missing) if missing else "no completed suite jobs could be verified"}
+        latest = selected
+    failed, tests = set(), 0
+    for _, artifact in latest.values():
+        name = artifact["name"]
+        if artifact.get("expired"):
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} has expired"}
+        if (artifact.get("size_in_bytes") or 0) > ARTIFACT_LIMIT:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
+        try:
+            body = github.download(artifact.get("archive_download_url") or "", ARTIFACT_LIMIT)
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name}: download failed ({error})"}
+        if body is None:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
+        with body:
+            group_failed, group_tests, reason = junit_failures(body)
+        if group_failed is None:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name}: {reason}"}
+        failed.update(group_failed)
+        tests += group_tests
     return {"failed": failed, "tests": tests, "where": where, "note": ""}
 
 
