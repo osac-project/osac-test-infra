@@ -148,10 +148,11 @@ units, and starts every central service. Two things need manual, one-time
 setup afterwards (the script prints warnings and exits successfully without
 them — it doesn't block on them):
 
-1. **GitHub token** for `org-runner-exporter` and `workflow-exporter`: edit
-   `~/.monitoring-server/.env`, set `PRIVATE_GITHUB_TOKEN` to a PAT with
-   `admin:org` scope. (The automated CI deploy sources this from Vault
-   instead — see below.) The Pull requests page also reads each pull
+1. **GitHub credential** for `org-runner-exporter` and `workflow-exporter`:
+   the [monitoring GitHub app](#the-monitoring-github-app), which the automated
+   CI deploy requires. A manual setup may instead edit
+   `~/.monitoring-server/.env` and set `PRIVATE_GITHUB_TOKEN` to a PAT with
+   `admin:org` scope. The Pull requests page also reads each pull
    request's code-owner teams, so the token must be able to read the
    organization's teams: `admin:org` or `read:org` on a classic token, the
    organization permission **Members: Read-only** on a fine-grained one.
@@ -272,22 +273,21 @@ full incident writeups and fixes.
 **Vault secrets** (KV v2, paths shown in raw `secret/data/...` form as used
 by the ACL policy below and by `vault-action` in the workflow — note that
 the `vault kv` CLI subcommand omits the `data/` segment itself, e.g.
-`vault kv get secret/osac/monitoring/github-token`; read via the same
-`osac-e2e` AppRole `e2e-vmaas.yml` uses — reused deliberately rather than
-provisioning a second AppRole, since the actual trust boundary is "who can
-run workflows as `github-runner` on `osac-ci-1`", which a second role on
-the same box doesn't narrow):
+`vault kv get secret/osac/monitoring/slack-webhook-url`). They are read through
+the `osac-monitoring` AppRole, which only the `monitoring` user on
+`osac-ci-1` holds. The central stack and the `monitoring-central` runner run
+as that user; the runner is in the `monitoring-central` runner group, which
+admits only the monitoring workflows on `main`):
 
 | Path | Field(s) | Used for |
 |---|---|---|
-| `secret/data/osac/monitoring/github-token` | `token` | `PRIVATE_GITHUB_TOKEN` (org-runner-exporter, workflow-exporter) |
 | `secret/data/osac/monitoring/slack-webhook-url` | `url` | Alertmanager's Slack webhook |
 | `secret/data/osac/monitoring/grafana-oauth` | `client_id`, `client_secret`, `root_url`, `admin_password` | Grafana GitHub OAuth + root URL + admin password |
 
-Each path is granted individually in the `osac-e2e` policy
-(`vault/scripts/vault-setup.sh`), not as a wildcard, so adding unrelated
-monitoring secrets later doesn't implicitly grant this AppRole access to
-them.
+Each path is granted individually in the `osac-monitoring` policy
+(`vault/scripts/vault-setup.sh`). The `osac-e2e` role, which every runner job
+holds, reads neither of the two above; of the monitoring secrets it has only
+`slack-bot`, for e2e failure alerts.
 
 ### The ci-observe live OTLP ingest (Caddy vhost + HAProxy route)
 
@@ -309,7 +309,7 @@ from this repository:
    - the `CI_OBSERVE_OTLP_HASH` environment variable,
    - the machine-local secret file
      `~/.monitoring-server/secrets/ci-observe-otlp-hash` (one line: the
-     bcrypt hash; create it root- or `github-runner`-readable, mode 600),
+     bcrypt hash; create it root- or `monitoring`-readable, mode 600),
    - the hash already present in the deployed live Caddyfile — so a
      re-deploy keeps the live credential instead of clobbering it.
 
@@ -352,7 +352,7 @@ from this repository:
    purpose: every hop in the routing path is loopback TCP, and rootless
    podman's (pasta) cross-container networking silently ate OTLP in the
    earlier container-based router attempts. Because it is a system unit
-   under `/etc/systemd/system/`, the `github-runner` user that runs
+   under `/etc/systemd/system/`, the `monitoring` user that runs
    `monitoring-setup.sh` cannot deploy it; run
    `sudo monitoring/scripts/deploy-otelcol-router.sh` on the central
    machine instead (it extracts the pinned otelcol-contrib 0.164.0 binary
@@ -422,6 +422,24 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/pytest
 ```
 
+### The monitoring GitHub app
+
+The collectors can read GitHub with a read-only app instead of a personal
+token. Its permissions are Actions, Issues, Pull requests and Metadata
+(read) on repositories and Self-hosted runners and Members (read) on the
+organization. Without Members, GitHub hides every team from the Pull requests
+page and reports no error. The app must be installed on `osac`,
+`osac-test-infra` and the private artifacts repository `osac-ci-artifacts`.
+
+On the central machine, as the `monitoring` user, put the app id in
+`~/.monitoring-server/secrets/github-app-id` and its private key in
+`~/.monitoring-server/secrets/github-app.pem` (both mode 600). The next
+monitoring deploy gives the exporters the app through Quadlet drop-ins.
+`ci-observe-sync.yml` takes its token from the same app. After a successful
+update, the CI deploy removes `PRIVATE_GITHUB_TOKEN` from
+`~/.monitoring-server/.env` once the app is configured and GitHub gives it a
+token; otherwise it fails and keeps the token.
+
 ### The ci-observe MCP server
 
 `monitoring/scripts/ci_observe_mcp.py` serves the ci-observe questions over
@@ -435,7 +453,7 @@ API, never a database.
 One-time setup, all three manual:
 
 1. **GitHub OAuth app** (org settings → Developer settings → OAuth Apps):
-   callback URL `https://osac-ci-1.redhat.com/oauth/callback`. Put its
+   callback URL `https://osac-ci.redhat.com:9445/oauth/callback`. Put its
    client id and secret in `~/.monitoring-server/.env` as
    `MCP_GITHUB_CLIENT_ID` / `MCP_GITHUB_CLIENT_SECRET`.
 2. **Grafana service account** (Administration → Users and access →
@@ -450,26 +468,32 @@ One-time setup, all three manual:
 curl -sk -H "Authorization: Bearer <TOKEN>" https://127.0.0.1:3000/api/org/users | jq -r '.[].login'
 ```
 3. **Secrets** in the same `.env`: `MCP_SESSION_SECRET` (any long random
-   string; it signs the 12-hour tokens) and
-   `MCP_EXTERNAL_URL=https://osac-ci-1.redhat.com` (the origin the VPN
-   reaches through HAProxy's `:443` SNI route; the MCP endpoint is
-   `<origin>/mcp`).
+   string; it signs the bearer tokens; `MCP_TOKEN_SECONDS` sets how long
+   they live, 90 days by default) and
+   `MCP_EXTERNAL_URL=https://osac-ci.redhat.com:9445` (the VPN-only relay
+   address, see [`vpn-relay-access.md`](vpn-relay-access.md); the MCP
+   endpoint is `<origin>/mcp`). A client that cannot run the browser login -- a Slack
+   bot or an IDE integration -- uses one shared, read-only identity instead:
+   set `MCP_SERVICE_TOKEN` (at least 32 characters) and rotate it by editing
+   `.env` and restarting.
 
 Then `systemctl --user restart ci-observe-mcp.service` (a monitoring deploy
-does it, and warns loudly while the variables are missing). The `:443`
-certificate is Caddy's internal CA — clients must trust it:
+does it, and warns loudly while the variables are missing).
+
+The server is reachable only over the VPN, through the relay. The public
+`:443` route answers 404 for its paths. The relay certificate is the one
+Grafana uses; trust it once per machine:
 
 ```bash
-scp github-runner@osac-ci-1:.monitoring-server/data/caddy/caddy/pki/authorities/local/root.crt \
-    /tmp/caddy-root.crt
-sudo cp /tmp/caddy-root.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust
+curl -sL https://raw.githubusercontent.com/osac-project/osac-test-infra/main/monitoring/scripts/trust-relay-certs.sh \
+  | bash -s -- osac-ci.redhat.com 9445
 ```
 
 Clients:
 
 ```bash
-opencode mcp add --global ci-observe --url https://osac-ci-1.redhat.com/mcp
-claude mcp add --transport http ci-observe https://osac-ci-1.redhat.com/mcp
+opencode mcp add --global ci-observe --url https://osac-ci.redhat.com:9445/mcp
+claude mcp add --transport http ci-observe https://osac-ci.redhat.com:9445/mcp
 ```
 
 Both then open the browser for the GitHub login on first use.
@@ -516,7 +540,7 @@ in-progress total keep their previous values for that cycle).
 
 Direct HTTPS on the central machine, GitHub OAuth login restricted to the
 `osac-project` org: `https://<central-host>:3000`. Dashboards are
-auto-provisioned into two folders. **CI Fleet** holds five: **CI Fleet —
+auto-provisioned into three folders. **CI Fleet** holds five: **CI Fleet —
 Runner Health**, **CI Fleet — Runner Status**, **CI Fleet — Workflow Jobs**,
 **CI Fleet — Workflow Metrics**, and **CI Fleet — Health Overview** (a
 team-facing summary -- pass rate trend, flake rate, MTTR -- for standups and
@@ -528,7 +552,18 @@ Observe — Test history**, **CI Observe — Pull requests**, **CI Observe — R
 and **CI Observe — E2E run**. See
 [`ci-observe/README.md`](ci-observe/README.md) for the reader guide and
 [`ci-observe/observability.md`](ci-observe/observability.md) for the design
-rules, current gaps and roadmap.
+rules, current gaps and roadmap. **Autopilot** holds two pages for the
+Autopilot service: **Autopilot — Service** (its health, work, merges and cost)
+and **Autopilot — Resources** (the CPU and memory its task has and uses, and
+how many tasks run).
+
+While Autopilot is not released, restrict its folder by hand, once: as a
+Grafana admin open **Dashboards → Autopilot → Folder actions → Manage
+permissions**, give yourself (or a team) a permission, then remove the
+**Viewer** and **Editor** role entries. Grafana keeps this in its database, so
+deploys do not undo it; a change takes about a minute to apply. It hides the
+pages only: anyone who can log in can
+still query the same numbers from the Prometheus data source.
 
 Also reachable via an internal relay machine instead of the central host's
 public IP -- see [`vpn-relay-access.md`](vpn-relay-access.md) for why and

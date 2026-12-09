@@ -1,12 +1,18 @@
 # Grafana dashboard provisioning for OSAC CI monitoring
 # Deployed by monitoring-setup.sh
 #
-# Two folders, because they are two products:
+# Three folders, because they are three products:
 #   CI Fleet   -- runners, machines, jobs and queue health
 #   ci-observe -- one CI run, the pull request, and the trends
+#   Autopilot  -- the Autopilot service: what it does, and what its task uses
 #
 # monitoring-setup.sh copies each dashboard into the folder matching its
-# filename: ci-observe-*.json goes to ci-observe, everything else to CI Fleet.
+# filename: ci-observe-*.json goes to ci-observe, autopilot*.json to Autopilot,
+# everything else to CI Fleet.
+#
+# Who may see a folder is not provisioned. Grafana keeps the folder's
+# permissions in its database, under the folder's uid, so a folder restricted
+# by hand (Autopilot, while the service is not released) stays restricted.
 
 apiVersion: 1
 
@@ -31,4 +37,16 @@ providers:
     updateIntervalSeconds: 30
     options:
       path: /var/lib/grafana/dashboards/ci-observe
+      foldersFromFilesStructure: false
+
+  - name: Autopilot
+    orgId: 1
+    folder: Autopilot
+    folderUid: osac-autopilot-folder
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards/autopilot
       foldersFromFilesStructure: false

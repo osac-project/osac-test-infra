@@ -58,6 +58,22 @@ central host never needs to reach the relay, and no inbound firewall change
 is required on the relay's side beyond opening the forwarded ports to
 whichever network the trusted users are on (its VPN-facing interface).
 
+## ci-observe MCP
+
+The MCP server has its own tunnel identity (`mcp-tunnel` on the central
+host, `osac-ci1-mcp-tunnel.service` on the relay) and one port, `9445`:
+
+```bash
+# relay
+sudo ./monitoring/scripts/setup-tunnel-relay.sh osac-ci1-mcp <central-host> mcp-tunnel 9445
+sudo firewall-cmd --permanent --add-port=9445/tcp && sudo firewall-cmd --add-port=9445/tcp
+# central host, with the key printed above
+sudo ./monitoring/scripts/authorize-tunnel-relay.sh mcp-tunnel "<public-key>" 9445
+```
+
+On the central host, `:9445` is a Caddy listener bound to `127.0.0.1` that
+serves only the MCP and OAuth paths, with Grafana's relay certificate.
+
 ## One-time setup
 
 Two scripts, one per side, mirroring the existing `--add-tunnel` pattern

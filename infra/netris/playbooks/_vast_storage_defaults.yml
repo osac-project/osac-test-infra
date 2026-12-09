@@ -1,0 +1,41 @@
+---
+# Load the lab storage role's defaults without overriding inventory or extra
+# vars.
+#
+# `include_vars` writes play vars, which win over inventory, so a playbook that
+# only needs the values (capture, destroy, verify) would silently replace a
+# configured lab_vast_domain with the role default. Collect the keys the
+# defaults set, remember the values inventory and extra vars already define,
+# load the defaults (which also resolves the ones built from another default,
+# such as the overlay) and then put the remembered values back.
+- name: Collect the variable names that are already defined
+  ansible.builtin.set_fact:
+    _lab_vast_storage_defined: "{{ lookup('ansible.builtin.varnames', '.*', wantlist=True) }}"
+
+- name: Learn the keys the lab storage defaults set
+  ansible.builtin.set_fact:
+    _lab_vast_storage_keys: >-
+      {{ (lookup('ansible.builtin.file',
+                 playbook_dir ~ '/../roles/lab_vast_storage/defaults/main.yml')
+          | from_yaml).keys() | list }}
+    _lab_vast_storage_preset: {}
+
+- name: Remember the values inventory and extra vars already define
+  ansible.builtin.set_fact:
+    _lab_vast_storage_preset: >-
+      {{ _lab_vast_storage_preset
+         | combine({item: lookup('ansible.builtin.vars', item)}) }}
+  loop: "{{ _lab_vast_storage_keys | select('in', _lab_vast_storage_defined) | list }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Load the lab storage defaults
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/../roles/lab_vast_storage/defaults/main.yml"
+
+- name: Put back the values inventory and extra vars define
+  ansible.builtin.set_fact:
+    "{{ item.key }}": "{{ item.value }}"
+  loop: "{{ _lab_vast_storage_preset | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"

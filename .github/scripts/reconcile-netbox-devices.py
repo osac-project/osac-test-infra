@@ -11,8 +11,8 @@ stages the device pool the BMaaS e2e suites claim from. Per run:
    OSAC Secret API labeled osac.openshift.io/netbox-device-<device-id>
    for the bare-metal-fulfillment operator's credential lookup.
 
-Connection: --url/--token-file or the OSAC_NETBOX_* env vars; plain HTTP
-needs --insecure. The Secret API is reached through the osac CLI, logged
+Connection: --url/--token-file or the OSAC_NETBOX_* env vars; --insecure
+skips TLS verification. The Secret API is reached through the osac CLI, logged
 in. The token is never logged.
 """
 from __future__ import annotations
@@ -385,10 +385,6 @@ def resolve_connection(args: argparse.Namespace) -> tuple[str, str, str | None, 
         fail("NetBox URL is empty: pass --url or set OSAC_NETBOX_URL")
     if not token:
         fail("NetBox token is empty: pass --token/--token-file or set OSAC_NETBOX_TOKEN")
-    # Scheme check is case-insensitive: requests accepts HTTP:// and would
-    # otherwise send the token over plaintext without the opt-in.
-    if url[:7].lower() == "http://" and not insecure:
-        fail(f"NetBox URL {url!r} uses http://: pass --insecure to allow it")
     return url, token, ca_file, insecure
 
 
@@ -403,7 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ca-file", type=Path, help="CA bundle PEM for NetBox TLS (default: env OSAC_NETBOX_CA_FILE)"
     )
     parser.add_argument(
-        "--insecure", action="store_true", help="allow plain-HTTP NetBox and skip TLS verification"
+        "--insecure", action="store_true", help="skip TLS verification"
     )
     return parser
 

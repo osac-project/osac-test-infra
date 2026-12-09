@@ -110,6 +110,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 
 import ci_observe_phases as phases
+import github_credentials
 from ci_observe_run_evidence import (
     SUITE_ARTIFACTS,
     EvidenceError,
@@ -382,6 +383,11 @@ def runs_in_window(days, now, failures_only):
     return picked
 
 
+def github_headers():
+    """Built for each listing and download: a pass can outlive an app token."""
+    return {"Authorization": f"Bearer {github_credentials.token(TOKEN)}", "Accept": "application/vnd.github+json"}
+
+
 def list_bundle(run, headers, budget=None):
     """The run's own-suite bundle: {suite, artifact, label, private}, or
     None when neither place has it. GitHub refusing raises (a spent budget
@@ -598,11 +604,10 @@ def main(argv=None):
                              " every line in Loki.")
     args = parser.parse_args(argv)
 
-    if not TOKEN:
-        logger.error("PRIVATE_GITHUB_TOKEN is not set; the artifacts cannot be listed")
+    if not github_credentials.token(TOKEN):
+        logger.error("no GitHub credential; the artifacts cannot be listed")
         return 1
     now = datetime.now(timezone.utc)
-    headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json"}
     session = requests.Session()
 
     state = open_state(TRENDS_DB)
@@ -633,7 +638,7 @@ def main(argv=None):
             break
         looked_up += 1
         try:
-            bundle = list_bundle(run, headers, budget)
+            bundle = list_bundle(run, github_headers(), budget)
             if bundle is None:
                 expected, other = artifact_places(run["trigger"], run["repo"], run["run_id"], ORG)
                 reason = (f"no {SUITE_ARTIFACTS[run['suite']].format(run_id=run['run_id'])} artifact"
@@ -652,7 +657,7 @@ def main(argv=None):
                 logger.info("  %s run %s (%s, %s): %s", run["repo"], run["run_id"], run["suite"],
                             run["outcome"], reason)
                 continue
-            archive, reason = download_bundle(bundle["artifact"], headers, budget)
+            archive, reason = download_bundle(bundle["artifact"], github_headers(), budget)
             if archive is None:
                 if not args.dry_run:
                     record_run(state, run, "unavailable", reason, NO_COUNTS, now)

@@ -63,7 +63,6 @@ jobs:
           secretId: ${{ steps.approle.outputs.secret-id }}
           exportEnv: false
           secrets: |
-            secret/data/osac/monitoring/github-token token | PRIVATE_GITHUB_TOKEN ;
             secret/data/osac/monitoring/slack-webhook-url url | SLACK_WEBHOOK_URL ;
             secret/data/osac/monitoring/grafana-oauth client_id | GF_OAUTH_CLIENT_ID ;
             secret/data/osac/monitoring/grafana-oauth client_secret | GF_OAUTH_CLIENT_SECRET ;
@@ -73,7 +72,6 @@ jobs:
       - name: Write .env files
         id: write_env
         env:
-          PRIVATE_GITHUB_TOKEN: ${{ steps.vault.outputs.PRIVATE_GITHUB_TOKEN }}
           GF_OAUTH_CLIENT_ID: ${{ steps.vault.outputs.GF_OAUTH_CLIENT_ID }}
           GF_OAUTH_CLIENT_SECRET: ${{ steps.vault.outputs.GF_OAUTH_CLIENT_SECRET }}
           GF_ROOT_URL: ${{ steps.vault.outputs.GF_ROOT_URL }}
@@ -95,7 +93,9 @@ jobs:
 
           MONITORING_HOME="${HOME}/.monitoring-server"
           mkdir -p "${MONITORING_HOME}"
-          set_var "${MONITORING_HOME}/.env" PRIVATE_GITHUB_TOKEN "${PRIVATE_GITHUB_TOKEN}"
+          # The units read this file even when it holds nothing.
+          touch "${MONITORING_HOME}/.env"
+          chmod 600 "${MONITORING_HOME}/.env"
           set_var "${MONITORING_HOME}/.env.grafana" GF_AUTH_GITHUB_CLIENT_ID "${GF_OAUTH_CLIENT_ID}"
           set_var "${MONITORING_HOME}/.env.grafana" GF_AUTH_GITHUB_CLIENT_SECRET "${GF_OAUTH_CLIENT_SECRET}"
           set_var "${MONITORING_HOME}/.env.grafana" GF_SERVER_ROOT_URL "${GF_ROOT_URL}"
@@ -110,13 +110,45 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ steps.vault.outputs.SLACK_WEBHOOK_URL }}
         run: bash monitoring/scripts/monitoring-setup.sh --update-central
 
+      # The collectors read GitHub with the monitoring app. The personal token an
+      # earlier deploy left is removed only once the update above has succeeded,
+      # configured the app and GitHub has accepted it.
+      - name: Remove the personal token
+        id: drop_pat
+        run: |
+          set -euo pipefail
+          server="${HOME}/.monitoring-server"
+          quadlets="${HOME}/.config/containers/systemd"
+          kept="PRIVATE_GITHUB_TOKEN is kept"
+          # The setup writes these only for a numeric id and a usable RSA key.
+          for unit in workflow-exporter org-runner-exporter; do
+            if [[ ! -f "${quadlets}/${unit}.container.d/github-app.conf" ]]; then
+              echo "::error::the monitoring GitHub app is not configured (${server}/secrets); ${kept}"
+              exit 1
+            fi
+          done
+          if ! MONITORING_APP_ID="$(tr -d '[:space:]' < "${server}/secrets/github-app-id")" \
+              MONITORING_APP_KEY_FILE="${server}/secrets/github-app.pem" \
+              python3 monitoring/scripts/github_credentials.py > /dev/null; then
+            echo "::error::GitHub gave the monitoring app no token; ${kept}"
+            exit 1
+          fi
+          if grep -q '^PRIVATE_GITHUB_TOKEN=' "${server}/.env"; then
+            sed -i '/^PRIVATE_GITHUB_TOKEN=/d' "${server}/.env"
+            # The update started the exporter while the file still had it.
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+            systemctl --user restart workflow-exporter.service
+          fi
+
       - name: Update remote agents
         id: update_agents
         run: |
           set -uo pipefail
           REGISTRY="${HOME}/.monitoring-server/config/remote-runners.txt"
           KEY="${HOME}/.monitoring-server/.ssh/monitoring_ed25519"
-          SYNC_DIR="${HOME}/.monitoring-server-repo-sync"
+          # Relative to the home directory on the agent: its github-runner
+          # user does not share this runner's home.
+          SYNC_DIR=".monitoring-server-repo-sync"
           KNOWN_HOSTS="${HOME}/.monitoring-server/.ssh/known_hosts"
 
           if [[ ! -s "${REGISTRY}" ]]; then
@@ -187,7 +219,7 @@ jobs:
             fi
 
             if ! ssh "${SSH_OPTS[@]}" "github-runner@${host}" \
-                 "MONITORING_REPO_DIR=${SYNC_DIR}/monitoring bash ${SYNC_DIR}/monitoring/scripts/monitoring-setup.sh --update-agent" < /dev/null; then
+                 "MONITORING_REPO_DIR=\$HOME/${SYNC_DIR}/monitoring bash ${SYNC_DIR}/monitoring/scripts/monitoring-setup.sh --update-agent" < /dev/null; then
               echo "ERROR: --update-agent on ${label} (${host}) failed"
               FAILED_HOSTS+=("${label}")
               continue

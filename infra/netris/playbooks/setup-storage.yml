@@ -1,0 +1,12 @@
+---
+# Register the lab VAST backend and tiers in OSAC. Run after deploy-osac (the
+# private API) and after deploy-storage (the appliance).
+- name: Configure OSAC storage on the lab VAST endpoint
+  hosts: all
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Register the VAST backend and tiers
+      ansible.builtin.include_role:
+        name: setup_osac_storage

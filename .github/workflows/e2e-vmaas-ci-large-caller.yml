@@ -3,6 +3,8 @@ run-name: "OSAC CI Large · ${{ github.actor }}"
 permissions: {}
 
 on:
+  schedule:
+    - cron: "11 7 * * *"
   workflow_dispatch:
     inputs:
       test-suite:

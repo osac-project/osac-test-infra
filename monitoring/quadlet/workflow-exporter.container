@@ -65,6 +65,7 @@ Environment=CI_OBSERVE_INCIDENTS_FILE=/app/incidents.yml
 
 # Mount the exporter and its sibling modules into the container
 Volume=%h/.monitoring-server/scripts/workflow-exporter.py:/app/workflow-exporter.py:ro,Z
+Volume=%h/.monitoring-server/scripts/github_credentials.py:/app/github_credentials.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_run_evidence.py:/app/ci_observe_run_evidence.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_runs.py:/app/ci_observe_runs.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_capture_view.py:/app/ci_observe_capture_view.py:ro,Z

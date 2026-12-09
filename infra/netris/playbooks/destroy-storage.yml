@@ -1,0 +1,181 @@
+---
+# Tear down the lab storage endpoint: everything deploy-storage adds to the
+# host, without touching the base or golden image or the fabric. Safe to run
+# when nothing is deployed. destroy-full imports it first.
+- name: Destroy the lab storage endpoint
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Load the endpoint defaults
+      ansible.builtin.include_tasks: _vast_storage_defaults.yml
+
+    # An absent domain is a no-op, but a running domain that cannot be stopped
+    # must fail the teardown: continuing would delete the overlay from under a
+    # live appliance and report success.
+    - name: Read the VAST domain state before stopping it
+      ansible.builtin.command:
+        argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+      register: _lab_vast_domain_state
+      changed_when: false
+      # Only a missing domain is a no-op. Any other error (for example a failed
+      # libvirt connection) must stop teardown before the overlay is removed.
+      failed_when: >-
+        _lab_vast_domain_state.rc != 0
+        and 'failed to get domain' not in (_lab_vast_domain_state.stderr | default('') | lower)
+
+    - name: Stop the VAST domain
+      when:
+        - _lab_vast_domain_state.rc == 0
+        - _lab_vast_domain_state.stdout | trim == 'running'
+      ansible.builtin.command:
+        argv: [virsh, destroy, "{{ lab_vast_domain }}"]
+      changed_when: true
+
+    - name: Undefine the VAST domain
+      when: _lab_vast_domain_state.rc == 0
+      ansible.builtin.command:
+        argv: [virsh, undefine, "{{ lab_vast_domain }}"]
+      changed_when: true
+
+    - name: Remove the VAST overlay
+      ansible.builtin.file:
+        path: "{{ lab_vast_overlay }}"
+        state: absent
+
+    - name: Remove the VAST preparation marker
+      ansible.builtin.file:
+        path: "{{ lab_vast_prepared_marker }}"
+        state: absent
+
+    - name: Stop the VAST VIP route reconciler timer
+      ansible.builtin.systemd:
+        name: osac-vast-vip-routes.timer
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the VAST VIP route reconciler units and host runner
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/osac-vast-vip-routes.timer
+        - /etc/systemd/system/osac-vast-vip-routes.service
+        - /usr/local/sbin/osac-vast-vip-routes
+      register: _lab_vast_vip_units
+
+    - name: Reload systemd after removing the VIP route reconciler
+      when: _lab_vast_vip_units.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Stop the VAST UI forward
+      ansible.builtin.systemd:
+        name: vast-ui-forward.service
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the VAST UI forward unit
+      ansible.builtin.file:
+        path: /etc/systemd/system/vast-ui-forward.service
+        state: absent
+      register: _lab_vast_ui_unit
+
+    - name: Reload systemd after removing the UI forward unit
+      when: _lab_vast_ui_unit.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    # Stopping a unit records a failure when the process exits on the signal;
+    # clear that state so a re-run starts from a clean slate.
+    - name: Clear the removed units' failed state
+      ansible.builtin.command:
+        argv: [systemctl, reset-failed, "{{ item }}"]
+      loop:
+        - vast-ui-forward.service
+        - osac-vast-vip-routes.service
+        - osac-vast-vip-routes.timer
+      changed_when: false
+      failed_when: false
+
+    - name: Read the firewalld state
+      ansible.builtin.command: systemctl is-active firewalld
+      register: _lab_vast_firewalld
+      changed_when: false
+      failed_when: false
+
+    # Permanent configuration is removed even when firewalld is stopped: a
+    # later start would otherwise restore the port, the trusted interface and
+    # the direct rules for an appliance and bridge that no longer exist.
+    - name: Close the VAST UI forward port in the permanent configuration
+      ansible.builtin.command:
+        argv: [firewall-cmd, --permanent, --remove-port, "{{ lab_vast_ui_port }}/tcp"]
+      changed_when: false
+      failed_when: false
+
+    - name: Close the VAST UI forward port at runtime
+      when: _lab_vast_firewalld.stdout | trim == 'active'
+      ansible.posix.firewalld:
+        port: "{{ lab_vast_ui_port }}/tcp"
+        permanent: false
+        immediate: true
+        state: disabled
+
+    - name: Remove the VAST data bridge from the permanent trusted zone
+      ansible.builtin.command:
+        argv: [firewall-cmd, --permanent, --zone=trusted, --remove-interface, "{{ lab_vast_bridge }}"]
+      changed_when: false
+      failed_when: false
+
+    - name: Remove the VAST data bridge from the trusted zone at runtime
+      when: _lab_vast_firewalld.stdout | trim == 'active'
+      ansible.posix.firewalld:
+        zone: trusted
+        interface: "{{ lab_vast_bridge }}"
+        permanent: false
+        immediate: true
+        state: disabled
+
+    # Same rules the role adds to keep un-NATed tenant traffic off the bridge.
+    - name: Remove the data-bridge isolation rules from the permanent configuration
+      ansible.builtin.shell: |
+        firewall-cmd --permanent --direct --get-all-rules \
+          | awk '$1=="ipv4" && $4 ~ /^[0-9]+$/ {print $1, $2, $3, $4, substr($0, index($0,$5))}' \
+          | grep -E -- "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} |-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} " \
+          | while read -r family table chain priority rule; do
+              firewall-cmd --permanent --direct --remove-rule "$family" "$table" "$chain" "$priority" $rule || true
+            done
+      changed_when: false
+
+    - name: Remove the data-bridge isolation rules at runtime
+      when: _lab_vast_firewalld.stdout | trim == 'active'
+      ansible.builtin.shell: |
+        firewall-cmd --direct --get-all-rules \
+          | awk '$1=="ipv4" && $4 ~ /^[0-9]+$/ {print $1, $2, $3, $4, substr($0, index($0,$5))}' \
+          | grep -E -- "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} |-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} " \
+          | while read -r family table chain priority rule; do
+              firewall-cmd --direct --remove-rule "$family" "$table" "$chain" "$priority" $rule || true
+            done
+      changed_when: false
+
+    - name: List the NetworkManager connection names
+      ansible.builtin.command:
+        argv: [nmcli, -t, -f, NAME, con, show]
+      register: _lab_vast_con_names
+      changed_when: false
+
+    - name: Delete the VAST data bridge connection
+      when: lab_vast_bridge in _lab_vast_con_names.stdout_lines
+      ansible.builtin.command:
+        argv: [nmcli, con, delete, "{{ lab_vast_bridge }}"]
+
+    - name: Delete a leftover VAST data bridge link
+      ansible.builtin.shell: |
+        if ip link show {{ lab_vast_bridge }} >/dev/null 2>&1; then
+          ip link del {{ lab_vast_bridge }}
+          echo removed
+        fi
+      register: _lab_vast_bridge_link
+      changed_when: "'removed' in _lab_vast_bridge_link.stdout"

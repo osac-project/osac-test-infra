@@ -82,14 +82,12 @@ http://127.0.0.1:2021 {
 # repositories, then redeploy the monitoring stack.
 https://osac-ci-1.redhat.com:4319 {
 	tls internal
-	# The ci-observe MCP server shares this vhost: :443 is the one port the
-	# VPN and the runner fleet both reach, and HAProxy's SNI route for
-	# osac-ci-1.redhat.com ends here. The MCP paths carry no basic auth --
-	# the server has its own GitHub-OAuth gate -- and everything else stays
-	# behind the fleet's basic auth.
+	# The ci-observe MCP server is NOT published here: this vhost is reachable
+	# from the internet. Its paths answer 404; VPN clients use the relay
+	# listener on :9445 below. Everything else is behind the fleet's basic auth.
 	@mcp path /mcp /mcp/* /authorize /oauth/callback /token /register /healthz /.well-known/oauth-*
 	handle @mcp {
-		reverse_proxy 127.0.0.1:9105
+		respond 404
 	}
 	handle {
 		basic_auth {
@@ -100,5 +98,21 @@ https://osac-ci-1.redhat.com:4319 {
 		# before this proxy target is applied. monitoring-setup.sh warns if the
 		# router is not healthy when deploying this file (see deploy_caddyfile).
 		reverse_proxy 127.0.0.1:14318
+	}
+}
+
+# ci-observe MCP, VPN only. The relay (osac-ci.redhat.com) holds an SSH tunnel
+# to this loopback-only listener, the same pattern as Grafana and Vault (see
+# monitoring/vpn-relay-access.md). The certificate is Grafana's relay
+# certificate, issued for osac-ci.redhat.com.
+https://osac-ci.redhat.com:9445 {
+	bind 127.0.0.1
+	tls /data/relay-tls/relay.crt /data/relay-tls/relay.key
+	@mcp path /mcp /mcp/* /authorize /oauth/callback /token /register /healthz /.well-known/oauth-*
+	handle @mcp {
+		reverse_proxy 127.0.0.1:9105
+	}
+	handle {
+		respond 404
 	}
 }

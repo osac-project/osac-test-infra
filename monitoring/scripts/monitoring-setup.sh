@@ -289,6 +289,44 @@ enable_units() {
 # it refuses to run without them (fail fast, with the list of what is
 # missing). Saying so here beats a container restarting every 30 seconds
 # against an empty .env. Used by --central and --update-central alike.
+configure_monitoring_app() {
+    # The read-only monitoring GitHub app, used when its two files are on this
+    # machine: secrets/github-app-id and secrets/github-app.pem (mode 600).
+    # Drop-ins give the collectors the app; without the files they are removed
+    # and the collectors use PRIVATE_GITHUB_TOKEN as before.
+    local id_file="${MONITORING_HOME}/secrets/github-app-id"
+    local key_file="${MONITORING_HOME}/secrets/github-app.pem"
+    local exporter="${QUADLET_DIR}/workflow-exporter.container.d"
+    local runners="${QUADLET_DIR}/org-runner-exporter.container.d"
+    local app_id=""
+    if [[ -r "${id_file}" ]]; then
+        app_id="$(tr -d '[:space:]' < "${id_file}")"
+    fi
+    if ! [[ "${app_id}" =~ ^[0-9]+$ ]] ||
+        ! openssl rsa -in "${key_file}" -passin pass: -check -noout >/dev/null 2>&1; then
+        rm -f "${exporter}/github-app.conf" "${runners}/github-app.conf"
+        info "Monitoring GitHub app not configured: the collectors use PRIVATE_GITHUB_TOKEN."
+        return 0
+    fi
+    # The third-party runner exporter takes the key itself, as a variable, and
+    # prefers a personal token over the app, so that variable is emptied.
+    podman secret create --replace monitoring-app-key "${key_file}" >/dev/null
+    mkdir -p "${exporter}" "${runners}"
+    cat > "${exporter}/github-app.conf" <<APP
+[Container]
+Volume=%h/.monitoring-server/secrets/github-app.pem:/app/github-app.pem:ro,Z
+Environment=MONITORING_APP_ID=${app_id}
+Environment=MONITORING_APP_KEY_FILE=/app/github-app.pem
+APP
+    cat > "${runners}/github-app.conf" <<APP
+[Container]
+Environment=PRIVATE_GITHUB_TOKEN=
+Environment=GITHUB_APP_ID=${app_id}
+Secret=monitoring-app-key,type=env,target=GITHUB_PRIVATE_KEY
+APP
+    info "Monitoring GitHub app ${app_id} configured for the collectors."
+}
+
 start_mcp_if_configured() {
     local mcp_missing="" key value
     for key in MCP_GITHUB_CLIENT_ID MCP_GITHUB_CLIENT_SECRET MCP_GRAFANA_URL \
@@ -339,10 +377,73 @@ start_mcp_if_configured() {
 # rather than overwritten with the placeholder (same policy as alertmanager.yml's
 # SLACK_WEBHOOK_URL): a Caddyfile containing the placeholder would fail Caddy's
 # config load and take down the whole proxy, not just the OTLP vhost.
+# The Caddyfile's VPN-only MCP listener loads Grafana's relay certificate from
+# Caddy's data volume. Caddy refuses a whole config whose certificate is
+# missing, which would take the OTLP ingest down with it.
+# A saved pair with nothing deployed is an earlier failed restore: put it back.
+# Fails only when that cannot be done.
+restore_relay_certificate() {
+    local target="${MONITORING_HOME}/data/caddy/relay-tls"
+    [[ ! -d "${target}" && -d "${target}.old" ]] || return 0
+    mv "${target}.old" "${target}"
+}
+
+# Returns 1 when the pair is not replaced and the deployed one is as it was, and
+# 2 when no pair is deployed and the previous one could not be put back. Run
+# restore_relay_certificate first: this removes a saved pair.
+install_relay_certificate() {
+    local certs="${MONITORING_HOME}/certs"
+    local target="${MONITORING_HOME}/data/caddy/relay-tls"
+    local staged="${target}.new" previous="${target}.old"
+    [[ -r "${certs}/grafana.crt" && -r "${certs}/grafana.key" ]] || return 1
+    # Readable is not enough: a damaged or mismatched pair is refused too.
+    local cert_public key_public
+    cert_public="$(openssl x509 -in "${certs}/grafana.crt" -noout -pubkey 2>/dev/null)" || return 1
+    key_public="$(openssl pkey -in "${certs}/grafana.key" -pubout -passin pass: 2>/dev/null)" || return 1
+    [[ "${cert_public}" == "${key_public}" ]] || return 1
+    # The deployed Caddyfile may already load this pair, so replace it as a
+    # whole: stage both files, then swap the directory. Each step is checked
+    # because the caller tests this function, which suspends "set -e" here.
+    rm -rf "${staged}" "${previous}" || return 1
+    if ! { install -d -m 700 "${staged}" &&
+        install -m 644 "${certs}/grafana.crt" "${staged}/relay.crt" &&
+        install -m 600 "${certs}/grafana.key" "${staged}/relay.key"; }; then
+        rm -rf "${staged}"
+        return 1
+    fi
+    if [[ -d "${target}" ]]; then
+        mv "${target}" "${previous}" || return 1
+    fi
+    if ! mv "${staged}" "${target}"; then
+        rm -rf "${staged}"
+        if [[ -d "${previous}" ]]; then
+            mv "${previous}" "${target}" || return 2
+        fi
+        return 1
+    fi
+    rm -rf "${previous}"
+}
+
 deploy_caddyfile() {
     local repo_caddyfile="${MONITORING_REPO_DIR}/config/caddy/Caddyfile"
     local live_caddyfile="${MONITORING_HOME}/config/caddy/Caddyfile"
     local secret_file="${MONITORING_HOME}/secrets/ci-observe-otlp-hash"
+
+    # One run at a time from recovering the relay pair to replacing it: a manual
+    # setup run can overlap a CI deploy. Held until this process exits; the wait
+    # is bounded so that a stuck holder fails the deploy instead of hanging it.
+    exec 201>"${MONITORING_HOME}/.relay-tls.lock"
+    if ! flock -w 600 -x 201; then
+        echo "  ERROR: another run still holds ${MONITORING_HOME}/.relay-tls.lock." >&2
+        return 1
+    fi
+
+    # Before any early return below: the deploy goes on to restart Caddy.
+    if ! restore_relay_certificate; then
+        echo "  ERROR: the saved relay certificate pair could not be restored; it is in" \
+             "${MONITORING_HOME}/data/caddy/relay-tls.old. Stopping before Caddy restarts." >&2
+        return 1
+    fi
 
     local hash=""
     if [[ -n "${CI_OBSERVE_OTLP_HASH:-}" ]]; then
@@ -387,6 +488,19 @@ deploy_caddyfile() {
         OTEL_ROUTER_UNHEALTHY=1
     fi
 
+    local relay_status=0
+    install_relay_certificate || relay_status=$?
+    if (( relay_status == 2 )); then
+        echo "  ERROR: the previous relay certificate pair could not be restored; it is in" \
+             "${MONITORING_HOME}/data/caddy/relay-tls.old. Stopping before Caddy restarts." >&2
+        return 1
+    fi
+    if (( relay_status != 0 )); then
+        echo "  WARNING: no usable relay certificate pair at ${MONITORING_HOME}/certs/grafana.{crt,key} --" \
+             "leaving the deployed Caddyfile untouched."
+        return 0
+    fi
+
     local tmp
     tmp="$(mktemp)"
     # cp -f, not mv -- the Caddyfile is bind-mounted as a single file into
@@ -425,7 +539,7 @@ deploy_tempo210_config() {
     info "Tempo 2.10 config deployed to ${target_dir}/tempo.yaml."
 }
 
-# Deploy the provisioned dashboards into their two Grafana folders. The
+# Deploy the provisioned dashboards into their three Grafana folders. The
 # split is by filename, so the repo stays flat and every dashboard test keeps
 # reading its file at one path. Remove stale files first: a plain cp only
 # adds and overwrites, so a dashboard removed from the repo would otherwise
@@ -433,16 +547,17 @@ deploy_tempo210_config() {
 deploy_dashboards() {
     local dest="${MONITORING_HOME}/dashboards"
     local f base
-    mkdir -p "${dest}/ci-fleet" "${dest}/ci-observe"
-    rm -f "${dest}"/*.json "${dest}/ci-fleet"/*.json "${dest}/ci-observe"/*.json
+    mkdir -p "${dest}/ci-fleet" "${dest}/ci-observe" "${dest}/autopilot"
+    rm -f "${dest}"/*.json "${dest}/ci-fleet"/*.json "${dest}/ci-observe"/*.json "${dest}/autopilot"/*.json
     for f in "${MONITORING_REPO_DIR}/config/grafana/dashboards/"*.json; do
         base="$(basename "${f}")"
         case "${base}" in
             ci-observe-*) cp "${f}" "${dest}/ci-observe/${base}" ;;
+            autopilot*)   cp "${f}" "${dest}/autopilot/${base}" ;;
             *)            cp "${f}" "${dest}/ci-fleet/${base}" ;;
         esac
     done
-    info "Dashboards deployed to ${dest}/ci-fleet and ${dest}/ci-observe."
+    info "Dashboards deployed to ${dest}/ci-fleet, ${dest}/ci-observe and ${dest}/autopilot."
 }
 
 ###############################################################################
@@ -691,6 +806,8 @@ if [[ "${MODE}" == "update-central" ]]; then
     # and the span rollup the ci-observe-spans timer runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
        "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+    cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
+       "${MONITORING_HOME}/scripts/github_credentials.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
        "${MONITORING_HOME}/scripts/ci_observe_insights.py"
     # The incident records and their rules; ci_observe_insights imports it.
@@ -765,6 +882,7 @@ if [[ "${MODE}" == "update-central" ]]; then
     # yet started.
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
        "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
+    configure_monitoring_app
     systemctl --user daemon-reload
     while read -r tunnel_unit; do
         [[ -z "${tunnel_unit}" ]] && continue
@@ -981,6 +1099,8 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
    "${MONITORING_HOME}/scripts/ci_observe_history.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
    "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
+   "${MONITORING_HOME}/scripts/github_credentials.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
    "${MONITORING_HOME}/scripts/ci_observe_insights.py"
 # The incident records and their rules; ci_observe_insights imports it, and
@@ -1062,6 +1182,7 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
        "${SYSTEMD_USER_DIR}/monitoring-tunnel@.service"
     info "Installed monitoring-tunnel@.service template"
+    configure_monitoring_app
 fi
 
 systemctl --user daemon-reload

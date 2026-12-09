@@ -462,35 +462,11 @@ vault policy write osac-e2e - <<'POLICY'
 path "secret/data/osac/e2e/*" {
   capabilities = ["read"]
 }
-# Allow reading the monitoring stack's GitHub token (OSAC-2204
-# deploy-monitoring.yml reuses this same AppRole/policy -- the real trust
-# boundary here is "who can run workflows as github-runner on osac-ci-1",
-# which a second AppRole on the same box wouldn't actually narrow, just
-# add rotation overhead for). Scoped to this one secret, not a
-# secret/data/osac/monitoring/* wildcard, so adding other monitoring
-# secrets later doesn't implicitly grant this AppRole read access to them.
-path "secret/data/osac/monitoring/github-token" {
-  capabilities = ["read"]
-}
-# Alertmanager's Slack webhook -- was only ever manually configured in the
-# deployed alertmanager.yml on osac-ci-1, never committed to git (it's a
-# credential). --update-central needs it to render the config without
-# clobbering the deployed file with the repo template's placeholder.
-path "secret/data/osac/monitoring/slack-webhook-url" {
-  capabilities = ["read"]
-}
 # CI Slack bot token, channel ID, and chai-bot user ID -- read by
-# fetch-and-write-secrets for the e2e failure alert, its threaded AI
-# diagnosis, and the daily CI digest. Live Vault already grants this path
-# (added by hand), but it is missing here, so re-running this phase would
-# silently revoke it and every scheduled e2e failure would stop alerting.
+# fetch-and-write-secrets for the e2e failure alert and its threaded AI
+# diagnosis. No other monitoring secret belongs here: every runner job holds
+# this role's credentials.
 path "secret/data/osac/monitoring/slack-bot" {
-  capabilities = ["read"]
-}
-# Grafana's GitHub OAuth app credentials + root URL -- previously only in
-# the manually-configured .env.grafana / hardcoded in grafana.container
-# on osac-ci-1, never in git.
-path "secret/data/osac/monitoring/grafana-oauth" {
   capabilities = ["read"]
 }
 POLICY
@@ -513,6 +489,21 @@ ROLE
 
 echo "Role 'osac-e2e' created (bound to osac-project org + e2e-test environment, 60m TTL)."
 
+# The monitoring stack runs as its own "monitoring" user on osac-ci-1, with its
+# own runner and its own role, so that e2e jobs cannot read these.
+vault policy write osac-monitoring - <<'POLICY'
+path "secret/data/osac/monitoring/slack-webhook-url" {
+  capabilities = ["read"]
+}
+path "secret/data/osac/monitoring/grafana-oauth" {
+  capabilities = ["read"]
+}
+path "secret/data/osac/monitoring/slack-bot" {
+  capabilities = ["read"]
+}
+POLICY
+echo "Policy 'osac-monitoring' created."
+
 ###############################################################################
 # Phase 10: Enable AppRole auth and write credentials
 ###############################################################################
@@ -531,6 +522,17 @@ fi
 # authenticate on every workflow run).
 vault write auth/approle/role/osac-e2e \
     token_policies="osac-e2e" \
+    token_ttl=10m \
+    token_max_ttl=30m \
+    secret_id_num_uses=0 \
+    secret_id_ttl=90d
+
+# Its credentials belong in ~monitoring/.vault-server/.approle/ (role-id and
+# secret-id, mode 600), not in this user's home. Issue them with:
+#   vault read -field=role_id auth/approle/role/osac-monitoring/role-id
+#   vault write -field=secret_id -f auth/approle/role/osac-monitoring/secret-id
+vault write auth/approle/role/osac-monitoring \
+    token_policies="osac-monitoring" \
     token_ttl=10m \
     token_max_ttl=30m \
     secret_id_num_uses=0 \

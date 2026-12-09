@@ -118,13 +118,14 @@ uv run python3 .github/scripts/reconcile-netbox-devices.py \
 ```
 
 Inside a cluster over plain HTTP (NetBox behind a service, token from
-the deployment), pass `--insecure`:
+the deployment). `--insecure` skips TLS verification unless
+`OSAC_NETBOX_CA_FILE` is set — the CA file takes precedence:
 
 ```bash
 OSAC_NETBOX_URL=http://osac-infra-netbox.osac-infra.svc.cluster.local \
 OSAC_NETBOX_TOKEN="${NETBOX_TOKEN}" \
 uv run python3 .github/scripts/reconcile-netbox-devices.py \
-  --inventory-file "${HOME}/virtual-bmh-inventory.json" --insecure
+  --inventory-file "${HOME}/virtual-bmh-inventory.json"
 ```
 
 Per run:

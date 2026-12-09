@@ -1,0 +1,117 @@
+---
+# VAST puts every VIP in its own policy-routing table with the dummy interface
+# as the default route. In the loopback appliance the data NIC is eth1, so a VIP
+# reply leaves the dummy and is dropped. Point each VIP table at eth1 for the
+# data subnet and for the lab NAT pool (the tenants' translated source range).
+#
+# OSAC creates tenant VIP pools while it onboards tenants, after deploy-storage
+# ran, so a one-shot pass cannot cover them. Install a small reconciler on the
+# appliance and a host timer that runs it, and run it once now.
+- name: Align the VAST VIP policy routing with the data NIC
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ lab_vast_ssh_key }}"
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+      - -o
+      - ConnectTimeout=10
+      - "centos@{{ lab_vast_mgmt_ip }}"
+      - sudo bash -s
+    stdin: |
+      for _ in $(seq 60); do
+        ip rule | grep -q '{{ lab_vast_vip_start }}' && break
+        sleep 5
+      done
+      for t in $(ip rule | awk '/from 192\.168\.124\./ {print $NF}' | sort -u); do
+        ip route replace {{ lab_vast_data_ip | regex_replace('\.[0-9]+$', '.0') }}/{{ lab_vast_data_prefix }} dev {{ lab_vast_data_iface }} table "$t"
+        ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }} table "$t"
+      done
+      ip route get {{ lab_vast_nat_pool_cidr.split('/')[0] | regex_replace('\.0$', '.26') }} from {{ lab_vast_vip_start }} | grep -q 'dev {{ lab_vast_data_iface }}'
+      # The appliance's own traffic (not a VIP reply) needs a route to the lab
+      # NAT pool too: NFR-2 proves the storage server can reach an exposed
+      # workload, and the VIP tables above do not cover it.
+      ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }}
+  register: _lab_vast_vip_routes
+  until: _lab_vast_vip_routes.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: _lab_vast_vip_routes.rc == 0
+
+- name: Install the VAST VIP route reconciler on the appliance
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ lab_vast_ssh_key }}"
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+      - -o
+      - ConnectTimeout=10
+      - "centos@{{ lab_vast_mgmt_ip }}"
+      - sudo bash -s
+    stdin: |
+      set -e
+      cat > /usr/local/sbin/osac-vast-vip-routes <<'EOF'
+      #!/bin/bash
+      set -eu
+      for t in $(ip rule | awk '/from 192\.168\.124\./ {print $NF}' | sort -u); do
+        ip route replace {{ lab_vast_data_ip | regex_replace('\.[0-9]+$', '.0') }}/{{ lab_vast_data_prefix }} dev {{ lab_vast_data_iface }} table "$t"
+        ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }} table "$t"
+      done
+      ip route replace {{ lab_vast_nat_pool_cidr }} via {{ lab_vast_data_gateway }} dev {{ lab_vast_data_iface }}
+      EOF
+      chmod 0755 /usr/local/sbin/osac-vast-vip-routes
+      /usr/local/sbin/osac-vast-vip-routes
+  changed_when: true
+
+- name: Install the VAST VIP route reconciler host runner
+  ansible.builtin.copy:
+    content: |
+      #!/bin/bash
+      exec ssh -i {{ lab_vast_ssh_key }} -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+        centos@{{ lab_vast_mgmt_ip }} sudo /usr/local/sbin/osac-vast-vip-routes
+    dest: /usr/local/sbin/osac-vast-vip-routes
+    mode: "0755"
+
+- name: Install the VAST VIP route reconciler service
+  ansible.builtin.copy:
+    content: |
+      [Unit]
+      Description=Align VAST VIP policy routes
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/osac-vast-vip-routes
+    dest: /etc/systemd/system/osac-vast-vip-routes.service
+    mode: "0644"
+
+- name: Install the VAST VIP route reconciler timer
+  ansible.builtin.copy:
+    content: |
+      [Unit]
+      Description=Periodically align VAST VIP policy routes
+
+      [Timer]
+      OnBootSec=60s
+      OnUnitActiveSec=60s
+
+      [Install]
+      WantedBy=timers.target
+    dest: /etc/systemd/system/osac-vast-vip-routes.timer
+    mode: "0644"
+
+- name: Enable the VAST VIP route reconciler timer
+  ansible.builtin.systemd:
+    name: osac-vast-vip-routes.timer
+    state: started
+    enabled: true
+    daemon_reload: true

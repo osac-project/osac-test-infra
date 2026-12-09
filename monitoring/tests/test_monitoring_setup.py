@@ -13,11 +13,17 @@ Two behaviors are pinned here because both have broken silently before:
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shlex
+import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
+import yaml
 
 MONITORING = Path(__file__).resolve().parents[1]
 SCRIPT = MONITORING / "scripts" / "monitoring-setup.sh"
@@ -232,3 +238,407 @@ def test_the_mcp_check_warns_for_a_missing_or_empty_key_and_the_setup_goes_on(tm
         assert "the-setup-goes-on" in result.stdout, name
         assert ("systemctl --user restart ci-observe-mcp.service" in result.stdout) is starts, name
         assert ("is NOT started" in result.stderr) is (not starts), name
+
+
+def caddy_site(address: str) -> str:
+    caddyfile = (MONITORING / "config" / "caddy" / "Caddyfile").read_text()
+    return caddyfile.split(f"\n{address} {{\n", 1)[1].split("\n}\n", 1)[0]
+
+
+def test_the_internet_facing_vhost_never_reaches_the_mcp_server():
+    """HAProxy's :443 route ends at this vhost, so anything it proxies to the
+    MCP server (:9105) is on the internet. Only the loopback listener the VPN
+    relay tunnels may serve it."""
+    public = caddy_site("https://osac-ci-1.redhat.com:4319")
+    assert "127.0.0.1:9105" not in public
+    assert re.search(r"handle @mcp \{\n\t\trespond 404\n", public)
+
+    relay = caddy_site("https://osac-ci.redhat.com:9445")
+    assert "\tbind 127.0.0.1\n" in relay
+    assert "reverse_proxy 127.0.0.1:9105" in relay
+
+
+def make_pair(directory: Path) -> tuple[str, str]:
+    directory.mkdir()
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=relay",
+         "-keyout", str(directory / "key"), "-out", str(directory / "crt")],
+        check=True, capture_output=True,
+    )
+    return (directory / "crt").read_text(), (directory / "key").read_text()
+
+
+def test_only_a_usable_relay_certificate_pair_is_installed(tmp_path):
+    """deploy_caddyfile ships a Caddyfile that loads this pair, and Caddy
+    refuses the whole config when it cannot: anything unusable must fail the
+    function so the deployed Caddyfile stays in place."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+
+    def run():
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path)},
+        ).returncode
+
+    crt, key = make_pair(tmp_path / "first")
+    _, other_key = make_pair(tmp_path / "second")
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+
+    (certs / "grafana.crt").write_text(crt)
+    assert run() != 0, "a certificate without its key"
+    for bad_crt, bad_key, why in (
+        (crt, other_key, "another certificate's key"),
+        ("not a certificate", key, "a damaged certificate"),
+        (crt, "not a key", "a damaged key"),
+    ):
+        (certs / "grafana.crt").write_text(bad_crt)
+        (certs / "grafana.key").write_text(bad_key)
+        assert run() != 0, why
+        assert not installed.exists(), why
+
+    (certs / "grafana.crt").write_text(crt)
+    (certs / "grafana.key").write_text(key)
+    assert run() == 0
+    assert (installed / "relay.crt").read_text() == crt
+    assert (installed / "relay.key").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    ("tool", "failing_argument"),
+    [("install", "*relay.key"), ("mv", "*relay-tls.new")],
+    ids=["copying-the-key-fails", "swapping-the-pair-in-fails"],
+)
+def test_a_failed_replacement_keeps_the_previous_relay_pair(tmp_path, tool, failing_argument):
+    """The deployed Caddyfile already loads these files, and the deploy goes on
+    to restart Caddy: a replacement that fails part-way must not leave a new
+    certificate beside the old key."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+    fake = tmp_path / "bin"
+    fake.mkdir()
+
+    def run(path=os.environ["PATH"]):
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path), "PATH": path},
+        ).returncode
+
+    def provision(name):
+        crt, key = make_pair(tmp_path / name)
+        (certs / "grafana.crt").write_text(crt)
+        (certs / "grafana.key").write_text(key)
+        return crt, key
+
+    def deployed():
+        return (installed / "relay.crt").read_text(), (installed / "relay.key").read_text()
+
+    first = provision("first")
+    assert run() == 0
+    second = provision("second")
+
+    # The real tool, except when an argument matches failing_argument.
+    (fake / tool).write_text(
+        "#!/usr/bin/env bash\n"
+        f'for argument in "$@"; do [[ "${{argument}}" == {failing_argument} ]] && exit 1; done\n'
+        f'exec {shutil.which(tool)} "$@"\n'
+    )
+    (fake / tool).chmod(0o755)
+
+    assert run(f"{fake}:{os.environ['PATH']}") != 0
+    assert deployed() == first
+    assert sorted(p.name for p in installed.parent.iterdir()) == ["relay-tls"], "no staging left behind"
+
+    assert run() == 0
+    assert deployed() == second
+
+
+def test_a_failed_restore_is_reported_apart_and_keeps_the_previous_pair(tmp_path):
+    """With neither the new nor the previous pair in place, Caddy must not be
+    restarted: the function says so with its own status and keeps the saved
+    pair."""
+    function = re.search(r"(?ms)^install_relay_certificate\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "install_relay_certificate must stay a top-level function"
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    installed = tmp_path / "data" / "caddy" / "relay-tls"
+    saved = installed.with_name("relay-tls.old")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    # Every move onto the live directory fails: the swap and the restore.
+    (fake / "mv").write_text(
+        "#!/usr/bin/env bash\n"
+        '[[ "${@: -1}" == */relay-tls ]] && exit 1\n'
+        f'exec {shutil.which("mv")} "$@"\n'
+    )
+    (fake / "mv").chmod(0o755)
+
+    def run(path=os.environ["PATH"]):
+        return subprocess.run(
+            ["bash", "-c", function.group(0) + "\ninstall_relay_certificate\n"],
+            env={**os.environ, "MONITORING_HOME": str(tmp_path), "PATH": path},
+        ).returncode
+
+    first = make_pair(tmp_path / "first")
+    for name, content in zip(("grafana.crt", "grafana.key"), first, strict=True):
+        (certs / name).write_text(content)
+    assert run() == 0
+
+    assert run(f"{fake}:{os.environ['PATH']}") == 2
+    assert ((saved / "relay.crt").read_text(), (saved / "relay.key").read_text()) == first
+
+
+def run_deploy_caddyfile(tmp_path, stubs: str, otlp_hash: str, path: str | None = None, script: str | None = None):
+    """deploy_caddyfile as the script runs it: "set -e", a plain call, then
+    the restart, which leaves a marker."""
+    script = script or SCRIPT.read_text()
+    functions = []
+    for name in ("restore_relay_certificate", "deploy_caddyfile"):
+        found = re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", script)
+        assert found, f"{name} must stay a top-level function"
+        functions.append(found.group(0))
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    (repo / "config" / "caddy").mkdir(parents=True)
+    (repo / "config" / "caddy" / "Caddyfile").write_text("new CI_OBSERVE_OTLP_HASH\n")
+    live = home / "config" / "caddy" / "Caddyfile"
+    live.parent.mkdir(parents=True)
+    live.write_text("deployed\n")
+    restarted = tmp_path / "restarted"
+    probe = "set -euo pipefail\ninfo() { :; }\ncurl() { return 0; }\n" + stubs
+    probe += "\n".join(functions) + f"\ndeploy_caddyfile\ntouch {restarted}\n"
+    done = subprocess.run(
+        ["bash", "-c", probe],
+        env={
+            **os.environ,
+            "MONITORING_REPO_DIR": str(repo),
+            "MONITORING_HOME": str(home),
+            "CI_OBSERVE_OTLP_HASH": otlp_hash,
+            "PATH": path or os.environ["PATH"],
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert live.read_text() == "deployed\n"
+    return done, restarted.exists()
+
+
+@pytest.mark.parametrize(
+    ("relay_status", "succeeds"),
+    [(1, True), (2, False)],
+    ids=["rejected-pair-deploy-goes-on", "failed-restore-stops-the-deploy"],
+)
+def test_deploy_caddyfile_stops_only_when_no_relay_pair_is_left(tmp_path, relay_status, succeeds):
+    # The hash format is not under test here: accept a plain placeholder so
+    # that the run reaches the relay certificate step.
+    accepting, replaced = re.subn(
+        r'(\[\[ "\$\{hash\}" =~ )\S+( \]\])', r"\1^placeholder$\2", SCRIPT.read_text()
+    )
+    assert replaced == 1, "the hash format check moved"
+
+    stub = f"install_relay_certificate() {{ return {relay_status}; }}\n"
+    done, restarted = run_deploy_caddyfile(tmp_path, stub, "placeholder", script=accepting)
+
+    assert (done.returncode == 0) is succeeds, done.stdout + done.stderr
+    assert restarted is succeeds
+
+
+@pytest.mark.parametrize("otlp_hash", ["", "placeholder"], ids=["no-hash", "invalid-hash"])
+@pytest.mark.parametrize("restore_works", [True, False], ids=["restored", "restore-fails"])
+def test_a_saved_relay_pair_is_restored_even_when_nothing_is_rendered(tmp_path, otlp_hash, restore_works):
+    """Without a usable hash the Caddyfile is left alone, but Caddy is still
+    restarted, so a pair saved by an earlier failed restore must be back."""
+    caddy_data = tmp_path / "home" / "data" / "caddy"
+    saved = caddy_data / "relay-tls.old"
+    saved.mkdir(parents=True)
+    (saved / "relay.crt").write_text("saved")
+    path = None
+    if not restore_works:
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "mv").write_text("#!/usr/bin/env bash\nexit 1\n")
+        (fake / "mv").chmod(0o755)
+        path = f"{fake}:{os.environ['PATH']}"
+
+    done, restarted = run_deploy_caddyfile(tmp_path, "", otlp_hash, path)
+
+    assert (done.returncode == 0) is restore_works, done.stdout + done.stderr
+    assert restarted is restore_works
+    kept = caddy_data / ("relay-tls" if restore_works else "relay-tls.old")
+    assert (kept / "relay.crt").read_text() == "saved"
+
+
+def test_the_relay_pair_is_touched_by_one_run_at_a_time(tmp_path):
+    """A manual setup run can overlap a CI deploy. While one holds the lock,
+    another must not start recovering or replacing the pair."""
+    home = tmp_path / "home"
+    saved = home / "data" / "caddy" / "relay-tls.old"
+    saved.mkdir(parents=True)
+    (saved / "relay.crt").write_text("saved")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with open(home / ".relay-tls.lock", "w") as other_run:
+            fcntl.flock(other_run, fcntl.LOCK_EX)
+            waiting = pool.submit(run_deploy_caddyfile, tmp_path, "", "")
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=1)
+            assert saved.is_dir(), "recovery ran without the lock"
+        done, restarted = waiting.result(timeout=30)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert restarted
+    assert (saved.with_name("relay-tls") / "relay.crt").read_text() == "saved"
+
+
+def test_the_monitoring_app_is_used_only_with_its_two_files(tmp_path):
+    """With the id and a usable key, drop-ins give the collectors the app and
+    take the personal token from the runner exporter, which would prefer it.
+    Without them the drop-ins go away and the token is used again."""
+    function = re.search(r"(?ms)^configure_monitoring_app\(\) \{.*?^\}", SCRIPT.read_text())
+    assert function, "configure_monitoring_app must stay a top-level function"
+    home, quadlets, fakes = tmp_path / "home", tmp_path / "quadlets", tmp_path / "bin"
+    secrets = home / "secrets"
+    secrets.mkdir(parents=True)
+    fakes.mkdir()
+    calls = tmp_path / "podman-calls"
+    (fakes / "podman").write_text(f'#!/usr/bin/env bash\necho "$*" >> {calls}\n')
+    (fakes / "podman").chmod(0o755)
+    drop_ins = [quadlets / f"{unit}.container.d" / "github-app.conf"
+                for unit in ("workflow-exporter", "org-runner-exporter")]
+
+    def run():
+        done = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\ninfo() { echo \"$*\"; }\n" + function.group(0)
+             + "\nconfigure_monitoring_app\n"],
+            env={**os.environ, "MONITORING_HOME": str(home), "QUADLET_DIR": str(quadlets),
+                 "PATH": f"{fakes}:{os.environ['PATH']}"},
+            capture_output=True, text=True,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done.stdout
+
+    assert "not configured" in run()
+    assert not any(path.exists() for path in drop_ins)
+
+    (secrets / "github-app-id").write_text("123\n")
+    subprocess.run(["openssl", "genrsa", "-out", str(secrets / "github-app.pem"), "2048"], check=True,
+                   capture_output=True)
+    assert "123 configured" in run()
+    exporter, runners = (path.read_text() for path in drop_ins)
+    assert "Environment=MONITORING_APP_ID=123\n" in exporter
+    assert "github-app.pem:/app/github-app.pem:ro" in exporter
+    assert "Environment=PRIVATE_GITHUB_TOKEN=\n" in runners
+    assert "Secret=monitoring-app-key,type=env,target=GITHUB_PRIVATE_KEY" in runners
+    assert "secret create --replace monitoring-app-key" in calls.read_text()
+
+    (secrets / "github-app.pem").write_text("not a key")
+    assert "not configured" in run()
+    assert not any(path.exists() for path in drop_ins)
+
+
+def _deploy_steps():
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "deploy-monitoring.yml").read_text())
+    return workflow["jobs"]["deploy"]["steps"]
+
+
+def _deploy_step(step_id):
+    (step,) = [s for s in _deploy_steps() if s.get("id") == step_id]
+    return step
+
+
+def _deployed_host(tmp_path, app_id, key, github_accepts=True):
+    """A fake central machine after the update: the app files as given, whatever
+    the setup's own configure_monitoring_app made of them, and a .env that still
+    holds the personal token. GitHub is stood in for by the credential helper."""
+    home, fakes = tmp_path / "home", tmp_path / "bin"
+    server = home / ".monitoring-server"
+    (server / "secrets").mkdir(parents=True)
+    fakes.mkdir()
+    if app_id is not None:
+        (server / "secrets" / "github-app-id").write_bytes(app_id)
+    if key == "rsa":
+        subprocess.run(["openssl", "genrsa", "-out", str(server / "secrets" / "github-app.pem"), "2048"],
+                       check=True, capture_output=True)
+    elif key is not None:
+        (server / "secrets" / "github-app.pem").write_text(key)
+    (server / ".env").write_text("PRIVATE_GITHUB_TOKEN=old\nMCP_SERVICE_TOKEN=keep\n")
+    for name in ("podman", "systemctl"):
+        (fakes / name).write_text(f'#!/usr/bin/env bash\necho "$*" >> {tmp_path}/{name}-calls\n')
+        (fakes / name).chmod(0o755)
+    env = {"PATH": f"{fakes}:{os.environ['PATH']}", "HOME": str(home)}
+
+    function = re.search(r"(?ms)^configure_monitoring_app\(\) \{.*?^\}", SCRIPT.read_text())
+    subprocess.run(
+        ["bash", "-c", "set -euo pipefail\ninfo() { :; }\n" + function.group(0) + "\nconfigure_monitoring_app\n"],
+        env={**env, "MONITORING_HOME": str(server), "QUADLET_DIR": str(home / ".config" / "containers" / "systemd")},
+        check=True, capture_output=True)
+
+    helper = tmp_path / "monitoring" / "scripts" / "github_credentials.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import os, sys\n"
+        "assert os.environ['MONITORING_APP_ID'] == '123', repr(os.environ['MONITORING_APP_ID'])\n"
+        "assert os.environ['MONITORING_APP_KEY_FILE'].endswith('/secrets/github-app.pem')\n"
+        + ("print('app-token')\n" if github_accepts else "sys.exit(1)\n"))
+    return env, server / ".env"
+
+
+def _remove_the_token(tmp_path, env):
+    return subprocess.run(["bash", "-c", _deploy_step("drop_pat")["run"]], cwd=tmp_path, env=env,
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("app_id", [b"123\n", b"123\r\n"])
+def test_the_deploy_removes_the_personal_token_once_the_app_works(tmp_path, app_id):
+    env, dotenv = _deployed_host(tmp_path, app_id, "rsa")
+    result = _remove_the_token(tmp_path, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert dotenv.read_text() == "MCP_SERVICE_TOKEN=keep\n"
+    assert "app-token" not in result.stdout
+    # The update started the exporter with the token; it is restarted without it.
+    assert "--user restart workflow-exporter.service" in (tmp_path / "systemctl-calls").read_text()
+    # A later deploy has nothing to remove and restarts nothing.
+    (tmp_path / "systemctl-calls").unlink()
+    assert _remove_the_token(tmp_path, env).returncode == 0
+    assert not (tmp_path / "systemctl-calls").exists()
+
+
+@pytest.mark.parametrize(("app_id", "key", "github_accepts"), [
+    (None, None, True),
+    (b"123\n", None, True),
+    (None, "rsa", True),
+    (b"123\n", "not a key", True),
+    (b"Iv1.abc\n", "rsa", True),
+    (b"123\n", "rsa", False),
+], ids=["no-files", "no-key", "no-id", "invalid-key", "id-not-numeric", "github-refuses"])
+def test_the_deploy_keeps_the_personal_token_and_fails_without_a_working_app(
+    tmp_path, app_id, key, github_accepts
+):
+    env, dotenv = _deployed_host(tmp_path, app_id, key, github_accepts)
+    before = dotenv.read_text()
+    result = _remove_the_token(tmp_path, env)
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert dotenv.read_text() == before
+
+
+def test_the_personal_token_is_removed_only_after_a_successful_update(tmp_path):
+    """A failed update (podman refusing the secret, say) must leave the token:
+    the removal is a later step that runs only when the earlier ones passed."""
+    ids = [s.get("id") for s in _deploy_steps()]
+    assert ids.index("drop_pat") == ids.index("update_central") + 1
+    assert "if" not in _deploy_step("drop_pat")
+
+    step = _deploy_step("write_env")
+    server = tmp_path / ".monitoring-server"
+    server.mkdir()
+    (server / ".env").write_text("PRIVATE_GITHUB_TOKEN=old\n")
+    env = {name: "value" for name in step["env"]}
+    env.update(PATH=os.environ["PATH"], HOME=str(tmp_path))
+    subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
+    assert (server / ".env").read_text() == "PRIVATE_GITHUB_TOKEN=old\n"

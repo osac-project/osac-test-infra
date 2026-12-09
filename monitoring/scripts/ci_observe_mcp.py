@@ -29,10 +29,13 @@ user):
    required; the client id and redirect URI, when sent, must be the
    authorization's).
 3. The token is an HMAC over login and expiry signed with
-   MCP_SESSION_SECRET; it lives 12 hours and holds no scope: every tool
-   may read everything the pages read. There is no browser session: a
-   cookie on this host would be a bearer token every port of the host
-   receives.
+   MCP_SESSION_SECRET; it lives 90 days by default (MCP_TOKEN_SECONDS
+   overrides that) and holds no scope: every tool may read everything the
+   pages read. A client that cannot run this flow -- a Slack or IDE bot --
+   authenticates with the deployment's MCP_SERVICE_TOKEN instead: one
+   shared, read-only identity compared in constant time. There is no
+   browser session: a cookie on this host would be a bearer token every
+   port of the host receives.
 
 Limits: a request body is at most 1 MiB, a connection is dropped after 30
 seconds of silence, at most 64 connections are served at once, and the
@@ -47,20 +50,17 @@ Run inside the exporter container image (see quadlet/ci-observe-mcp.container):
     MCP_GITHUB_CLIENT_ID=... MCP_GITHUB_CLIENT_SECRET=... \\
     MCP_GRAFANA_URL=https://osac-ci.redhat.com:3000 \\
     MCP_GRAFANA_SERVICE_TOKEN=... MCP_SESSION_SECRET=... \\
-    MCP_EXTERNAL_URL=https://osac-ci-1.redhat.com \\
+    MCP_EXTERNAL_URL=https://osac-ci.redhat.com:9445 \\
     python3 ci_observe_mcp.py
 
-MCP_EXTERNAL_URL is the ORIGIN this server is published under. The machine's
-firewall leaves only :443 open to the VPN, and HAProxy's SNI route for
-osac-ci-1.redhat.com on :443 ends at Caddy's OTLP vhost, so the MCP server
-shares that vhost (the Caddyfile routes /mcp and the OAuth endpoints to
-127.0.0.1:9105 without the fleet's basic auth; the server's own OAuth gate
-protects them). The MCP endpoint itself is {MCP_EXTERNAL_URL}/mcp, and the
-OAuth discovery documents sit at {MCP_EXTERNAL_URL}/.well-known/... where
-the MCP spec's clients look for them. The GitHub OAuth app's callback URL
-is {MCP_EXTERNAL_URL}/oauth/callback. The certificate is Caddy's internal
-CA: clients must trust it (the root is at
-~/.monitoring-server/data/caddy/caddy/pki/authorities/local/root.crt).
+MCP_EXTERNAL_URL is the ORIGIN this server is published under. It is not on
+the internet: Caddy serves it on a loopback-only listener (:9445) that the
+VPN relay tunnels (see monitoring/vpn-relay-access.md), and the public :443
+vhost answers 404 for its paths. The MCP endpoint is {MCP_EXTERNAL_URL}/mcp,
+and the OAuth discovery documents sit at {MCP_EXTERNAL_URL}/.well-known/...
+where the MCP spec's clients look for them. The GitHub OAuth app's callback
+URL is {MCP_EXTERNAL_URL}/oauth/callback. The certificate is Grafana's relay
+certificate (monitoring/scripts/trust-relay-certs.sh).
 """
 
 from __future__ import annotations
@@ -98,7 +98,18 @@ logger = logging.getLogger("ci_observe_mcp")
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26")
 SERVER_INFO = {"name": "ci-observe", "version": "1.0.0"}
-TOKEN_SECONDS = 12 * 3600
+# How long a bearer token lives. A token is read-only, covers every tool and
+# cannot be revoked one at a time (rotating MCP_SESSION_SECRET invalidates
+# them all), so the original 12 hours kept the blast radius of a leaked
+# token small at the cost of a GitHub login every half day. 90 days is the
+# chosen trade for everyday use; MCP_TOKEN_SECONDS overrides it per
+# deployment without a code change.
+TOKEN_SECONDS = int(os.getenv("MCP_TOKEN_SECONDS", str(90 * 24 * 60 * 60)))
+# The shared token a client that cannot run the browser OAuth flow uses (a
+# Slack bot or an IDE integration). Set MCP_SERVICE_TOKEN to enable it; the
+# floor below is what a random value should clear, not a strength claim.
+SERVICE_TOKEN_MIN_CHARS = 32
+SERVICE_LOGIN = "service"
 CODE_SECONDS = 120
 MAX_ROWS = 20
 # The most runs one list_runs page may hold when the caller asks for more
@@ -155,6 +166,7 @@ class Config:
     github_client_id: str
     github_client_secret: str
     grafana_service_token: str
+    service_token: str        # empty disables the shared service-token login
     session_secret: str
     github_api_url: str
     grafana_verify_tls: bool
@@ -177,6 +189,12 @@ class Config:
                 + ", ".join(missing)
                 + " must be set (see the module docstring of monitoring/scripts/ci_observe_mcp.py)"
             )
+        service_token = os.getenv("MCP_SERVICE_TOKEN", "").strip()
+        if service_token and len(service_token) < SERVICE_TOKEN_MIN_CHARS:
+            raise SystemExit(
+                "ci_observe_mcp.py refuses to start: MCP_SERVICE_TOKEN must be at least "
+                f"{SERVICE_TOKEN_MIN_CHARS} characters when set (got {len(service_token)})"
+            )
         return cls(
             bind=os.getenv("MCP_BIND", "127.0.0.1"),
             port=int(os.getenv("MCP_PORT", "9105")),
@@ -187,6 +205,7 @@ class Config:
             github_client_id=os.getenv("MCP_GITHUB_CLIENT_ID", ""),
             github_client_secret=os.getenv("MCP_GITHUB_CLIENT_SECRET", ""),
             grafana_service_token=os.getenv("MCP_GRAFANA_SERVICE_TOKEN", ""),
+            service_token=service_token,
             session_secret=os.getenv("MCP_SESSION_SECRET", ""),
             github_api_url=os.getenv("MCP_GITHUB_API_URL", "https://api.github.com"),
             grafana_verify_tls=os.getenv("MCP_GRAFANA_TLS_VERIFY", "false").lower() == "true",
@@ -227,6 +246,21 @@ def read_token(secret: str, token: str, now: float) -> str | None:
     if int(expires) < now:
         return None
     return login
+
+
+def read_service_token(config: Config, presented: str) -> str | None:
+    """The login a deployment's service token stands for, or None when the
+    deployment sets none or this is not it.
+
+    A Slack bot or an IDE integration cannot run the browser OAuth flow, so
+    the deployment may pin one shared, read-only token in MCP_SERVICE_TOKEN.
+    It is compared in constant time and admits the same tools as a logged-in
+    user; rotating it is one .env edit and a restart."""
+    if not config.service_token:
+        return None
+    if hmac.compare_digest(presented.encode(), config.service_token.encode()):
+        return SERVICE_LOGIN
+    return None
 
 
 # -- the registered clients: signed, so nothing is kept -----------------------------
@@ -1697,7 +1731,10 @@ class McpHandler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization") or ""
         login = None
         if header.startswith("Bearer "):
-            login = read_token(config.session_secret, header[len("Bearer "):].strip(), now)
+            presented = header[len("Bearer "):].strip()
+            login = read_token(config.session_secret, presented, now)
+            if login is None:
+                login = read_service_token(config, presented)
         if login is None:
             logger.warning("an MCP call without a valid token was refused")
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "log in first"},

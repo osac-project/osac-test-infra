@@ -1,7 +1,9 @@
-"""The Grafana dashboards live in two folders, because they are two products.
+"""The Grafana dashboards live in three folders, because they are three products.
 
 CI Fleet covers runners, machines, jobs and queue health. ci-observe covers the
-VMaaS, CaaS and BMaaS E2E runs, their tests and the pull requests. The split is
+VMaaS, CaaS and BMaaS E2E runs, their tests and the pull requests. Autopilot
+covers the Autopilot service, in a folder of its own so that who may see it can
+be set apart while the service is not released. The split is
 by filename so the repo stays flat and every dashboard test keeps reading its
 file at one path.
 
@@ -23,13 +25,21 @@ PROVISIONING = REPO_ROOT / "monitoring" / "config" / "grafana" / "dashboards.yml
 SETUP = REPO_ROOT / "monitoring" / "scripts" / "monitoring-setup.sh"
 
 
+def folder_of(name: str) -> str:
+    if name.startswith("ci-observe-"):
+        return "ci-observe"
+    return "Autopilot" if name.startswith("autopilot") else "CI Fleet"
+
+
 def providers() -> dict[str, dict]:
     return {p["folder"]: p for p in yaml.safe_load(PROVISIONING.read_text())["providers"]}
 
 
-def test_two_providers_one_per_folder() -> None:
+def test_three_providers_one_per_folder() -> None:
     by_folder = providers()
-    assert set(by_folder) == {"CI Fleet", "ci-observe"}
+    assert set(by_folder) == {"CI Fleet", "ci-observe", "Autopilot"}
+    assert by_folder["Autopilot"]["options"]["path"].endswith("/dashboards/autopilot")
+    assert by_folder["Autopilot"]["folderUid"] == "osac-autopilot-folder", "its permissions are kept under this uid"
     assert by_folder["CI Fleet"]["options"]["path"].endswith("/dashboards/ci-fleet")
     assert by_folder["ci-observe"]["options"]["path"].endswith("/dashboards/ci-observe")
     for provider in by_folder.values():
@@ -42,8 +52,7 @@ def test_every_dashboard_file_belongs_to_a_folder() -> None:
     files = sorted(p.name for p in DASHBOARDS.glob("*.json"))
     assert files, "no dashboards found"
     for name in files:
-        expected = "ci-observe" if name.startswith("ci-observe-") else "CI Fleet"
-        assert expected in providers(), f"{name} has no provider"
+        assert folder_of(name) in providers(), f"{name} has no provider"
 
 
 def test_known_dashboards_are_in_the_expected_folder() -> None:
@@ -62,13 +71,19 @@ def test_known_dashboards_are_in_the_expected_folder() -> None:
         "workflow-jobs.json",
         "workflow-metrics.json",
         "ci-health.json",
-        "autopilot.json",  # Autopilot service
     }
-    expected = {**{name: "ci-observe" for name in ci_observe}, **{name: "CI Fleet" for name in ci_fleet}}
+    autopilot = {
+        "autopilot.json",  # the service
+        "autopilot-resources.json",  # what its task has and uses
+    }
+    expected = {
+        **{name: "ci-observe" for name in ci_observe},
+        **{name: "CI Fleet" for name in ci_fleet},
+        **{name: "Autopilot" for name in autopilot},
+    }
     for name, folder in expected.items():
         assert (DASHBOARDS / name).exists(), f"{name} is missing"
-        actual = "ci-observe" if name.startswith("ci-observe-") else "CI Fleet"
-        assert actual == folder, f"{name} belongs to {folder}"
+        assert folder_of(name) == folder, f"{name} belongs to {folder}"
 
     assert {path.name for path in DASHBOARDS.glob("ci-observe-*.json")} == ci_observe
     assert {path.name for path in DASHBOARDS.glob("*.json")} == set(expected)
@@ -86,7 +101,9 @@ def test_dashboard_titles_name_their_folder() -> None:
     """A dashboard titled "OSAC CI - ..." in CI Fleet reads as a different product."""
     for path in sorted(DASHBOARDS.glob("*.json")):
         dashboard = json.loads(path.read_text())
-        prefix = "CI Observe — " if path.name.startswith("ci-observe-") else "CI Fleet — "
+        prefix = {"ci-observe": "CI Observe — ", "CI Fleet": "CI Fleet — ", "Autopilot": "Autopilot — "}[
+            folder_of(path.name)
+        ]
         assert dashboard["title"].startswith(prefix), (
             f"{path.name} is titled {dashboard['title']!r}, expected it to start with {prefix!r}"
         )
@@ -100,3 +117,5 @@ def test_setup_script_splits_the_files_by_name() -> None:
     assert "ci-fleet/${base}" in script, "everything else must go to CI Fleet"
     assert 'ci-fleet"/*.json' in script, "stale Fleet dashboards must be removed"
     assert 'ci-observe"/*.json' in script, "stale ci-observe dashboards must be removed"
+    assert "autopilot*)" in script and "autopilot/${base}" in script, "the Autopilot pages go to their own folder"
+    assert 'autopilot"/*.json' in script, "stale Autopilot dashboards must be removed"
