@@ -101,8 +101,14 @@ from ci_observe_run_evidence import (
     GitHubBudget,
     GitHubRateLimited,
     GitHubRefused,
+    JUnitFileLimitExceeded,
+    GROUPED_HISTORY_VERSION,
+    ReportsMissing,
     artifact_places,
+    expected_reports,
     find_artifacts,
+    reports_revision,
+    select_reports,
 )
 
 logging.basicConfig(
@@ -136,7 +142,7 @@ KEEP_DAYS = int(os.getenv("CI_OBSERVE_KEEP_DAYS", "90"))
 # is read again (while its artifact exists) only when the change can alter
 # its stored answer: bump PARSER_VERSION with every reader change, and
 # raise the threshold below that names the answers the change affects.
-PARSER_VERSION = 3
+PARSER_VERSION = 7
 # The oldest reader whose parsed rows are current. Version 2 (2026-11-07)
 # added the per-run fields (suite, trigger, pull request, failure message,
 # test key); version 3 only changed where an artifact is looked for, which
@@ -168,9 +174,8 @@ MESSAGE_MAX_CHARS = 300
 # Terminal color codes survive in a message as "[31m" once the XML hygiene
 # has dropped the escape byte; they are noise to a reader and to grouping.
 ANSI_CODE_RE = re.compile(r"\x1b?\[[0-9;]*[A-Za-z]")
-# One run normally has one artifact; a pull-request-flow run can have one
-# per suite that ran. The caps keep a single run from dominating a batch.
-MAX_ARTIFACTS_PER_RUN = 4
+# An all-selected PR has fourteen integration bundles; keep each read bounded.
+MAX_ARTIFACTS_PER_RUN = 16
 MAX_JUNIT_FILES = CIObserveRunEvidence.NATIVE_MAX_JUNIT_FILES
 # Both row shapes of the exporter's jobs table carry the run id in url: a
 # run row ends with /actions/runs/<run id>, a pull-request-flow suite row
@@ -203,7 +208,10 @@ SUITE_RUN_COLUMNS = (
 # osac-logs-full-install-<run id>, the other E2E suites insert their suite,
 # and the Tests workflow's integration suites upload osac-logs-it-<suite>-<run id>.
 ARTIFACT_SUITE_RE = re.compile(r"^osac-logs-(?:([a-z0-9-]+)-)?full-install-\d+$")
-IT_ARTIFACT_SUITE_RE = re.compile(r"^osac-logs-(it-[a-z0-9-]+)-\d+$")
+IT_ARTIFACT_SUITE_RE = re.compile(
+    r"^osac-logs-(it-[a-z0-9-]+?)-\d+(?:-group-[1-9][0-9]*(?:-repeat-[1-9][0-9]*)?)?$")
+BMF_ARTIFACT_SUITE_RE = re.compile(
+    r"^osac-logs-it-bmf-\d+-bmf(?:-netbox)?-attempt-[1-9][0-9]*(?:-repeat-[1-9][0-9]*)?$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_rollup (
@@ -339,7 +347,8 @@ def stored_rows(exporter_db, since_day):
         conn.row_factory = sqlite3.Row
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
         wanted = ("id", "repo", "workflow", "category", "url", "created_at", "head_sha",
-                  "event", "pr_display", "conclusion", "status", "updated_at")
+                  "event", "pr_display", "conclusion", "status", "updated_at", "run_id", "run_attempt",
+                  "timeline_json", "failed_step")
         select = ", ".join(column if column in columns else f"'' AS {column}" for column in wanted)
         rows = conn.execute(
             f"SELECT {select} FROM jobs WHERE created_at >= ? ORDER BY created_at",
@@ -414,8 +423,9 @@ def candidate_runs(rows):
         entry = grouped.setdefault(
             run_id,
             {"run_id": run_id, "repo": "", "workflows": [], "created_at": "", "source_sha": "",
-             "pr": "", "finished": True, "finished_at": "", "events": []},
+             "pr": "", "finished": True, "finished_at": "", "events": [], "_jobs": []},
         )
+        entry["_jobs"].append(row)
         entry["repo"] = entry["repo"] or (row.get("repo") or "")
         entry["source_sha"] = entry["source_sha"] or (row.get("head_sha") or "").strip()
         created = row.get("created_at") or ""
@@ -434,6 +444,8 @@ def candidate_runs(rows):
     runs = []
     for run_id, entry in grouped.items():
         parent = run_rows.get(run_id) or {}
+        if parent.get("id") == run_id and not parent.get("conclusion"):
+            entry["finished"] = False
         workflows = sorted(set(entry.pop("workflows")))
         # The suites whose artifacts the run can hold, when every E2E row
         # names one: a VMaaS run's artifact is looked up under its own name
@@ -441,6 +453,8 @@ def candidate_runs(rows):
         # private repository is listed by name). [] when a row names none.
         named = [phases.suite_key(workflow) for workflow in workflows]
         entry["suites"] = sorted(set(named)) if named and all(named) else []
+        entry["reports"] = expected_reports(entry.pop("_jobs"), run_id)
+        entry["revision"] = reports_revision(entry["reports"])
         if parent.get("workflow"):
             workflow = parent["workflow"]
         elif len(workflows) == 1:
@@ -652,6 +666,8 @@ def test_run_rows(runs):
 def artifact_suite(name):
     """The suite an osac-logs artifact belongs to ("vmaas", "caas", "bmaas",
     "it-fulfillment", ...), "" for a name that is not one."""
+    if BMF_ARTIFACT_SUITE_RE.fullmatch(name or ""):
+        return "it-bmf"
     match = IT_ARTIFACT_SUITE_RE.match(name or "")
     if match and match.group(1) in phases.SUITES:
         return match.group(1)
@@ -723,8 +739,8 @@ class ArtifactFetcher:
         return [artifact for _, artifact, _, _ in found]
 
     def fetch(self, run):
-        """(cases, reason) for one run: the per-testcase rows of every live
-        artifact it has, or a short reason when it has none. The reason is
+        """(cases, reason) for one run: the per-testcase rows of all its
+        artifacts, or a short reason when any cannot be read. The reason is
         this run's own fact (no artifact where its trigger says, expired,
         too large, no junit.xml); GitHub not answering raises GitHubRefused
         instead, and the pass stops.
@@ -745,37 +761,45 @@ class ArtifactFetcher:
             return None, (f"no osac-logs-[<suite>-]full-install-{run_id} (E2E) or"
                           f" osac-logs-it-<suite>-{run_id} (integration) artifact"
                           f" in {expected} or in {other}")
-        files = []
-        unfinished = []
-        for artifact in artifacts[:MAX_ARTIFACTS_PER_RUN]:
+        selected, missing = select_reports([(a["name"], a) for a in artifacts], run["reports"])
+        if missing:
+            raise ReportsMissing("missing reports: " + ", ".join(missing))
+        artifacts = [artifact for _, artifact in selected]
+        if len(artifacts) > MAX_ARTIFACTS_PER_RUN:
+            return None, f"{len(artifacts)} artifacts exceed the per-run bound of {MAX_ARTIFACTS_PER_RUN}"
+        file_count = 0
+        cases = []
+        for artifact in artifacts:
             name = artifact.get("name") or ""
             if artifact.get("expired"):
-                unfinished.append(f"{name}: expired (30-day retention)")
-                continue
+                return None, f"{name}: expired (30-day retention)"
             if (artifact.get("size_in_bytes") or 0) > self.NATIVE_MAX_DOWNLOAD_BYTES:
-                unfinished.append(f"{name}: larger than the download bound")
-                continue
+                return None, f"{name}: larger than the download bound"
+            if file_count >= MAX_JUNIT_FILES:
+                return None, f"JUnit files exceed the per-run bound of {MAX_JUNIT_FILES}"
+            if self.budget.low():
+                raise GitHubRateLimited(self.budget.describe())
             data, download_reason = self._evidence._download_artifact(artifact.get("archive_download_url") or "")
             if data is None and download_reason == "too_large":
-                unfinished.append(f"{name}: larger than the download bound")
-                continue
+                return None, f"{name}: larger than the download bound"
             if data is None:
                 raise GitHubRefused(f"downloading {name} failed: {download_reason}")
-            artifact_files, extract_reason = self._evidence._extract_junit_files(data)
+            try:
+                artifact_files, extract_reason = self._evidence._extract_junit_files(data, MAX_JUNIT_FILES - file_count)
+            except JUnitFileLimitExceeded as error:
+                return None, f"{name}: {error}"
             if artifact_files is None:
-                unfinished.append(f"{name}: {extract_reason}")
-                continue
+                return None, f"{name}: {extract_reason}"
             suite_key = artifact_suite(name)
-            files.extend((file_name, content, suite_key) for file_name, content in artifact_files)
-        if not files:
-            return None, "; ".join(unfinished) or "no readable artifact"
-        cases, parse_reason = parse_junit_outcomes(files[:MAX_JUNIT_FILES])
-        if cases is None:
-            return None, parse_reason
+            artifact_files = [(file_name, content, suite_key) for file_name, content in artifact_files]
+            file_count += len(artifact_files)
+            # Separate bundles are separate executions, even when their test identities match.
+            parsed, parse_reason = parse_junit_outcomes(artifact_files)
+            if parsed is None:
+                return None, parse_reason
+            cases.extend(parsed)
         if not cases:
             return None, "artifact has no testcase that ran"
-        if unfinished:
-            logger.info("run %s: read what remains (%s)", run_id, "; ".join(unfinished))
         return cases, None
 
 
@@ -801,6 +825,10 @@ def open_trends_db(path):
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(run_fetches)")}
     if "checked_version" not in columns:
         conn.execute("ALTER TABLE run_fetches ADD COLUMN checked_version INTEGER")
+    # A failed lookup keeps the provenance of the last successful evidence read.
+    for column in ("revision", "evidence_revision", "evidence_at"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE run_fetches ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_runs)")}
     added = [column for column in ADDED_RUN_COLUMNS if column not in columns]
     for column in added:
@@ -1190,14 +1218,24 @@ def read_decision(run, fetch, has_stored, now, force=False):
         return "fetch"
     checked = phases.parse_time(fetch.get("checked_at"))
     state = fetch.get("state")
+    version = fetch.get("version") or 0
+    # Grouped history requires current job provenance and distinct repeated executions.
+    outdated_groups = (
+        any(suite in ("it-fulfillment", "it-bmf") for suite in (run.get("suites") or []))
+        and version < GROUPED_HISTORY_VERSION
+    )
+    changed = run.get("revision") and run["revision"] != fetch.get("revision")
+    created = phases.parse_time(run.get("created_at"))
+    retained = created and now - created < timedelta(days=ARTIFACT_RETENTION_DAYS - 1)
+    if changed and retained and (fetch.get("revision") or outdated_groups):
+        return "fetch"
     if state == "parsed":
         if not has_stored:
             return "fetch"
-        version = fetch.get("version") or 0
         # Once per reader: a re-read that found the artifact gone keeps the
         # old rows, and asking again every hour would only spend the budget.
         checked_by = fetch.get("checked_version") or version
-        if version < PARSED_CURRENT_FROM and checked_by < PARSER_VERSION:
+        if (version < PARSED_CURRENT_FROM or outdated_groups) and checked_by < PARSER_VERSION:
             created = phases.parse_time(run.get("created_at"))
             if created and now - created < timedelta(days=ARTIFACT_RETENTION_DAYS - 1):
                 return "fetch"
@@ -1208,7 +1246,8 @@ def read_decision(run, fetch, has_stored, now, force=False):
         # switch of 2026-11-14 was exactly that). Only while the artifact
         # may still exist: past retention, re-reading cannot change the
         # answer.
-        if (fetch.get("version") or 0) < NO_DATA_CURRENT_FROM:
+        if ((version < NO_DATA_CURRENT_FROM or outdated_groups)
+                and (fetch.get("checked_version") or version) < PARSER_VERSION):
             created = phases.parse_time(run.get("created_at"))
             if created and now - created < timedelta(days=ARTIFACT_RETENTION_DAYS - 1):
                 return "fetch"
@@ -1238,9 +1277,12 @@ def record_fetches(conn, entries):
     with conn:
         conn.executemany(
             "INSERT OR REPLACE INTO run_fetches"
-            " (run_id, day, state, reason, version, checked_at, finished_at, checked_version)"
-            " VALUES (:run_id, :day, :state, :reason, :version, :checked_at, :finished_at, :checked_version)",
-            [{**entry, "checked_version": PARSER_VERSION} for entry in entries],
+            " (run_id, day, state, reason, version, checked_at, finished_at, checked_version,"
+            " revision, evidence_revision, evidence_at)"
+            " VALUES (:run_id, :day, :state, :reason, :version, :checked_at, :finished_at, :checked_version,"
+            " :revision, :evidence_revision, :evidence_at)",
+            [{"revision": "", "evidence_revision": "", "evidence_at": "", **entry,
+              "checked_version": PARSER_VERSION} for entry in entries],
         )
 
 
@@ -1376,7 +1418,7 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
         elif decision == "stored":
             run["cases"] = stored[run_id]
         else:
-            run["cases"] = []
+            run["cases"] = stored.get(run_id, [])
     wanted.sort(key=lambda run: read_priority(run, run["run_id"] in stored, now))
     read = 0
     left = 0
@@ -1391,8 +1433,11 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
             left = len(wanted) - index
             break
         fetcher = fetcher or ArtifactFetcher()
+        incomplete = False
         try:
             cases, reason = fetcher.fetch(run)
+        except ReportsMissing as error:
+            cases, reason, incomplete = None, str(error), True
         except GitHubRateLimited as error:
             stopped, left = str(error), len(wanted) - index
             break
@@ -1403,8 +1448,10 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
         entry = {
             "run_id": run_id, "day": run["day"], "reason": reason or "", "version": PARSER_VERSION,
             "checked_at": checked_at, "finished_at": run.get("finished_at") or "",
+            "revision": run.get("revision") or "",
         }
         if cases:
+            entry.update(evidence_revision=entry["revision"], evidence_at=checked_at)
             run["cases"] = cases
             parsed_now[run_id] = {**entry, "state": "parsed"}
             changed_days.add(run["day"])
@@ -1418,11 +1465,13 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
             # reader already looked, so it does not look again every hour.
             run["cases"] = stored[run_id]
             previous = fetches.get(run_id) or {}
-            no_data.append({**entry, "state": "parsed", "version": previous.get("version") or entry["version"]})
+            no_data.append({**entry, "state": "no_data" if incomplete else "parsed",
+                            "version": previous.get("version") or entry["version"],
+                            "evidence_revision": previous.get("evidence_revision") or "",
+                            "evidence_at": previous.get("evidence_at") or previous.get("checked_at") or ""})
             continue
         run["cases"] = []
-        # A run's own fact (no artifact where its trigger says, expired, no
-        # junit.xml): it does not change, so the run is not asked again.
+        # Missing reports use the upload grace period before their lookup is reused.
         no_data.append({**entry, "state": "no_data"})
     logger.info(
         "%d run(s): %d to read, %d read now, %d left for the next passes, %d reused from trends.db, %d skipped",

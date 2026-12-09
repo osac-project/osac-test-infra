@@ -212,7 +212,7 @@ class TestReadDecision:
         pull-request run until the reader learned the second place). Past
         artifact retention it stays skipped: re-reading cannot change the
         answer."""
-        older = self.fetch("no_data", version=trends.PARSER_VERSION - 1, checked=NOW - timedelta(hours=2),
+        older = self.fetch("no_data", version=trends.NO_DATA_CURRENT_FROM - 1, checked=NOW - timedelta(hours=2),
                            finished=NOW - timedelta(hours=6))
         assert trends.read_decision(self.run, older, False, NOW) == "fetch"
         old_run = {**self.run, "created_at": iso(NOW - timedelta(days=40))}
@@ -308,17 +308,16 @@ class TestHourlyPass:
         assert "rollup_passes" not in {row["name"] for row in query(
             wired, "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
-    def test_the_reads_stop_at_the_reserve_left_for_the_exporter(self, wired, exporter, github, monkeypatch):
+    def test_the_reads_stop_at_the_reserve_left_for_the_exporter(self, wired, exporter, github, monkeypatch, caplog):
         monkeypatch.setattr(wired, "GITHUB_RESERVE", 2500)
         exporter._upsert_job(run_row(created_at=recent_iso(days_ago=0)))
         exporter._upsert_job(run_row(run_id=SECOND_RUN_ID, created_at=recent_iso(days_ago=1)))
         github.add(LIST_PATH, FakeResponse(payload=artifact_payload("https://api.github.com").json(),
                                            headers={"X-RateLimit-Remaining": "2499"}))
-        assert wired.main(["--days", "7"]) == 0
+        assert wired.main(["--days", "7"]) == 1
         assert github.count(SECOND_LIST_PATH) == 0, "below the reserve, nothing more is asked"
-        [recorded] = query(wired, "SELECT summary, pending FROM rollup_passes WHERE job = 'trends'")
-        assert recorded["pending"] == 1
-        assert "2499 of the token's GitHub API calls are left this hour, below the 2500" in recorded["summary"]
+        assert "read none of the 2 run(s) it has to read" in caplog.text
+        assert "2499 of the token's GitHub API calls are left this hour, below the 2500" in caplog.text
 
     def test_a_pass_reads_at_most_its_bound(self, wired, exporter, github, monkeypatch):
         monkeypatch.setattr(wired, "MAX_READS_PER_PASS", 1)

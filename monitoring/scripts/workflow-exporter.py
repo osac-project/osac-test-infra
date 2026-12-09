@@ -1047,6 +1047,10 @@ class WorkflowExporter:
         "Prepare CaaS integration environment",
         "Run integration tests",
         "Run CaaS integration tests",
+        "Run service-only tests",
+        "Run networking-operator tests",
+        "Run BMaaS-disabled tests",
+        "Run compute-storage tests",
         "Test BMF NetBox Secret lookup",
     })
 
@@ -1230,7 +1234,8 @@ class WorkflowExporter:
         "" for any other job. A leg of the osac mono-repo's unit and integration
         matrix is a called job of the reusable tests.yml, and it carries its
         caller's job name as a prefix, so the last " / " part is the leg."""
-        return (job.get("name") or "").strip().rsplit(" / ", 1)[-1].lower()
+        kind = (job.get("name") or "").strip().rsplit(" / ", 1)[-1].lower().removeprefix("[test] ")
+        return re.sub(r"-group-[1-9][0-9]*$", "", kind)
 
     @staticmethod
     def _is_integration_leg_run(record):
@@ -2119,7 +2124,7 @@ class WorkflowExporter:
         except Exception:
             logger.exception("Failed to backfill PR data from legacy cache")
 
-    def _upsert_job(self, record):
+    def _upsert_job(self, record, conn=None):
         """Insert a job record, or overwrite it if a row with the same id
         already exists but with an older run_attempt, or with the same attempt
         and another, non-empty conclusion.
@@ -2138,7 +2143,11 @@ class WorkflowExporter:
 
         Returns True if a row was inserted or updated, False if an
         existing row was already as current (i.e. nothing changed).
+        A supplied connection lets callers publish the run and its suites together.
         """
+        if conn is None:
+            with self._db() as conn:
+                return self._upsert_job(record, conn)
         row = {c: record.get(c) for c in JOB_COLUMNS if c != "steps_json"}
         row["id"] = record.get("id")
         # A suite row carries its parent run's id in record["run_id"]; a
@@ -2150,25 +2159,24 @@ class WorkflowExporter:
         update_clause = ", ".join(
             f"{c} = excluded.{c}" for c in JOB_COLUMNS if c != "id"
         )
-        with self._db() as conn:
-            cur = conn.execute(
-                f"INSERT INTO jobs ({', '.join(JOB_COLUMNS)}) VALUES ({placeholders}) "
-                f"ON CONFLICT(id) DO UPDATE SET {update_clause} "
-                f"WHERE excluded.run_attempt > jobs.run_attempt "
-                f"OR (excluded.run_attempt = jobs.run_attempt AND COALESCE(excluded.conclusion, '') != '' "
-                f"AND COALESCE(excluded.conclusion, '') != COALESCE(jobs.conclusion, ''))",
-                row,
-            )
-            return cur.rowcount > 0
+        cur = conn.execute(
+            f"INSERT INTO jobs ({', '.join(JOB_COLUMNS)}) VALUES ({placeholders}) "
+            f"ON CONFLICT(id) DO UPDATE SET {update_clause} "
+            f"WHERE excluded.run_attempt > jobs.run_attempt "
+            f"OR (excluded.run_attempt = jobs.run_attempt AND COALESCE(excluded.conclusion, '') != '' "
+            f"AND COALESCE(excluded.conclusion, '') != COALESCE(jobs.conclusion, ''))",
+            row,
+        )
+        return cur.rowcount > 0
 
     def _upsert_job_and_suites(self, record, jobs):
-        """Upsert a run's row and, for a pull-request-flow run, the row of each
-        suite that produced a result. Returns whether the run's row was
-        inserted or updated."""
-        stored = self._upsert_job(record)
-        if stored:
-            for suite in self._suite_records(record, jobs):
-                self._upsert_job(suite)
+        """Atomically upsert a run and the suites that produced a result.
+        Returns whether the run's row was inserted or updated."""
+        with self._db() as conn:
+            stored = self._upsert_job(record, conn)
+            if stored:
+                for suite in self._suite_records(record, jobs):
+                    self._upsert_job(suite, conn)
         return stored
 
     def _backfill_job_run_ids_if_needed(self):
@@ -2381,9 +2389,9 @@ class WorkflowExporter:
                 record["failure_reason"] = None
                 record["failed_step"] = ""
             record["steps"] = self._extract_step_durations(jobs)
-            for suite in self._suite_records(record, jobs):
-                self._upsert_job(suite)
             with self._db() as conn:
+                for suite in self._suite_records(record, jobs):
+                    self._upsert_job(suite, conn)
                 if renamed:
                     conn.execute(
                         "UPDATE jobs SET workflow = ?, display_name = ?, category = ? WHERE id = ?",
@@ -4162,20 +4170,24 @@ class WorkflowExporter:
                     f["display"] for f in failed
                 )
 
-        if not self._upsert_job(record):
-            return False  # stored row's run_attempt was already current
+        stored_suites = []
+        with self._db() as conn:
+            if not self._upsert_job(record, conn):
+                return False  # stored row's run_attempt was already current
+            for suite in self._suite_records(record, jobs):
+                if self._upsert_job(suite, conn):
+                    stored_suites.append(suite)
 
         # Each suite that produced a result is one e2e test: its own row and its
         # own counts, under a workflow name of its own ("E2E vmaas (pull requests)").
-        for suite in self._suite_records(record, jobs):
-            if self._upsert_job(suite):
-                completed_runs.labels(
-                    org=ORG, repo=repo, workflow=suite["workflow"], conclusion=suite["conclusion"]
+        for suite in stored_suites:
+            completed_runs.labels(
+                org=ORG, repo=repo, workflow=suite["workflow"], conclusion=suite["conclusion"]
+            ).inc()
+            for f in suite["_failed"]:
+                failed_step_total.labels(
+                    org=ORG, workflow=suite["workflow"], step=f["step"]
                 ).inc()
-                for f in suite["_failed"]:
-                    failed_step_total.labels(
-                        org=ORG, workflow=suite["workflow"], step=f["step"]
-                    ).inc()
 
         completed_runs.labels(
             org=ORG, repo=repo, workflow=workflow_name, conclusion=conclusion

@@ -408,7 +408,9 @@ class TestWriteDay:
 def fetched(trends, trigger="pr", repo="osac", **fetcher):
     """One run as the pass hands it to the fetcher: a pull-request run keeps
     its artifact on the run, a scheduled one publishes it privately."""
-    return trends.ArtifactFetcher(token=TOKEN, **fetcher).fetch({"run_id": RUN_ID, "repo": repo, "trigger": trigger})
+    return trends.ArtifactFetcher(token=TOKEN, **fetcher).fetch(
+        {"run_id": RUN_ID, "repo": repo, "trigger": trigger,
+         "reports": trends.expected_reports([run_row()], RUN_ID)})
 
 
 PRIVATE_NAME_PATH = "/repos/osac-project/osac-ci-artifacts/actions/artifacts?name={name}&per_page=100"
@@ -473,7 +475,8 @@ class TestArtifactFetch:
         github.add(DOWNLOAD_PATH, FakeResponse(content=zip_bytes({"junit.xml": VALID_JUNIT})))
 
         cases, reason = trends.ArtifactFetcher(token=TOKEN).fetch(
-            {"run_id": RUN_ID, "repo": "osac", "trigger": "push", "suites": ["it-fulfillment"]})
+            {"run_id": RUN_ID, "repo": "osac", "trigger": "push", "suites": ["it-fulfillment"],
+             "reports": trends.expected_reports([run_row(workflow="IT fulfillment (Tests)")], RUN_ID)})
 
         assert reason is None
         assert len(cases) == 3
@@ -528,7 +531,8 @@ class TestArtifactFetch:
         github.add("/repos/osac-project/osac-ci-artifacts/actions/artifacts/77/zip",
                    FakeResponse(content=zip_bytes({"junit.xml": VALID_JUNIT})))
         fetcher = trends.ArtifactFetcher(token=TOKEN)
-        run = {"run_id": RUN_ID, "repo": "osac", "trigger": "scheduled", "suites": ["vmaas"]}
+        run = {"run_id": RUN_ID, "repo": "osac", "trigger": "scheduled", "suites": ["vmaas"],
+               "reports": trends.expected_reports([run_row()], RUN_ID)}
         cases, reason = fetcher.fetch(run)
         assert reason is None and len(cases) == 3
         assert [call for call in github.calls if "osac-ci-artifacts" in call and "name=" in call] == [

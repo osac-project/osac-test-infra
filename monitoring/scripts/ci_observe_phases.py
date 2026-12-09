@@ -190,6 +190,72 @@ def suite_label(suite: str) -> str:
     return SUITE_LABELS.get(suite, suite or "Unknown")
 
 
+def suite_job_name(row):
+    if row.get("_unit"):
+        return row["_unit"]
+    timeline = row.get("timeline") or load_timeline(row.get("timeline_json"))
+    if len(timeline) == 1:
+        return timeline[0].get("name") or row.get("workflow") or ""
+    return row.get("workflow") or ""
+
+
+def latest_suite_jobs(rows):
+    """Each physical job's latest attempt, retaining distinct repetitions."""
+    latest = {}
+    for row in rows:
+        suite = suite_key(row.get("workflow"))
+        key = (str(row.get("run_id") or row.get("id")), suite, suite_job_name(row))
+        held = latest.get(key)
+        if held is None or (row.get("run_attempt") or row.get("attempt") or 1, row.get("updated_at") or "") > (
+                held.get("run_attempt") or held.get("attempt") or 1, held.get("updated_at") or ""):
+            latest[key] = row
+    return list(latest.values())
+
+
+def combined_conclusion(conclusions):
+    conclusions = set(conclusions)
+    if "" in conclusions:
+        return ""
+    if conclusions & FAILED_CONCLUSIONS:
+        return "failure"
+    if "cancelled" in conclusions:
+        return "cancelled"
+    return "success"
+
+
+def combine_suite_jobs(rows, *, repetitions=False):
+    """Combine selected jobs per suite, optionally keeping logical repetitions apart."""
+    groups = {}
+    for row in latest_suite_jobs(rows):
+        suite = suite_key(row.get("workflow"))
+        if not suite:
+            continue
+        name = suite_job_name(row) if repetitions else ""
+        if suite == "it-fulfillment":
+            name = re.sub(r"-group-[1-9][0-9]*$", "", name)
+        elif suite == "it-bmf":
+            name = re.sub(r"(?:Metal3|NetBox) / (?=it-bare-metal-fulfillment-operator$)", "", name)
+        groups.setdefault((str(row.get("run_id") or row.get("id")), suite, name), []).append(row)
+    combined = []
+    for (_, _, name), jobs in groups.items():
+        row = dict(max(jobs, key=lambda job: job.get("run_attempt") or 1))
+        row["_jobs"] = jobs
+        row["_unit"] = name
+        if len(jobs) > 1:
+            row["conclusion"] = combined_conclusion(job.get("conclusion") or "" for job in jobs)
+            row["created_at"] = min(job.get("created_at") or "" for job in jobs)
+            row["updated_at"] = max(job.get("updated_at") or "" for job in jobs)
+            row["failed_step"] = "; ".join(job["failed_step"] for job in jobs if job.get("failed_step"))
+            row["timeline_json"] = json.dumps([
+                job for member in jobs for job in (member.get("timeline") or load_timeline(member.get("timeline_json")))
+            ])
+            row["steps_json"] = json.dumps([
+                step for member in jobs for step in json.loads(member.get("steps_json") or "[]")
+            ])
+        combined.append(row)
+    return combined
+
+
 # -- triggers -----------------------------------------------------------------
 
 TRIGGERS = ("pr", "merge_queue", "scheduled", "manual", "push", "flake", "other")
@@ -397,6 +463,7 @@ _STEP_PHASE = {
     "set up python": "prepare",
     "install kind": "prepare",
     "install ginkgo": "prepare",
+    "select fulfillment test group": "prepare",
     # The BMaaS full-install workflow's NetBox inventory backend (PR #628).
     "install uv": "prepare",
     # The test cluster and its virtual hosts.
@@ -417,6 +484,7 @@ _STEP_PHASE = {
     "extract osac cli from published image (fallback)": "build",
     "extract osac cli": "build",
     "build test image": "build",
+    "prepare fulfillment integration tests": "build",
     # Install OSAC and what it needs.
     "install infrastructure operators": "install",
     "install osac": "install",
