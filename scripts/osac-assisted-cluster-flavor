@@ -716,7 +716,15 @@ registered_nodes = f'''        _in_parallel(nodes, rewrite_node)
         env.run(f"{{clone_oc}} label node {{short_nodes}} node.openshift.io/remote-worker-")
         env.run(f"{{clone_oc}} adm uncordon {{short_nodes}}")
         for node in nodes:
-            env.run(f"{{clone_oc}} delete node {prefix}-{{node['role']}} --ignore-not-found", check=False)
+            stale = f"{prefix}-{{node['role']}}"
+            for attempt in range(60):
+                present = env.run(f"{{clone_oc}} get node {{shlex.quote(stale)}} -o name", check=False)
+                if present.returncode != 0:
+                    break
+                env.run(f"{{clone_oc}} delete node {{shlex.quote(stale)}} --ignore-not-found", check=False)
+                time.sleep(5)
+            else:
+                sys.exit(f"Source node {{stale}} is still present after the rewrite. Log: {{work}}/clone.log")
         _clone_log(work, "publish clone node IPs after short-name kubelet registration")'''
 old_registered_nodes = registered_nodes.replace(
     '''            _vm(node["ip"], textwrap.dedent(f"""\\
