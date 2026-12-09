@@ -184,10 +184,22 @@ capture_attempt_sysctl_file() {
         return 1
     fi
     attempt_sysctl_file_existed=1
-    attempt_sysctl_file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"
-    attempt_sysctl_file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"
-    attempt_sysctl_file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"
-    attempt_sysctl_file_backup="$(mktemp)"
+    if ! attempt_sysctl_file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"; then
+        echo "ERROR: could not read ${SYSCTL_FILE} permissions for this preparation attempt." >&2
+        return 1
+    fi
+    if ! attempt_sysctl_file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"; then
+        echo "ERROR: could not read ${SYSCTL_FILE} owner for this preparation attempt." >&2
+        return 1
+    fi
+    if ! attempt_sysctl_file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"; then
+        echo "ERROR: could not read ${SYSCTL_FILE} group for this preparation attempt." >&2
+        return 1
+    fi
+    if ! attempt_sysctl_file_backup="$(mktemp)"; then
+        echo "ERROR: could not create a temporary backup for ${SYSCTL_FILE}." >&2
+        return 1
+    fi
     if ! sudo cat "$SYSCTL_FILE" | tee "$attempt_sysctl_file_backup" >/dev/null; then
         rm -f "$attempt_sysctl_file_backup"
         attempt_sysctl_file_backup=""
