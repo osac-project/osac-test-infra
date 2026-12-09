@@ -718,8 +718,14 @@ registered_nodes = f'''        _in_parallel(nodes, rewrite_node)
         for node in nodes:
             stale = f"{prefix}-{{node['role']}}"
             for attempt in range(60):
-                present = env.run(f"{{clone_oc}} get node {{shlex.quote(stale)}} -o name", check=False)
+                # Absence is confirmed only by a successful get printing nothing;
+                # any other failure (API error, transport timeout) retries and
+                # fails hard after the limit instead of treating it as absence.
+                present = env.run(f"{{clone_oc}} get node {{shlex.quote(stale)}} -o name --ignore-not-found", check=False)
                 if present.returncode != 0:
+                    time.sleep(5)
+                    continue
+                if not (present.stdout or "").strip():
                     break
                 env.run(f"{{clone_oc}} delete node {{shlex.quote(stale)}} --ignore-not-found", check=False)
                 time.sleep(5)
