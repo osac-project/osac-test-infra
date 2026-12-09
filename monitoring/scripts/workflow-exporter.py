@@ -45,6 +45,7 @@ from ci_observe_capture_view import CIObserveCaptureView
 from ci_observe_insights import CIObserveInsights
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
 from ci_observe_runs import CIObserveRuns
+import github_credentials
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -1571,11 +1572,23 @@ class WorkflowExporter:
             return "automation"
         return category
 
-    def __init__(self):
-        self.headers = {
-            "Authorization": f"token {TOKEN}",
+    @property
+    def headers(self):
+        """Built for each request: an app token expires within the hour.
+        Headers assigned explicitly are used as they are."""
+        if self._headers is not None:
+            return self._headers
+        return {
+            "Authorization": f"token {self._github_token()}",
             "Accept": "application/vnd.github.v3+json",
         }
+
+    @headers.setter
+    def headers(self, value):
+        self._headers = value
+
+    def __init__(self):
+        self._headers = None
         self._repos_cache = []
         self._repos_cache_ts = 0
         self._active_repos = None
@@ -2207,7 +2220,7 @@ class WorkflowExporter:
         is not fetched again. Returns the number of rows updated.
         """
         limit = TIMELINE_BACKFILL_PER_CYCLE if limit is None else limit
-        if not TOKEN or limit <= 0:
+        if not self._github_token() or limit <= 0:
             return 0
         if (self._rate_limit_remaining is not None
                 and self._rate_limit_remaining < TIMELINE_BACKFILL_MIN_RATE_LIMIT):
@@ -2305,7 +2318,7 @@ class WorkflowExporter:
         the number of runs examined.
         """
         limit = INTEGRATION_LEG_BACKFILL_PER_CYCLE if limit is None else limit
-        if not TOKEN or limit <= 0:
+        if not self._github_token() or limit <= 0:
             return 0
         if (self._rate_limit_remaining is not None
                 and self._rate_limit_remaining < INTEGRATION_LEG_BACKFILL_MIN_RATE_LIMIT):
@@ -2861,7 +2874,7 @@ class WorkflowExporter:
         error can't get permanently misrecorded as "no approval" -- they
         naturally retry on the next startup or poll cycle instead.
         """
-        if not TOKEN:
+        if not self._github_token():
             return
         with self._db() as conn:
             rows = conn.execute(
@@ -5694,11 +5707,10 @@ class WorkflowExporter:
     NATIVE_FAILURE_CACHE_TTL_SECONDS = CIObserveRunEvidence.NATIVE_FAILURE_CACHE_TTL_SECONDS
 
     def _github_token(self):
-        """The GitHub token as of right now. TOKEN is a module-level global
-        the tests patch after constructing the exporter, so the run-evidence
-        module reads it through this method instead of keeping a copy (a
-        value captured at construction, like self.headers, would go stale)."""
-        return TOKEN
+        """The GitHub token as of right now: the monitoring app's, or else
+        TOKEN, a module-level global the tests patch after constructing the
+        exporter. Callers ask each time instead of keeping a copy."""
+        return github_credentials.token(TOKEN)
 
     @staticmethod
     def _parse_capture_id(capture_id):
@@ -6971,8 +6983,8 @@ class ExporterHandler(BaseHTTPRequestHandler):
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    if not TOKEN:
-        logger.error("PRIVATE_GITHUB_TOKEN environment variable is required")
+    if not github_credentials.token(TOKEN):
+        logger.error("no GitHub credential: configure the monitoring app or set PRIVATE_GITHUB_TOKEN")
         sys.exit(1)
 
     exporter = WorkflowExporter()

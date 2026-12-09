@@ -99,7 +99,7 @@
                     if bmf_operator_image | default('') | length > 0 else {}), recursive=true)
          | combine({'aap': {'configAsCode': {
                'projectGitUri': aap_project_git_uri | default(osac_repo, true),
-               'projectGitBranch': aap_project_git_branch | default(osac_branch, true)}}}, recursive=true)
+               'projectGitBranch': aap_project_git_branch | default(osac_ref | default(osac_branch), true)}}}, recursive=true)
       }}
   no_log: true
 

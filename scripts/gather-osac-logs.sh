@@ -706,6 +706,21 @@ if [[ -n "${AAP_ROUTE}" && -n "${AAP_ADMIN_PW}" ]]; then
         curl "${AAP_AUTH[@]}" \
             "https://${AAP_ROUTE}/api/controller/v2/project_updates/${pu_id}/stdout/?format=txt" \
             > "$MGMT_CLUSTER_DIR/aap-jobs/project-update-${pu_id}-${status}.txt" 2>&1 &
+        # A failed update blocks every job launch until the next one succeeds ("Missing a
+        # revision to run due to failed project update"). Its stdout can end cleanly and the
+        # list omits result_traceback, which only the detail record carries.
+        if [[ "${status}" == "error" || "${status}" == "failed" ]]; then
+            (
+                tb_file="$MGMT_CLUSTER_DIR/aap-jobs/project-update-${pu_id}-${status}-traceback.json"
+                if detail=$(curl -f "${AAP_AUTH[@]}" "https://${AAP_ROUTE}/api/controller/v2/project_updates/${pu_id}/" 2>&1) \
+                    && jq -e --argjson id "${pu_id}" '.id == $id' <<<"${detail}" &>/dev/null; then
+                    jq '{id, status, launch_type, created, finished, execution_node, job_explanation, result_traceback}' \
+                        <<<"${detail}" > "${tb_file}"
+                else
+                    echo "Fetching project update ${pu_id} detail failed: $(head -c 500 <<<"${detail}")" > "${tb_file%.json}.error.txt"
+                fi
+            ) &
+        fi
     done
     wait
     fi

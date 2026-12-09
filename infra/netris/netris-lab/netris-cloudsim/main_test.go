@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,7 +66,7 @@ func TestSoftgateCloudInitDownloadsInstallerBeforeRunningIt(t *testing.T) {
 	if download < 0 || run < 0 || run < download {
 		t.Fatal("softgate cloud-init must download the installer to a file, then run it")
 	}
-	if !strings.Contains(cloudInit[download-400:download], "curl -fsSL --retry 5") {
+	if !strings.Contains(cloudInit[download-400:download], "curl -fsSL --retry 12") {
 		t.Fatal("the installer download must fail on HTTP errors and retry")
 	}
 	if !strings.Contains(cloudInit, `echo "netris-download: FAILED https://get.netris.io" >&2`) {
@@ -368,27 +369,70 @@ func TestUbuntuCloudInitsMakeAptRetryAndTimeOut(t *testing.T) {
 	for name, cloudInit := range ubuntuCloudInits(t, "") {
 		apt := aptSection(t, name, cloudInit)
 		conf, _ := apt["conf"].(string)
-		for _, want := range []string{`Acquire::Retries "5";`, `Acquire::http::Timeout "30";`, `Acquire::https::Timeout "30";`} {
+		for _, want := range []string{`Acquire::Retries "1";`, `Acquire::http::Timeout "30";`, `Acquire::https::Timeout "30";`} {
 			if !strings.Contains(conf, want) {
 				t.Errorf("%s: apt conf must contain %s, got:\n%s", name, want, conf)
 			}
 		}
-		if _, ok := apt["primary"]; ok {
-			t.Errorf("%s: without apt_mirror the image's mirrors must be kept", name)
-		}
 	}
 }
 
-func TestUbuntuCloudInitsUseTheConfiguredMirror(t *testing.T) {
-	for name, cloudInit := range ubuntuCloudInits(t, testAptMirror) {
-		apt := aptSection(t, name, cloudInit)
-		for _, pocket := range []string{"primary", "security"} {
-			entries, _ := apt[pocket].([]interface{})
-			if len(entries) != 1 {
-				t.Fatalf("%s: apt %s must have one entry, got %v", name, pocket, apt[pocket])
-			}
-			if uri := entries[0].(map[string]interface{})["uri"]; uri != testAptMirror {
-				t.Errorf("%s: apt %s uri = %v, want %s", name, pocket, uri, testAptMirror)
+// writtenFiles returns the content of every write_files entry, by path.
+func writtenFiles(t *testing.T, name, cloudInit string) map[string]string {
+	t.Helper()
+	var doc struct {
+		WriteFiles []struct {
+			Path    string `yaml:"path"`
+			Content string `yaml:"content"`
+		} `yaml:"write_files"`
+	}
+	if err := yaml.Unmarshal([]byte(cloudInit), &doc); err != nil {
+		t.Fatalf("%s: rendered cloud-init is not valid YAML: %v", name, err)
+	}
+	files := map[string]string{}
+	for _, f := range doc.WriteFiles {
+		files[f.Path] = f.Content
+	}
+	return files
+}
+
+// publicMirrors are the full Ubuntu mirrors tried after the configured and the
+// Ubuntu mirror; each carries both the main archive and the security pocket.
+const publicMirrors = "http://mirrors.edge.kernel.org/ubuntu\tpriority:3\n" +
+	"http://ubuntu.mirror.constant.com\tpriority:3\n" +
+	"http://mirrors.mit.edu/ubuntu\tpriority:3\n" +
+	"http://mirrors.ocf.berkeley.edu/ubuntu\tpriority:3\n" +
+	"http://mirror.us.leaseweb.net/ubuntu\tpriority:3\n"
+
+// apt reads each pocket through a mirror list: the configured mirror first, then
+// the Ubuntu mirror, then public mirrors, so a file one mirror fails to serve
+// (some EC2 mirror hosts stopped answering) is fetched from the next.
+// apt-transport-mirror(1): metadata follows the URI after a tab, and the lowest
+// priority is tried first.
+func TestUbuntuCloudInitsFallBackThroughTheMirrorLists(t *testing.T) {
+	for mirror, first := range map[string]string{
+		testAptMirror: testAptMirror + "\tpriority:1\n",
+		"":            "",
+	} {
+		for name, cloudInit := range ubuntuCloudInits(t, mirror) {
+			apt := aptSection(t, name, cloudInit)
+			files := writtenFiles(t, name, cloudInit)
+			for pocket, ubuntu := range map[string]string{
+				"primary":  "http://archive.ubuntu.com/ubuntu",
+				"security": "http://security.ubuntu.com/ubuntu",
+			} {
+				list := "/etc/apt/osac-mirrors/" + pocket + ".list"
+				entries, _ := apt[pocket].([]interface{})
+				if len(entries) != 1 {
+					t.Fatalf("%s (mirror %q): apt %s must have one entry, got %v", name, mirror, pocket, apt[pocket])
+				}
+				if uri := entries[0].(map[string]interface{})["uri"]; uri != "mirror+file:"+list {
+					t.Errorf("%s (mirror %q): apt %s uri = %v, want mirror+file:%s", name, mirror, pocket, uri, list)
+				}
+				want := first + ubuntu + "\tpriority:2\n" + publicMirrors
+				if got := files[list]; got != want {
+					t.Errorf("%s (mirror %q): %s = %q, want %q", name, mirror, list, got, want)
+				}
 			}
 		}
 	}
@@ -478,5 +522,61 @@ func TestServerWaitsForTheNetrisRepositoryAndRetriesNetrisHnp(t *testing.T) {
 	install := strings.Index(script, "apt-get update && apt-get install -y netris-hnp && break")
 	if wait < 0 || install < wait {
 		t.Fatalf("the server must wait for repo.netris.ai before installing netris-hnp, and retry it (wait=%d install=%d)", wait, install)
+	}
+}
+
+// runSoftgateInstall runs the rendered installer block of the softgate runcmd with a
+// stub installer that exits with the given codes in turn, and returns the block's exit
+// code and output.
+func runSoftgateInstall(t *testing.T, exits ...int) (int, string) {
+	t.Helper()
+	cloudInit := prepareCloudInitSG(sgCloudInitArgs(), false)
+	start := strings.Index(cloudInit, "    rc=1\n    for attempt in 1 2 3; do")
+	failed := `echo "netris-install: FAILED after 3 attempts" >&2`
+	end := strings.Index(cloudInit, failed)
+	if start < 0 || end < 0 {
+		t.Fatal("softgate cloud-init must retry the Netris installer and log a final failure")
+	}
+	// Run the template's own failure branch, including its exit, up to the closing fi.
+	fi := strings.Index(cloudInit[end:], "\n    fi\n")
+	if fi < 0 {
+		t.Fatal("softgate installer failure branch must end with fi")
+	}
+	block := cloudInit[start:end+fi+len("\n    fi\n")] + "    echo installed\n"
+	root := t.TempDir()
+	counter := filepath.Join(root, "count")
+	codes := make([]string, len(exits))
+	for i, c := range exits {
+		codes[i] = fmt.Sprint(c)
+	}
+	stub := "n=$(cat " + counter + " 2>/dev/null || echo 0); n=$((n+1)); echo $n > " + counter +
+		"\nset -- " + strings.Join(codes, " ") + "\nshift $((n-1)); exit ${1:-0}\n"
+	script := strings.NewReplacer("/etc/resolv.conf", filepath.Join(root, "resolv.conf"),
+		"sh /root/netris-install.sh", "sh "+filepath.Join(root, "install.sh"),
+		"sleep 30", "true").Replace(block)
+	if err := os.WriteFile(filepath.Join(root, "install.sh"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(out)
+}
+
+func TestSoftgateRetriesTheNetrisInstaller(t *testing.T) {
+	code, out := runSoftgateInstall(t, 56, 0)
+	if code != 0 || !strings.Contains(out, "installed") || !strings.Contains(out, "attempt 2") {
+		t.Fatalf("a failed installer run must be retried, exit %d, output:\n%s", code, out)
+	}
+	code, out = runSoftgateInstall(t, 56, 56, 56)
+	if code == 0 || strings.Contains(out, "installed") || !strings.Contains(out, "FAILED after 3 attempts") {
+		t.Fatalf("three failed installer runs must fail cloud-init, exit %d, output:\n%s", code, out)
 	}
 }

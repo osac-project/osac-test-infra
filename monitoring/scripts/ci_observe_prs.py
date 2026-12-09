@@ -96,6 +96,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+import github_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -1447,10 +1448,17 @@ class StandaloneAPI:
     counter."""
 
     def __init__(self):
-        token = os.getenv("PRIVATE_GITHUB_TOKEN")
-        if not token:
-            raise SystemExit("PRIVATE_GITHUB_TOKEN is required to backfill pull requests")
-        self.headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
+        if not self._token():
+            raise SystemExit("a GitHub credential is required to backfill pull requests")
+
+    @staticmethod
+    def _token():
+        return github_credentials.token(os.getenv("PRIVATE_GITHUB_TOKEN"))
+
+    @property
+    def headers(self):
+        """Built for each request: a backfill can outlive an app token."""
+        return {"Authorization": f"token {self._token()}", "Accept": "application/vnd.github.v3+json"}
 
     def _get(self, url):
         return requests.get(url, headers=self.headers, timeout=15)

@@ -492,9 +492,6 @@ echo "Role 'osac-e2e' created (bound to osac-project org + e2e-test environment,
 # The monitoring stack runs as its own "monitoring" user on osac-ci-1, with its
 # own runner and its own role, so that e2e jobs cannot read these.
 vault policy write osac-monitoring - <<'POLICY'
-path "secret/data/osac/monitoring/github-token" {
-  capabilities = ["read"]
-}
 path "secret/data/osac/monitoring/slack-webhook-url" {
   capabilities = ["read"]
 }

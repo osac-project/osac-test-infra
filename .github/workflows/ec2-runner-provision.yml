@@ -66,7 +66,9 @@ on:
 jobs:
   provision:
     runs-on: ${{ inputs.orchestrator-runner-label }}
-    timeout-minutes: 45
+    # provision.sh can wait up to an hour for vCPU quota and 10 minutes for
+    # capacity before the instance boots.
+    timeout-minutes: 120
     permissions:
       contents: read
     env:

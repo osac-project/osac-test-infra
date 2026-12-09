@@ -5,7 +5,8 @@
 # Polls GitHub API for org-level runner inventory and online/offline/busy status.
 # Complements the per-runner exporter with org-wide visibility.
 #
-# Requires PRIVATE_GITHUB_TOKEN (set in ~/.monitoring-server/.env).
+# Reads GitHub with the monitoring app (a drop-in monitoring-setup.sh writes),
+# or without it with PRIVATE_GITHUB_TOKEN from ~/.monitoring-server/.env.
 # Source: https://github.com/tchelovilar/github-org-runner-exporter
 
 [Unit]
@@ -21,13 +22,13 @@ ContainerName=org-runner-exporter
 # Exporter listens on port 8000 inside the container; map to 9102 on host
 PublishPort=127.0.0.1:9102:8000
 
-# Token loaded from environment file created by monitoring-setup.sh.
-# Must contain: PRIVATE_GITHUB_TOKEN=ghp_xxx
+# Environment file created by monitoring-setup.sh. Without the app it must
+# contain PRIVATE_GITHUB_TOKEN.
 EnvironmentFile=%h/.monitoring-server/.env
 
 Environment=OWNER=osac-project
 # Tool defaults to 20s if unset -- far more aggressive than this dashboard
-# data needs, and it shares PRIVATE_GITHUB_TOKEN's rate-limit budget with
+# data needs, and it shares its credential's rate-limit budget with
 # workflow-exporter (90s interval). 60s matches that same order of magnitude.
 Environment=REFRESH_INTERVAL=60
 

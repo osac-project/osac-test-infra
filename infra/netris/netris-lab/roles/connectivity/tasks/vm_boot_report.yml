@@ -27,6 +27,14 @@
         /var/log/cloud-init-output.log 2>/dev/null | tail -20
     echo '-- cloud-init-output.log (last 15 lines)'
     tail -n 15 /var/log/cloud-init-output.log 2>/dev/null
+    # Timing: a slow first boot was only visible as a timeout. apt and dpkg logs carry
+    # timestamps; PSI shows whether the VM was starved of CPU or I/O.
+    echo "-- timing (now $(date -u +%H:%M:%S), up $(cut -d' ' -f1 /proc/uptime)s)"
+    grep -h -E '^(Start-Date|End-Date):' /var/log/apt/history.log 2>/dev/null | tail -8
+    echo "dpkg first: $(head -n 1 /var/log/dpkg.log 2>/dev/null | cut -c1-19) last: $(tail -n 1 /var/log/dpkg.log 2>/dev/null | cut -c1-19)"
+    echo "loadavg: $(cat /proc/loadavg 2>/dev/null)"
+    for psi in cpu io memory; do echo "psi $psi: $(head -n 1 /proc/pressure/$psi 2>/dev/null)"; done
+    ps -eo etimes,stat,comm --sort=-etimes 2>/dev/null | grep -E 'apt|dpkg|netris|cloud-init|update-initramfs' | head -8
     {% for unit in vm_boot_report_units | default([]) %}
     echo "-- {{ unit }}: $(systemctl is-active {{ unit }} 2>&1)"
     journalctl -u {{ unit }} -b --no-pager -n 10 2>&1
@@ -39,8 +47,13 @@
     echo "===== {{ host.name }} ({{ ip }})"
     timeout 60 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@{{ ip }} "${remote}" 2>&1 \
-        || echo "vm-boot-report: could not read {{ host.name }} ({{ ip }}), exit $?"
+        || { echo "vm-boot-report: could not read {{ host.name }} ({{ ip }}), exit $?"
+             # Unreachable over SSH: say whether the domain runs and whether its guest
+             # agent answers (alive without sshd vs. hung or rebooting).
+             echo "domstate: $(timeout 10 virsh domstate --reason {{ host.name }} 2>&1)"
+             echo "guest-agent: $(timeout 15 virsh qemu-agent-command {{ host.name }} '{"execute":"guest-ping"}' --timeout 5 2>&1)"; }
     {% endfor %}
+    echo "===== lab host: loadavg $(cat /proc/loadavg), $(head -n 1 /proc/pressure/cpu 2>/dev/null), io $(head -n 1 /proc/pressure/io 2>/dev/null)"
     } | sed -E \
         -e 's#(://)[^/@ ]+@#\1<masked>@#g' \
         -e 's/(--auth[= ]+)("([^"\\]|\\.)*"|\x27([^\x27\\]|\\.)*\x27)/\1<masked>/g' \

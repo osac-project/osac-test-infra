@@ -546,3 +546,26 @@ def test_failures_only_reads_newest_first_like_a_full_pass(world):
     world.run(3, "603", "success", ended_hours_ago=2)
     logs.main(["--days", "30", "--failures-only"])
     assert [run_id for run_id, _ in world.looked_up] == ["602", "601"]
+
+
+def test_each_listing_and_download_asks_for_the_token_again(world, monkeypatch):
+    """A pass can outlive an app token."""
+    issued = iter(f"t{number}" for number in range(1, 20))
+    monkeypatch.setattr(logs.github_credentials, "token", lambda fallback=None: next(issued))
+    sent = []
+
+    def list_bundle(run, headers, budget=None):
+        sent.append(headers["Authorization"])
+        return {"suite": run["suite"], "artifact": {"aap-jobs/install.log": INSTALL_LOG}, "label": "", "private": True}
+
+    def download_bundle(artifact, headers, budget=None):
+        sent.append(headers["Authorization"])
+        return bundle(artifact), ""
+
+    monkeypatch.setattr(logs, "list_bundle", list_bundle)
+    monkeypatch.setattr(logs, "download_bundle", download_bundle)
+    world.run(1, "501", "failure")
+    world.run(2, "502", "success")
+    assert logs.main(["--days", "30"]) == 0
+    assert len(sent) == 4
+    assert len(set(sent)) == 4, sent

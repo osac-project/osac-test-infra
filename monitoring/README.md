@@ -148,10 +148,11 @@ units, and starts every central service. Two things need manual, one-time
 setup afterwards (the script prints warnings and exits successfully without
 them — it doesn't block on them):
 
-1. **GitHub token** for `org-runner-exporter` and `workflow-exporter`: edit
-   `~/.monitoring-server/.env`, set `PRIVATE_GITHUB_TOKEN` to a PAT with
-   `admin:org` scope. (The automated CI deploy sources this from Vault
-   instead — see below.) The Pull requests page also reads each pull
+1. **GitHub credential** for `org-runner-exporter` and `workflow-exporter`:
+   the [monitoring GitHub app](#the-monitoring-github-app), which the automated
+   CI deploy requires. A manual setup may instead edit
+   `~/.monitoring-server/.env` and set `PRIVATE_GITHUB_TOKEN` to a PAT with
+   `admin:org` scope. The Pull requests page also reads each pull
    request's code-owner teams, so the token must be able to read the
    organization's teams: `admin:org` or `read:org` on a classic token, the
    organization permission **Members: Read-only** on a fine-grained one.
@@ -272,7 +273,7 @@ full incident writeups and fixes.
 **Vault secrets** (KV v2, paths shown in raw `secret/data/...` form as used
 by the ACL policy below and by `vault-action` in the workflow — note that
 the `vault kv` CLI subcommand omits the `data/` segment itself, e.g.
-`vault kv get secret/osac/monitoring/github-token`). They are read through
+`vault kv get secret/osac/monitoring/slack-webhook-url`). They are read through
 the `osac-monitoring` AppRole, which only the `monitoring` user on
 `osac-ci-1` holds. The central stack and the `monitoring-central` runner run
 as that user; the runner is in the `monitoring-central` runner group, which
@@ -280,13 +281,12 @@ admits only the monitoring workflows on `main`):
 
 | Path | Field(s) | Used for |
 |---|---|---|
-| `secret/data/osac/monitoring/github-token` | `token` | `PRIVATE_GITHUB_TOKEN` (org-runner-exporter, workflow-exporter) |
 | `secret/data/osac/monitoring/slack-webhook-url` | `url` | Alertmanager's Slack webhook |
 | `secret/data/osac/monitoring/grafana-oauth` | `client_id`, `client_secret`, `root_url`, `admin_password` | Grafana GitHub OAuth + root URL + admin password |
 
 Each path is granted individually in the `osac-monitoring` policy
 (`vault/scripts/vault-setup.sh`). The `osac-e2e` role, which every runner job
-holds, reads none of the three above; of the monitoring secrets it has only
+holds, reads neither of the two above; of the monitoring secrets it has only
 `slack-bot`, for e2e failure alerts.
 
 ### The ci-observe live OTLP ingest (Caddy vhost + HAProxy route)
@@ -421,6 +421,24 @@ cd monitoring/tests
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/pytest
 ```
+
+### The monitoring GitHub app
+
+The collectors can read GitHub with a read-only app instead of a personal
+token. Its permissions are Actions, Issues, Pull requests and Metadata
+(read) on repositories and Self-hosted runners and Members (read) on the
+organization. Without Members, GitHub hides every team from the Pull requests
+page and reports no error. The app must be installed on `osac`,
+`osac-test-infra` and the private artifacts repository `osac-ci-artifacts`.
+
+On the central machine, as the `monitoring` user, put the app id in
+`~/.monitoring-server/secrets/github-app-id` and its private key in
+`~/.monitoring-server/secrets/github-app.pem` (both mode 600). The next
+monitoring deploy gives the exporters the app through Quadlet drop-ins.
+`ci-observe-sync.yml` takes its token from the same app. After a successful
+update, the CI deploy removes `PRIVATE_GITHUB_TOKEN` from
+`~/.monitoring-server/.env` once the app is configured and GitHub gives it a
+token; otherwise it fails and keeps the token.
 
 ### The ci-observe MCP server
 

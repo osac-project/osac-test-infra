@@ -15,7 +15,14 @@
 # the same subnet; if every type is out of capacity it waits
 # CAPACITY_RETRY_WAIT_SECONDS and tries the whole list again, up to
 # CAPACITY_RETRY_ROUNDS rounds -- AWS's own first advice for this error is to
-# wait a few minutes and retry. Any other RunInstances error fails at once.
+# wait a few minutes and retry.
+#
+# The account also has a vCPU quota per region, shared by every metal type
+# and every concurrent run. When a launch would go over it (VcpuLimitExceeded
+# or InstanceLimitExceeded) this waits QUOTA_RETRY_WAIT_SECONDS and tries
+# again, for up to QUOTA_WAIT_SECONDS in all: the quota frees up as other
+# runs finish. It does not try the fallback types then, because they share
+# the quota and are bigger. Any other RunInstances error fails at once.
 # This needs no IAM permission beyond RunInstances and no subnet in another
 # AZ. Launching across AZs (EC2 Fleet over one subnet per AZ) is the next step
 # if capacity errors persist, at the cost of AWS-side setup.
@@ -69,9 +76,12 @@
 #                        sized for). Set it to "" to try INSTANCE_TYPE only.
 #                        A type equal to INSTANCE_TYPE is skipped.
 #   CAPACITY_RETRY_ROUNDS  rounds over the whole type list (default 3)
-#   CAPACITY_RETRY_WAIT_SECONDS  wait between rounds (default 300; the
-#                        provision job's 45-minute timeout leaves room for
-#                        the default 10 minutes of waiting plus a normal boot)
+#   CAPACITY_RETRY_WAIT_SECONDS  wait between rounds (default 300)
+#   QUOTA_WAIT_SECONDS   longest total wait for vCPU quota (default 3600).
+#                        The provision job's 120-minute timeout leaves room
+#                        for this, the default 10 minutes of capacity waits
+#                        and a normal boot.
+#   QUOTA_RETRY_WAIT_SECONDS  wait between quota retries (default 60)
 #   ROOT_VOLUME_SIZE_GB  root EBS volume size in GB (default 500). The CaaS/
 #                        Netris flow alone needs a one-time ~60GB OCP
 #                        snapshot download (infra/netris/README.md) plus a
@@ -114,7 +124,9 @@ SSH_TIMEOUT_SECONDS="${SSH_TIMEOUT_SECONDS:-600}"
 FALLBACK_INSTANCE_TYPES="${FALLBACK_INSTANCE_TYPES-c5.metal c6i.metal m5.metal}"
 CAPACITY_RETRY_ROUNDS="${CAPACITY_RETRY_ROUNDS:-3}"
 CAPACITY_RETRY_WAIT_SECONDS="${CAPACITY_RETRY_WAIT_SECONDS:-300}"
-for var in CAPACITY_RETRY_ROUNDS CAPACITY_RETRY_WAIT_SECONDS; do
+QUOTA_WAIT_SECONDS="${QUOTA_WAIT_SECONDS:-3600}"
+QUOTA_RETRY_WAIT_SECONDS="${QUOTA_RETRY_WAIT_SECONDS:-60}"
+for var in CAPACITY_RETRY_ROUNDS CAPACITY_RETRY_WAIT_SECONDS QUOTA_WAIT_SECONDS QUOTA_RETRY_WAIT_SECONDS; do
     if [[ ! "${!var}" =~ ^[0-9]+$ ]] || { [ "$var" = CAPACITY_RETRY_ROUNDS ] && [ "${!var}" -lt 1 ]; }; then
         echo -e "${RED}${BOLD}ERROR: ${var} '${!var}' is not a valid count.${RESET}" >&2
         exit 1
@@ -199,7 +211,8 @@ if [ -z "$ROOT_DEVICE_NAME" ] || [ "$ROOT_DEVICE_NAME" = "None" ]; then
 fi
 
 # Returns 0 on launch, 2 when the type has no capacity in (or isn't offered
-# by) the subnet's AZ, and 1 on any other error.
+# by) the subnet's AZ, 3 when the launch would go over the account's quota,
+# and 1 on any other error.
 launch_instance() {
     local instance_type="$1"
     echo -e "${GREEN}Launching ${instance_type} (root volume: ${ROOT_VOLUME_SIZE_GB}GB on ${ROOT_DEVICE_NAME})...${RESET}"
@@ -222,13 +235,21 @@ launch_instance() {
         cat "$RUN_INSTANCES_OUTPUT" >&2
         return 2
     fi
+    if grep -q -E "VcpuLimitExceeded|InstanceLimitExceeded" "$RUN_INSTANCES_OUTPUT"; then
+        echo -e "${YELLOW}Launching ${instance_type} would go over the account's quota:${RESET}" >&2
+        cat "$RUN_INSTANCES_OUTPUT" >&2
+        return 3
+    fi
     echo -e "${RED}${BOLD}ERROR: RunInstances failed:${RESET}" >&2
     cat "$RUN_INSTANCES_OUTPUT" >&2
     return 1
 }
 
 LAUNCHED_TYPE=""
-for ((round = 1; round <= CAPACITY_RETRY_ROUNDS; round++)); do
+QUOTA_WAITED=0
+round=1
+while [ "$round" -le "$CAPACITY_RETRY_ROUNDS" ]; do
+    over_quota=false
     for instance_type in "${INSTANCE_TYPES[@]}"; do
         status=0
         launch_instance "$instance_type" || status=$?
@@ -236,12 +257,27 @@ for ((round = 1; round <= CAPACITY_RETRY_ROUNDS; round++)); do
             LAUNCHED_TYPE="$instance_type"
             break 2
         fi
+        if [ "$status" -eq 3 ]; then
+            over_quota=true
+            break
+        fi
         [ "$status" -eq 2 ] || exit 1
     done
+    if [ "$over_quota" = true ]; then
+        if [ "$QUOTA_WAITED" -ge "$QUOTA_WAIT_SECONDS" ]; then
+            echo -e "${RED}${BOLD}ERROR: still over the account's vCPU quota after waiting ${QUOTA_WAITED}s; too many instances are running in this region.${RESET}" >&2
+            exit 1
+        fi
+        echo -e "${YELLOW}Over the account's vCPU quota (waited ${QUOTA_WAITED}s of ${QUOTA_WAIT_SECONDS}s); other runs free it as they finish, retrying in ${QUOTA_RETRY_WAIT_SECONDS}s...${RESET}" >&2
+        sleep "$QUOTA_RETRY_WAIT_SECONDS"
+        QUOTA_WAITED=$((QUOTA_WAITED + QUOTA_RETRY_WAIT_SECONDS))
+        continue
+    fi
     if [ "$round" -lt "$CAPACITY_RETRY_ROUNDS" ]; then
         echo -e "${YELLOW}No capacity for any of ${INSTANCE_TYPES[*]} (round ${round}/${CAPACITY_RETRY_ROUNDS}); retrying in ${CAPACITY_RETRY_WAIT_SECONDS}s...${RESET}" >&2
         sleep "$CAPACITY_RETRY_WAIT_SECONDS"
     fi
+    round=$((round + 1))
 done
 if [ -z "$LAUNCHED_TYPE" ]; then
     echo -e "${RED}${BOLD}ERROR: InsufficientInstanceCapacity for every type (${INSTANCE_TYPES[*]}) after ${CAPACITY_RETRY_ROUNDS} rounds in this AZ.${RESET}" >&2

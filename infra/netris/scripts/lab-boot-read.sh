@@ -8,14 +8,14 @@
 # `cloud-init status --long`, the download result lines (ovpn-download, netris-download,
 # curl and apt errors), the apt sources and how many apt downloads went to each host
 # (which shows whether the VM used the configured mirror), the tail of
-# /var/log/cloud-init-output.log, the OpenVPN
+# /var/log/cloud-init-output.log, apt/dpkg timestamps, the OpenVPN
 # server state and the installed openvpn and netris packages. Their first boot
 # downloads packages, OpenVPN certificates and the Netris agent from the internet,
 # and a failed download shows up much later as a service that never started; this
 # names the download. Values after --auth and after auth/token/password/secret/key
 # keys are masked. Hosts are read in parallel over SSH as root with the lab host's
 # key, as setup does, each within 60s. An unreachable or stuck host is reported in
-# its section and does not fail the script. gather-infra runs it at the end of the job.
+# its section, with its libvirt state and guest-agent answer, and does not fail the script. gather-infra runs it at the end of the job.
 set -uo pipefail
 
 work="$(mktemp -d)" || exit 1
@@ -28,6 +28,7 @@ echo '== download results'; grep -h -E 'ovpn-download|netris-download|netris-ins
 echo '== apt sources'; grep -h -E '^(URIs:|deb )' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list /etc/apt/sources.list 2>/dev/null | sort | uniq -c
 echo '== apt downloads per host'; grep -h -o -E '^(Get|Hit|Ign|Err):[0-9]+ https?://[^ /]+' /var/log/cloud-init-output.log 2>/dev/null | sed -E 's/:[0-9]+ / /' | sort | uniq -c
 echo '== cloud-init output (tail)'; tail -n 120 /var/log/cloud-init-output.log 2>/dev/null
+echo '== timing'; echo \"up \$(cut -d' ' -f1 /proc/uptime)s\"; grep -h -E '^(Start-Date|End-Date):' /var/log/apt/history.log 2>/dev/null | tail -8; echo \"dpkg first: \$(head -n 1 /var/log/dpkg.log 2>/dev/null | cut -c1-19) last: \$(tail -n 1 /var/log/dpkg.log 2>/dev/null | cut -c1-19)\"
 echo '== openvpn server'; systemctl is-active openvpn@server 2>&1; ls -l /etc/openvpn 2>&1 | head -20
 echo '== packages'; dpkg-query -W -f='\${Package} \${Version} \${db:Status-Abbrev}\n' 'openvpn' 'netris*' 2>&1 | head -20"
 
@@ -62,6 +63,10 @@ read_host() {
             echo "lab-boot-read: ${name} (${ip}) read timed out after ${read_deadline}s"
         elif [ "${rc}" -ne 0 ]; then
             echo "lab-boot-read: ${name} (${ip}) read failed (exit ${rc})"
+        fi
+        if [ "${rc}" -ne 0 ]; then
+            echo "domstate: $(timeout 10 virsh domstate --reason "${name}" 2>&1)"
+            echo "guest-agent: $(timeout 15 virsh qemu-agent-command "${name}" '{"execute":"guest-ping"}' --timeout 5 2>&1)"
         fi
     } | mask > "${work}/${name}"
 }

@@ -28,11 +28,48 @@
     path: "{{ osac_dir }}"
     state: absent
 
+# setup-infra cloned osac_branch about an hour earlier and the job built the
+# component images from that commit. Cloning the branch again here, and letting
+# AAP sync the branch tip, mixed commits when main moved in between: on
+# 2026-12-04 AAP config-as-code from the built image named a playbook that the
+# newer main had removed ("Playbook not found for project"). Use that commit for
+# the charts and the AAP project too. Only when that checkout is osac_repo at
+# osac_branch: a standalone deploy-osac with another osac_branch must not get
+# the older clone's commit.
+- name: Read the OSAC commit the job built its components from
+  ansible.builtin.shell:
+    cmd: |
+      src="$OSAC_SOURCE_DIR"
+      head=$(git -C "$src" rev-parse HEAD) || exit 1
+      [ "$(git -C "$src" remote get-url origin)" = "$OSAC_REPO" ] || exit 1
+      branch=$(git -C "$src" symbolic-ref --short -q HEAD || true)
+      [ "$branch" = "$OSAC_BRANCH" ] || [ "$head" = "$OSAC_BRANCH" ] || exit 1
+      echo "$head"
+  environment:
+    OSAC_SOURCE_DIR: "{{ lookup('env', 'HOME') }}/.local/src/osac"
+    OSAC_REPO: "{{ osac_repo }}"
+    OSAC_BRANCH: "{{ osac_branch }}"
+  register: _osac_source_commit
+  changed_when: false
+  failed_when: false
+  become: false
+
+- name: Pin the OSAC checkout and the AAP project to that commit
+  ansible.builtin.set_fact:
+    osac_ref: >-
+      {{ _osac_source_commit.stdout | trim
+         if (_osac_source_commit.rc | default(1)) == 0 and (_osac_source_commit.stdout | trim) is match('^[0-9a-f]{40}$')
+         else osac_branch }}
+
+- name: Report the OSAC commit under test
+  ansible.builtin.debug:
+    msg: "OSAC charts and AAP project from {{ osac_ref }} (branch {{ osac_branch }})"
+
 - name: Clone osac
   ansible.builtin.git:
     repo: "{{ osac_repo }}"
     dest: "{{ osac_dir }}"
-    version: "{{ osac_branch }}"
+    version: "{{ osac_ref }}"
     force: true
 
 # The lab Netris controller is reached over plain HTTP at its NodePort. The

@@ -805,7 +805,7 @@ jobs:
         if: inputs.inventory-backend == 'netbox'
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
-          INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
           # NETBOX_NAMESPACE stays unset: install-infra pins the osac-infra
           # release — NetBox, its Route and the superuser Secret — to the
           # fixed osac-infra namespace, which is the script's default.
@@ -817,9 +817,9 @@ jobs:
           export PATH="${CLI_DIR}:${PATH}"
           DOMAIN="$(oc get ingress.config.openshift.io cluster -o jsonpath='{.spec.domain}')"
           osac login \
-            --address "https://fulfillment-internal-api-${INSTALLER_NAMESPACE}.${DOMAIN}" \
+            --address "https://fulfillment-internal-api-${OSAC_NAMESPACE}.${DOMAIN}" \
             --insecure --private \
-            --token-script "oc create token -n ${INSTALLER_NAMESPACE} admin --as system:admin --duration=2h"
+            --token-script "oc create token -n ${OSAC_NAMESPACE} admin --as system:admin --duration=2h"
           bash .github/scripts/setup-virtual-netbox-devices.sh
 
       # Telemetry-only: computes the recorded test selection for the
@@ -892,6 +892,8 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/test-output"
 
+          source .github/scripts/netbox-test-env.sh
+
           podman run --rm --network=host \
             -v "${KUBECONFIG_PATH}":/root/.kube/config:ro,Z \
             -v "${RUNNER_TEMP}/pull-secret.json":/root/pull-secret:ro,Z \
@@ -903,6 +905,7 @@ jobs:
             -e OSAC_BMH_NAMESPACE="${OSAC_BMH_NAMESPACE}" \
             -e OSAC_INVENTORY_BACKEND="${INVENTORY_BACKEND}" \
             -e OSAC_PULL_SECRET_PATH=/root/pull-secret \
+            "${EXTRA_ENV_ARGS[@]}" \
             "${E2E_IMAGE}" \
             pytest "${TEST_ARGS[@]}" "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
               ${XDIST_ARGS} \
@@ -989,6 +992,9 @@ jobs:
 
             mkdir -p "$RUNNER_TEMP/test-output"
 
+            source .github/scripts/netbox-test-env.sh
+
+
             podman run --rm --network=host \
               -v "${KUBECONFIG_PATH}":/root/.kube/config:ro,Z \
               -v "${RUNNER_TEMP}/pull-secret.json":/root/pull-secret:ro,Z \
@@ -1003,6 +1009,7 @@ jobs:
               -e OTEL_EXPORTER_OTLP_ENDPOINT \
               -e OTEL_EXPORTER_OTLP_TIMEOUT \
               -e PYTEST_ADDOPTS \
+              "${EXTRA_ENV_ARGS[@]}" \
               "${E2E_IMAGE}" \
               pytest "${TEST_ARGS[@]}" "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
                 ${XDIST_ARGS} \

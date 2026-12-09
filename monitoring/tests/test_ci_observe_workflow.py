@@ -38,6 +38,7 @@ capture supervisor's own validation; see monitoring/ci-observe.md.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -1152,15 +1153,44 @@ class TestSyncWorkflow:
         assert job["timeout-minutes"] == 30
         assert job["permissions"] == {"contents": "read"}
 
-    def test_the_vault_github_token_authenticates_gh(self, sync_workflow: dict) -> None:
+    def test_a_token_of_the_monitoring_app_authenticates_gh(self, sync_workflow: dict) -> None:
         steps = sync_steps(sync_workflow)
-        approle = step_by_id(steps, "approle")["run"]
-        assert "${HOME}/.vault-server/.approle" in approle
-        vault = step_by_id(steps, "vault")
-        assert vault["uses"].startswith("hashicorp/vault-action@")
-        assert "secret/data/osac/monitoring/github-token token | PRIVATE_GITHUB_TOKEN" in vault["with"]["secrets"]
         for step_id in ("sync_osac", "sync_osac_test_infra"):
-            assert step_by_id(steps, step_id)["env"]["GH_TOKEN"] == "${{ steps.vault.outputs.PRIVATE_GITHUB_TOKEN }}"
+            assert step_by_id(steps, step_id)["env"]["GH_TOKEN"] == "${{ steps.app_token.outputs.token }}"
+
+    @pytest.mark.parametrize("helper_succeeds", [True, False])
+    def test_the_token_step_publishes_a_masked_token_or_fails(
+        self, sync_workflow: dict, tmp_path: Path, helper_succeeds: bool
+    ) -> None:
+        """The step's own script, with the credential helper stood in for."""
+        secrets = tmp_path / "home" / ".monitoring-server" / "secrets"
+        secrets.mkdir(parents=True)
+        (secrets / "github-app-id").write_bytes(b"123\r\n")  # whitespace is stripped, as the setup does
+        helper = tmp_path / "monitoring" / "scripts" / "github_credentials.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(
+            "import os, sys\n"
+            "assert os.environ['MONITORING_APP_ID'] == '123'\n"
+            "assert os.environ['MONITORING_APP_KEY_FILE'].endswith('/secrets/github-app.pem')\n"
+            + ("print('app-token')\n" if helper_succeeds else "sys.exit(1)\n")
+        )
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", step_by_id(sync_steps(sync_workflow), "app_token")["run"]],
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+        )
+        if helper_succeeds:
+            assert result.returncode == 0, result.stderr
+            assert output.read_text() == "token=app-token\n"
+            assert "::add-mask::app-token" in result.stdout
+        else:
+            assert result.returncode != 0
+            assert "::error::" in result.stdout
+            assert output.read_text() == ""
 
     def test_the_backend_uses_a_persistent_state_dir_and_a_quadlet(self, sync_workflow: dict) -> None:
         steps = sync_steps(sync_workflow)
@@ -1224,8 +1254,7 @@ class TestSyncWorkflow:
 class TestBackendWorkflow:
     """ci-observe-backend.yml: the backend's deploy path, left open when the
     sync workflow's schedule was disabled. Exactly the sync workflow's
-    vault-auth + `up --quadlet` steps, on the central machine, and nothing
-    else."""
+    `up --quadlet` step, on the central machine, and nothing else."""
 
     def test_triggers_on_config_changes_and_manual_dispatch_only(self, backend_workflow: dict) -> None:
         """Never a schedule: a backend restart drops in-flight live-ingest
@@ -1249,14 +1278,10 @@ class TestBackendWorkflow:
         assert "github.event_name == 'push'" in job["if"]
         assert "github.ref == 'refs/heads/main'" in job["if"]
 
-    def test_does_the_vault_auth_and_up_quadlet_and_nothing_else(self, backend_workflow: dict) -> None:
+    def test_does_up_quadlet_and_nothing_else(self, backend_workflow: dict) -> None:
         steps = backend_workflow["jobs"]["backend"]["steps"]
         ids = [step.get("id") for step in steps]
-        assert ids == ["checkout", "approle", "vault", "prepare", "up"]
-        approle = step_by_id(steps, "approle")["run"]
-        assert "${HOME}/.vault-server/.approle" in approle
-        vault = step_by_id(steps, "vault")
-        assert vault["uses"].startswith("hashicorp/vault-action@")
+        assert ids == ["checkout", "prepare", "up"]
         up = step_by_id(steps, "up")["run"]
         assert 'python3 monitoring/scripts/ci-observe.py --state-dir "${CI_OBSERVE_STATE_DIR}" up --quadlet' in up
         assert "unset CONTAINERS_STORAGE_CONF" in up

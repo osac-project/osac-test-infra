@@ -1,6 +1,6 @@
 ---
 name: Authorize fork PR
-description: Fetch GitHub token from Vault and validate fork PR authorization
+description: Validate fork PR authorization
 
 inputs:
   role-id:
@@ -23,18 +23,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Retrieve GitHub token from Vault
-      id: vault-github
-      uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
-      with:
-        url: http://127.0.0.1:8200
-        method: approle
-        roleId: ${{ inputs.role-id }}
-        secretId: ${{ inputs.secret-id }}
-        exportEnv: false
-        secrets: |
-          secret/data/osac/e2e/github-token token | GH_ORG_TOKEN
-
     - name: Validate fork PR authorization
       shell: bash
       env:
@@ -42,13 +30,53 @@ runs:
         PR_NUMBER: ${{ inputs.pr-number }}
         PR_REPO: ${{ github.repository }}
         TRUSTED_AUTHORS: ${{ inputs.trusted-fork-authors }}
-        GH_TOKEN: ${{ steps.vault-github.outputs.GH_ORG_TOKEN }}
+        # The job's own token: only for the public pull request and its labels.
+        GH_TOKEN: ${{ github.token }}
+        VAULT_ADDR: http://127.0.0.1:8200
+        VAULT_ROLE_ID: ${{ inputs.role-id }}
+        VAULT_SECRET_ID: ${{ inputs.secret-id }}
       run: |
+        # Organization membership is read with a short-lived token of the
+        # osac-ci-reader app (Members: read only), revoked when this step ends. No
+        # credential is written to a step output or a file, or put on a command line.
+        with_auth() {
+          local header="$1"
+          shift
+          printf 'header = "%s"\n' "${header}" | curl -s --config - "$@"
+        }
+
+        MEMBERS_TOKEN=""
+        revoke_members_token() {
+          [[ -z "${MEMBERS_TOKEN}" ]] || with_auth "Authorization: Bearer ${MEMBERS_TOKEN}" -o /dev/null \
+            -X DELETE https://api.github.com/installation/token || true
+        }
+        trap revoke_members_token EXIT
+
+        b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+        mint_members_token() {
+          local vault_token app app_id key now unsigned signature installation
+          vault_token=$(jq -n '{role_id: env.VAULT_ROLE_ID, secret_id: env.VAULT_SECRET_ID}' \
+            | curl -sf --data-binary @- "${VAULT_ADDR}/v1/auth/approle/login" | jq -er .auth.client_token) || return 1
+          app=$(with_auth "X-Vault-Token: ${vault_token}" -f "${VAULT_ADDR}/v1/secret/data/osac/e2e/osac-ci-reader") || return 1
+          app_id=$(jq -er .data.data.app_id <<<"${app}") || return 1
+          key=$(jq -er .data.data.private_key <<<"${app}") || return 1
+          now=$(date +%s)
+          unsigned="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' \
+            $((now - 60)) $((now + 300)) "${app_id}" | b64url)"
+          signature=$(printf '%s' "${unsigned}" | openssl dgst -sha256 -sign <(printf '%s\n' "${key}") | b64url) || return 1
+          installation=$(with_auth "Authorization: Bearer ${unsigned}.${signature}" -f \
+            https://api.github.com/orgs/osac-project/installation | jq -er .id) || return 1
+          MEMBERS_TOKEN=$(with_auth "Authorization: Bearer ${unsigned}.${signature}" -f -X POST \
+            -d '{"permissions":{"members":"read"}}' \
+            "https://api.github.com/app/installations/${installation}/access_tokens" | jq -er .token) || return 1
+          echo "::add-mask::${MEMBERS_TOKEN}"
+        }
+
         echo "::group::Check ok-to-test label"
         LABELS_FILE="${RUNNER_TEMP}/labels.json"
         if [[ -n "${PR_NUMBER}" ]]; then
-          HTTP_CODE=$(curl -s -o "${LABELS_FILE}" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
+          HTTP_CODE=$(with_auth "Authorization: Bearer ${GH_TOKEN}" -o "${LABELS_FILE}" -w '%{http_code}' \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${PR_REPO}/issues/${PR_NUMBER}/labels")
           if [[ "${HTTP_CODE}" == "200" ]]; then
@@ -75,8 +103,7 @@ runs:
           for trusted in "${TRUSTED[@]}"; do
             [[ -n "${trusted}" && "${PR_AUTHOR,,}" == "${trusted,,}" ]] || continue
             echo "::group::Check trusted fork author"
-            PR_JSON=$(curl -s \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
+            PR_JSON=$(with_auth "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${PR_REPO}/pulls/${PR_NUMBER}") || PR_JSON=""
             BASE_REF=$(jq -r '.base.ref // empty' <<<"${PR_JSON}" 2>/dev/null) || BASE_REF=""
@@ -91,12 +118,16 @@ runs:
         fi
 
         echo "::group::Check org membership"
+        if ! mint_members_token; then
+          echo "::error::Could not get a token to read organization membership (Vault secret/osac/e2e/osac-ci-reader)."
+          echo "::endgroup::"
+          exit 1
+        fi
         # URL-encode PR_AUTHOR -- bot accounts like "some-bot[bot]" contain
         # characters (`[`, `]`) that make the URL invalid otherwise, which
         # curl rejects outright (exit 3) before the request is even sent.
         PR_AUTHOR_ENCODED=$(jq -rn --arg v "${PR_AUTHOR}" '$v|@uri')
-        HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-          -H "Authorization: Bearer ${GH_TOKEN}" \
+        HTTP_CODE=$(with_auth "Authorization: Bearer ${MEMBERS_TOKEN}" -o /dev/null -w '%{http_code}' \
           -H "Accept: application/vnd.github+json" \
           "https://api.github.com/orgs/osac-project/members/${PR_AUTHOR_ENCODED}")
         if [[ "${HTTP_CODE}" == "204" ]]; then
@@ -111,15 +142,13 @@ runs:
         if [[ -n "${PR_NUMBER}" ]]; then
           echo "::endgroup::"
           echo "::group::Check fork owner org membership"
-          FORK_OWNER=$(curl -s \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
+          FORK_OWNER=$(with_auth "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${PR_REPO}/pulls/${PR_NUMBER}" \
             | jq -r '.head.repo.owner.login // empty')
           if [[ -n "${FORK_OWNER}" && "${FORK_OWNER}" != "${PR_AUTHOR}" ]]; then
             OWNER_ENCODED=$(jq -rn --arg v "${FORK_OWNER}" '$v|@uri')
-            HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
+            HTTP_CODE=$(with_auth "Authorization: Bearer ${MEMBERS_TOKEN}" -o /dev/null -w '%{http_code}' \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/orgs/osac-project/members/${OWNER_ENCODED}")
             if [[ "${HTTP_CODE}" == "204" ]]; then

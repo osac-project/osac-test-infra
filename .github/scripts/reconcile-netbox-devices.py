@@ -165,14 +165,14 @@ def ensure_schema(api: Api, args: argparse.Namespace) -> dict[str, int]:
     role_id = _ensure_slug_record(
         api.dcim.device_roles, slug=NETBOX_ROLE, kind="device role", create_kwargs={"color": ROLE_COLOR}
     )
-    # Device types have no writable slug in recent NetBox releases: it is
-    # derived from the model, so both take the same value.
     device_type = run_netbox("device type lookup", lambda: api.dcim.device_types.get(slug=NETBOX_DEVICE_TYPE))
     if device_type is None:
         print(f"  Creating device type {NETBOX_DEVICE_TYPE}...")
         device_type = run_netbox(
             "device type create",
-            lambda: api.dcim.device_types.create(manufacturer=manufacturer_id, model=NETBOX_DEVICE_TYPE),
+            lambda: api.dcim.device_types.create(
+                manufacturer=manufacturer_id, model=NETBOX_DEVICE_TYPE, slug=NETBOX_DEVICE_TYPE
+            ),
         )
     _ensure_custom_fields(api)
     return {"site": site_id, "role": role_id, "device_type": int(device_type.id)}
