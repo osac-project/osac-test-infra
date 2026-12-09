@@ -160,19 +160,24 @@ workflow (OSAC CI Large) updates cluster-tool on its runner before the E2E job
 boots the cluster. It resolves the newest release tag, compares it on the
 runner against `/usr/local/share/cluster-tool/VERSION`, and calls this
 workflow only when they differ — so a scheduled run starts from a current
-`cluster-tool` without reinstalling on every run. Set the
-`cluster-tool-version` input to pin an explicit tag (`v1.0.4`) or to `none` to
-skip the refresh entirely. The refresh runs on the host named by `runner-label`
+`cluster-tool` without reinstalling on every run. On a manual dispatch you
+can set the `cluster-tool-version` input to pin an explicit tag (`v1.0.4`) or
+to `none` to skip the refresh entirely; scheduled runs always resolve the
+newest tag and ignore that input. The refresh runs on the host named by
+`runner-label`
 (default `osac-ci-large`) and must have the helper and scoped sudo rule in
 place (see above). Rolling back after a bad release is a manual dispatch of
-this workflow with the older tag, or dispatching CI Large with
+this workflow with the older tag, or a manual dispatch of CI Large with
 `cluster-tool-version` pinned to it.
 
 Notes:
 
-- On scheduled runs the refresh happens with no human in the loop — the
-  runner always gets the newest tag. Pin `cluster-tool-version` to control
-  this.
+- Pinning `cluster-tool-version` applies only to manual dispatches of CI
+  Large. Scheduled runs have no value for the input, so the runner always
+  gets the newest tag — a pin does not control the scheduled refresh. To
+  change what the scheduled refresh installs, edit the workflow itself
+  (its schedule or the refresh logic in `e2e-vmaas-ci-large-caller.yml`)
+  rather than any dispatch input.
 - CI Large can only refresh the runner when the workflow runs on `main`.
   Dispatching from a branch makes the refresh impossible (this workflow
   refuses non-`main` refs); when the runner is not already current the

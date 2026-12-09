@@ -11,7 +11,10 @@ name: Fleet cluster-tool install
 # non-main branch fails). It can also be called from the OSAC CI Large
 # workflow (e2e-vmaas-ci-large-caller.yml), which uses it to refresh
 # cluster-tool on the runner host before the E2E job boots the cluster.
-# Called runs must pass an explicit tag and a single host.
+# Called runs must pass an explicit tag, a single host, and a caller
+# identifier (the identifier does not depend on the event type, so it marks
+# called runs even though a called workflow inherits the caller's github
+# context).
 #
 # Each host runs the root-owned /usr/local/sbin/osac-install-cluster-tool
 # helper through sudo (scripts/osac-install-cluster-tool; the runner user's
@@ -48,6 +51,10 @@ on:
         description: "Comma-separated hosts to install on, e.g. osac-ci-large. 'all' is not allowed for called runs."
         required: true
         type: string
+      caller:
+        description: "Identifier of the calling workflow, e.g. e2e-vmaas-ci-large-caller. Marks the run as called; enables the single-host enforcement and per-run job serialization."
+        required: true
+        type: string
 
 permissions: {}
 
@@ -78,7 +85,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           HOSTS_INPUT: ${{ inputs.hosts }}
-          EVENT_NAME: ${{ github.event_name }}
+          CALLER: ${{ inputs.caller }}
         run: |
           set -euo pipefail
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -99,10 +106,14 @@ jobs:
           fi
 
           wanted="$(tr -d '[:space:]' <<<"${HOSTS_INPUT:-all}")"
-          # Called runs (CI Large) may install on exactly one host: the one
-          # the caller is about to run its E2E job on. Manual dispatch keeps
-          # multi-host and 'all' support.
-          if [[ "${EVENT_NAME}" == "workflow_call" ]] &&
+          # Called runs (a non-empty caller identifier) may install on
+          # exactly one host: the one the caller is about to run its E2E job
+          # on. Manual dispatch keeps multi-host and 'all' support.
+          if [[ -n "${CALLER}" && -z "${wanted}" ]]; then
+            echo "::error::called runs must name exactly one host (got an empty hosts value)" >&2
+            exit 1
+          fi
+          if [[ -n "${CALLER}" ]] &&
              { [[ "${wanted}" == "all" ]] || [[ "${wanted}" == *,* ]]; }; then
             echo "::error::called runs may target exactly one host (got '${wanted}')" >&2
             exit 1
@@ -137,8 +148,11 @@ jobs:
         host: ${{ fromJson(needs.plan.outputs.hosts) }}
     runs-on: ${{ matrix.host }}
     # One install per host at a time; a newer run waits instead of replacing it.
+    # Called runs instead use a unique per-run group: the calling workflow
+    # already holds fleet-cluster-tool-install-<host> for the entire run, so
+    # re-joining the shared group here would deadlock the called run.
     concurrency:
-      group: fleet-cluster-tool-install-${{ matrix.host }}
+      group: fleet-cluster-tool-install-${{ matrix.host }}${{ inputs.caller != '' && format('-{0}', github.run_id) || '' }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions: {}

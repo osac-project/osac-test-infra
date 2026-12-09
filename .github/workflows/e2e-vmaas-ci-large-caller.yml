@@ -41,7 +41,11 @@ on:
         default: "latest"
 
 concurrency:
-  group: e2e-ci-large
+  # Host-scoped exclusion shared with the fleet installs (jobs and workflow
+  # runs share a concurrency group): version validation, the refresh decision
+  # and the E2E use of the tool are serialized with any install targeting the
+  # same host, so a pinned run cannot pick up a replacement version mid-flight.
+  group: fleet-cluster-tool-install-${{ inputs.runner-label || 'osac-ci-large' }}
   cancel-in-progress: false
   queue: max
 
@@ -161,6 +165,7 @@ jobs:
     with:
       tag: ${{ needs.resolve-cluster-tool.outputs.tag }}
       hosts: ${{ inputs.runner-label || 'osac-ci-large' }}
+      caller: e2e-vmaas-ci-large-caller
 
   osac-ci-large:
     name: E2E VMaaS 3-Node Full Install
