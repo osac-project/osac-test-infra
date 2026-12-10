@@ -173,15 +173,17 @@ for i in "${!HOST_VMS[@]}"; do
     br="${HOST_BRIDGES[$i]}"
     veth="${HOST_VETHS[$i]}"
 
+    if ! ip link show "$br" &>/dev/null; then
+        sudo ip link add "$br" type bridge
+        sudo ip link set "$br" up
+    fi
+    # destroy-caas can keep a bridge while BMaaS uses it, then destroy-fabric
+    # may remove the CaaS veth. Reattach it every run, and fail if it is missing.
+    sudo ip link set "$veth" master "$br"
+
     if virsh domstate "$vm" 2>/dev/null | grep -q "running"; then
         echo "  vm $i already running — skipping"
         continue
-    fi
-
-    if ! ip link show "$br" &>/dev/null; then
-        sudo ip link add "$br" type bridge
-        sudo ip link set "$veth" master "$br"
-        sudo ip link set "$br" up
     fi
 
     if ! virsh dominfo "$vm" &>/dev/null; then

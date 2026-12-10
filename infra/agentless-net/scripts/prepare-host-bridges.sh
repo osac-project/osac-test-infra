@@ -352,7 +352,7 @@ remove_created_bridges() {
 }
 
 host_bridge_state_is_pending() {
-    local owner mode
+    local owner mode bridge alias_file owner_alias
     # The root-owned, non-listable state directory exposes only existence
     # checks for the known files; checkpoint contents remain mode 600.
     if [[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
@@ -371,6 +371,20 @@ host_bridge_state_is_pending() {
     if [[ -e "$STATE_FILE" || -L "$STATE_FILE" || -s "$BRIDGE_STATE_FILE" || -L "$BRIDGE_STATE_FILE" ]]; then
         return 0
     fi
+    # A failed rollback can leave an alias-tagged bridge before its ledger row
+    # was published. Treat that interface as pending state so teardown retries.
+    for bridge in "${BRIDGES[@]}"; do
+        alias_file="/sys/class/net/${bridge}/ifalias"
+        if [[ -e "$alias_file" ]]; then
+            if [[ ! -r "$alias_file" ]] || ! owner_alias="$(cat "$alias_file")"; then
+                echo "ERROR: cannot inspect the owner alias for ${bridge}." >&2
+                return 2
+            fi
+            if [[ "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
+                return 0
+            fi
+        fi
+    done
     return 1
 }
 
@@ -732,7 +746,8 @@ prepare_signal() {
 
 prepare_failed() {
     local status=$?
-    trap - ERR EXIT HUP INT TERM
+    trap - ERR EXIT
+    trap '' HUP INT TERM
     if [[ "$preparation_committed" -eq 1 ]]; then
         exit "$status"
     fi

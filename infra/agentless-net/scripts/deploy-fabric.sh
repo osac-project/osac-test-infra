@@ -41,11 +41,18 @@ info() { echo "==> $*"; }
 prepare_bridge_pid=""
 forward_prepare_signal() {
     local signal="$1" status="$2" child_pid="${prepare_bridge_pid:-$!}"
+    local child_signal="$signal"
     # Let the child’s EXIT handler restore any uncommitted host changes before
-    # this deploy shell returns its cancellation status.
-    trap - HUP INT TERM
+    # this deploy shell returns its cancellation status. Background shells can
+    # inherit SIGINT as ignored, so translate parent Ctrl-C to catchable TERM.
+    # Ignore later cancellation signals while waiting for rollback, then exit
+    # with the status corresponding to the first signal.
+    trap '' HUP INT TERM
     if [[ -n "$child_pid" ]]; then
-        kill "-${signal}" "$child_pid" 2>/dev/null || true
+        if [[ "$signal" == "INT" ]]; then
+            child_signal=TERM
+        fi
+        kill "-${child_signal}" "$child_pid" 2>/dev/null || true
         wait "$child_pid" || true
     fi
     exit "$status"

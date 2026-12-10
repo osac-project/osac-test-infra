@@ -21,7 +21,8 @@ acquire_agentless_host_lock
 HOST_BRIDGE_RESTORE_DONE=0
 restore_host_bridge_on_exit() {
     local original_status=$? restore_status=0
-    trap - EXIT HUP INT TERM
+    trap - EXIT
+    trap '' HUP INT TERM
     if [[ "$HOST_BRIDGE_RESTORE_DONE" -ne 1 ]]; then
         "${SCRIPT_DIR}/prepare-host-bridges.sh" restore || restore_status=$?
         if [[ "$restore_status" -ne 0 ]]; then
