@@ -20,8 +20,8 @@ VETHS=(leaf1-swp2 leaf2-swp2)
 SYSCTL_FILE=/etc/sysctl.d/99-osac-host-bridges.conf
 # Previous runtime values. A second prepare keeps this file so teardown
 # restores the values from before the first change, not the zeros we set.
-# /var/tmp is writable by every user, so a planted file could skip the real
-# save or be restored later. Keep the prior values in a root-owned directory.
+# The root-owned directory is searchable but not listable so the scoped runner
+# can check known state paths; each checkpoint and ledger file remains mode 600.
 STATE_DIR=/var/lib/osac-host-bridges
 STATE_FILE=/var/lib/osac-host-bridges/sysctl.prior
 BRIDGE_STATE_FILE=/var/lib/osac-host-bridges/bridges.created
@@ -32,8 +32,9 @@ acquire_agentless_host_lock
 
 info() { echo "==> $*"; }
 
-ensure_private_state_dir() {
-    # sudo test: the caller is not root, and a 700 directory is invisible to [[ -e ]].
+ensure_bridge_state_dir() {
+    # Mode 711 lets a scoped runner check known state paths without listing
+    # this directory; the checkpoint and bridge ledger themselves stay mode 600.
     if sudo test -L "$STATE_DIR"; then
         echo "ERROR: ${STATE_DIR} is a symlink; refusing to store rollback state there." >&2
         return 1
@@ -46,13 +47,16 @@ ensure_private_state_dir() {
         local owner mode
         owner="$(sudo stat -c '%u' "$STATE_DIR")"
         mode="$(sudo stat -c '%a' "$STATE_DIR")"
-        if [[ "$owner" != "0" || "$mode" != "700" ]]; then
-            echo "ERROR: ${STATE_DIR} is not a root-owned private directory." >&2
+        if [[ "$owner" != "0" || ( "$mode" != "700" && "$mode" != "711" ) ]]; then
+            echo "ERROR: ${STATE_DIR} must be root-owned and mode 700 or 711." >&2
             return 1
+        fi
+        if [[ "$mode" == "700" ]]; then
+            sudo chmod 711 "$STATE_DIR"
         fi
         return 0
     fi
-    sudo install -d -m 700 -o root -g root "$STATE_DIR"
+    sudo install -d -m 711 -o root -g root "$STATE_DIR"
 }
 
 bridge_state_file_is_trusted() {
@@ -104,6 +108,17 @@ bridge_alias() {
 
 bridge_is_recorded() {
     local bridge="$1" awk_status
+    if sudo test -L "$BRIDGE_STATE_FILE"; then
+        echo "ERROR: ${BRIDGE_STATE_FILE} is a symlink; refusing to inspect it." >&2
+        return 2
+    fi
+    if ! sudo test -e "$BRIDGE_STATE_FILE"; then
+        return 1
+    fi
+    if ! sudo test -f "$BRIDGE_STATE_FILE"; then
+        echo "ERROR: ${BRIDGE_STATE_FILE} is not a regular file." >&2
+        return 2
+    fi
     if sudo awk -F'|' -v name="$bridge" '$1 == name { found = 1 } END { exit !found }' "$BRIDGE_STATE_FILE"; then
         return 0
     else
@@ -123,6 +138,7 @@ bridge_recorded_alias() {
 
 record_created_bridge() {
     local bridge="$1" owner_alias="$2" recorded_alias record_status
+    ensure_bridge_state_file || return 1
     bridge_state_file_is_trusted || return 1
     if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
         echo "ERROR: invalid ownership alias for ${bridge}." >&2
@@ -158,7 +174,7 @@ record_created_bridge() {
 }
 
 retire_bridge_record() {
-    local bridge="$1" contents staging
+    local bridge="$1" contents filtered staging
     if ! sudo test -e "$BRIDGE_STATE_FILE" && ! sudo test -L "$BRIDGE_STATE_FILE"; then
         return 0
     fi
@@ -166,6 +182,17 @@ retire_bridge_record() {
     if ! contents="$(sudo cat "$BRIDGE_STATE_FILE")"; then
         echo "ERROR: could not read ${BRIDGE_STATE_FILE}; keeping its ownership records." >&2
         return 1
+    fi
+    if ! filtered="$(printf '%s\n' "$contents" | awk -F'|' -v name="$bridge" '$1 != name')"; then
+        echo "ERROR: could not filter ${bridge} from the bridge ledger." >&2
+        return 1
+    fi
+    if [[ -z "$filtered" ]]; then
+        if ! sudo rm -f "$BRIDGE_STATE_FILE"; then
+            echo "ERROR: could not remove the empty bridge ledger." >&2
+            return 1
+        fi
+        return 0
     fi
     staging="${BRIDGE_STATE_FILE}.pending.$$"
     if sudo test -L "$staging"; then
@@ -176,7 +203,7 @@ retire_bridge_record() {
         echo "ERROR: could not remove stale ledger staging file ${staging}." >&2
         return 1
     fi
-    if ! printf '%s\n' "$contents" | awk -F'|' -v name="$bridge" '$1 != name' | sudo tee "$staging" >/dev/null; then
+    if ! printf '%s\n' "$filtered" | sudo tee "$staging" >/dev/null; then
         sudo rm -f "$staging" || true
         echo "ERROR: could not stage removal of ${bridge} from the bridge ledger." >&2
         return 1
@@ -189,16 +216,28 @@ retire_bridge_record() {
 }
 
 remove_created_bridges() {
-    local bridge veth members owner_alias verified_alias cleanup_failed=0
+    local bridge veth members owner_alias verified_alias links cleanup_failed=0
     local ledger_exists=0 contents=""
     BRIDGE_CLEANUP_ACTIVE=1
     if ! command -v ip >/dev/null 2>&1; then
         echo "ERROR: ip is unavailable; cannot confirm that the AgentlessNet fabric is detached." >&2
         return 1
     fi
-    # Confirm the fabric is detached before touching any host bridge state.
+    # Enumerate links successfully before deciding that the fabric is detached.
+    if ! links="$(ip -o link show 2>/dev/null)"; then
+        echo "ERROR: could not enumerate host links; leaving bridge cleanup and sysctl restoration pending." >&2
+        return 1
+    fi
     for veth in "${VETHS[@]}"; do
-        if ip link show "$veth" >/dev/null 2>&1; then
+        if awk -F': ' -v wanted="$veth" '
+            {
+                name = $2
+                sub(/:.*/, "", name)
+                sub(/@.*/, "", name)
+                if (name == wanted) found = 1
+            }
+            END { exit !found }
+        ' <<< "$links"; then
             echo "ERROR: ${veth} still exists; leaving host bridges and sysctls for the active fabric." >&2
             return 1
         fi
@@ -310,6 +349,29 @@ remove_created_bridges() {
         fi
     done
     return "$cleanup_failed"
+}
+
+host_bridge_state_is_pending() {
+    local owner mode
+    # The root-owned, non-listable state directory exposes only existence
+    # checks for the known files; checkpoint contents remain mode 600.
+    if [[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+        return 1
+    fi
+    if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
+        echo "ERROR: ${STATE_DIR} is not a trusted state directory." >&2
+        return 2
+    fi
+    owner="$(stat -c '%u' "$STATE_DIR")"
+    mode="$(stat -c '%a' "$STATE_DIR")"
+    if [[ "$owner" != "0" || ( "$mode" != "711" && ( "$EUID" -ne 0 || "$mode" != "700" ) ) ]]; then
+        echo "ERROR: cannot safely inspect bridge state in ${STATE_DIR}; rerun machine-init.sh runner-user." >&2
+        return 2
+    fi
+    if [[ -e "$STATE_FILE" || -L "$STATE_FILE" || -s "$BRIDGE_STATE_FILE" || -L "$BRIDGE_STATE_FILE" ]]; then
+        return 0
+    fi
+    return 1
 }
 
 state_file_is_trusted() {
@@ -518,14 +580,23 @@ restore_attempt_sysctl_file() {
 
 restore_host_bridge_sysctls() {
     trap - ERR
+    local state_presence_status
+    if host_bridge_state_is_pending; then
+        :
+    else
+        state_presence_status=$?
+        if [[ "$state_presence_status" -eq 1 ]]; then
+            return 0
+        fi
+        return 1
+    fi
     if ! sudo -n true; then
         echo "ERROR: cannot inspect ${STATE_FILE}; sudo is required." >&2
         return 1
     fi
-    local has_sysctl_state=1 bridge_cleanup_status=0
-    if ! sudo test -e "$STATE_FILE" && ! sudo test -L "$STATE_FILE"; then
-        has_sysctl_state=0
-    else
+    local has_sysctl_state=0 bridge_cleanup_status=0
+    if [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]]; then
+        has_sysctl_state=1
         if ! state_file_is_trusted; then
             return 1
         fi
@@ -587,6 +658,8 @@ fi
 # those writes must not restore the original checkpoint over a running lab.
 changed_sysctls=0
 checkpoint_created=0
+checkpoint_pending=""
+checkpoint_source_tmp=""
 preparation_committed=0
 attempt_ipt=0
 attempt_ip6=0
@@ -596,12 +669,80 @@ attempt_sysctl_file_mode=""
 attempt_sysctl_file_uid=""
 attempt_sysctl_file_gid=""
 attempt_sysctl_file_backup=""
+# Track only bridges this attempt created until their alias and ledger row are
+# committed, so a cancellation cannot leave a new, untagged host bridge.
+PENDING_CREATED_BRIDGES=()
+declare -A PENDING_BRIDGE_ALIASES=()
+BRIDGE_CREATE_IN_PROGRESS=0
+PENDING_PREPARE_SIGNAL=0
+
+forget_pending_bridge() {
+    local wanted="$1" bridge
+    local remaining=()
+    for bridge in "${PENDING_CREATED_BRIDGES[@]}"; do
+        [[ "$bridge" == "$wanted" ]] || remaining+=("$bridge")
+    done
+    PENDING_CREATED_BRIDGES=("${remaining[@]}")
+    unset 'PENDING_BRIDGE_ALIASES[$wanted]'
+}
+
+rollback_pending_bridges() {
+    local bridge expected_alias current_alias members cleanup_status=0
+    for bridge in "${PENDING_CREATED_BRIDGES[@]}"; do
+        if ! ip link show "$bridge" >/dev/null 2>&1; then
+            continue
+        fi
+        expected_alias="${PENDING_BRIDGE_ALIASES[$bridge]:-}"
+        if ! current_alias="$(bridge_alias "$bridge")"; then
+            echo "ERROR: could not verify the unfinished bridge ${bridge}; preserving it for manual cleanup." >&2
+            cleanup_status=1
+            continue
+        fi
+        if [[ -n "$current_alias" && "$current_alias" != "$expected_alias" ]]; then
+            echo "ERROR: unfinished bridge ${bridge} changed identity; preserving it." >&2
+            cleanup_status=1
+            continue
+        fi
+        if ! members="$(ip -o link show master "$bridge" 2>/dev/null)" || [[ -n "$members" ]]; then
+            echo "ERROR: unfinished bridge ${bridge} has attached interfaces or cannot be inspected; preserving it." >&2
+            cleanup_status=1
+            continue
+        fi
+        if ! sudo ip link delete "$bridge" || ip link show "$bridge" >/dev/null 2>&1; then
+            echo "ERROR: could not remove unfinished bridge ${bridge}; preserving its ownership alias for teardown." >&2
+            cleanup_status=1
+            continue
+        fi
+        if ! retire_bridge_record "$bridge"; then
+            cleanup_status=1
+        fi
+        info "Removed unfinished bridge created by this preparation: ${bridge}"
+    done
+    return "$cleanup_status"
+}
+
+prepare_signal() {
+    local status="$1"
+    if [[ "$BRIDGE_CREATE_IN_PROGRESS" -eq 1 ]]; then
+        PENDING_PREPARE_SIGNAL="$status"
+        return 0
+    fi
+    exit "$status"
+}
+
 prepare_failed() {
     local status=$?
     trap - ERR EXIT HUP INT TERM
     if [[ "$preparation_committed" -eq 1 ]]; then
         exit "$status"
     fi
+    if [[ -n "$checkpoint_source_tmp" ]]; then
+        rm -f "$checkpoint_source_tmp" || echo "WARN: could not remove temporary checkpoint source ${checkpoint_source_tmp}." >&2
+    fi
+    if [[ -n "$checkpoint_pending" ]]; then
+        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove checkpoint staging file ${checkpoint_pending}." >&2
+    fi
+    rollback_pending_bridges || echo "ERROR: one or more uncommitted bridges need later cleanup." >&2
     local ipt_restored=0
     local ip6_restored=0
     local persistent_restored=1
@@ -634,9 +775,9 @@ prepare_failed() {
     exit "$status"
 }
 trap prepare_failed ERR EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'prepare_signal 129' HUP
+trap 'prepare_signal 130' INT
+trap 'prepare_signal 143' TERM
 
 if ! command -v sudo >/dev/null 2>&1; then
     echo "ERROR: sudo is required to configure host bridges" >&2
@@ -644,8 +785,7 @@ if ! command -v sudo >/dev/null 2>&1; then
 fi
 
 sudo modprobe br_netfilter
-ensure_private_state_dir
-ensure_bridge_state_file
+ensure_bridge_state_dir
 
 for i in "${!BRIDGES[@]}"; do
     bridge="${BRIDGES[$i]}"
@@ -669,36 +809,40 @@ for i in "${!BRIDGES[@]}"; do
             fi
         fi
         info "Creating ${bridge}"
-        sudo ip link add "$bridge" type bridge
         owner_alias="osac-agentless-net:$(cat /proc/sys/kernel/random/uuid)"
-        if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
-            if sudo ip link delete "$bridge"; then
-                if ip link show "$bridge" >/dev/null 2>&1; then
-                    echo "ERROR: ${bridge} remains after the delete command failed." >&2
-                else
-                    info "Removed ${bridge} after its owner alias could not be set."
-                fi
-            elif ip link show "$bridge" >/dev/null 2>&1; then
-                echo "ERROR: could not set an owner alias or remove ${bridge}; manual cleanup is required." >&2
-            else
-                info "${bridge} was already absent after its owner alias could not be set."
+        # Defer catchable signals around link creation until the new bridge is
+        # registered for rollback; otherwise TERM can leave it untagged.
+        BRIDGE_CREATE_IN_PROGRESS=1
+        if sudo ip link add "$bridge" type bridge; then
+            PENDING_CREATED_BRIDGES+=("$bridge")
+            PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
+            BRIDGE_CREATE_IN_PROGRESS=0
+        else
+            create_status=$?
+            if ip link show "$bridge" >/dev/null 2>&1; then
+                PENDING_CREATED_BRIDGES+=("$bridge")
+                PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
             fi
+            BRIDGE_CREATE_IN_PROGRESS=0
+            if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
+                create_status="$PENDING_PREPARE_SIGNAL"
+            fi
+            exit "$create_status"
+        fi
+        if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
+            create_status="$PENDING_PREPARE_SIGNAL"
+            PENDING_PREPARE_SIGNAL=0
+            exit "$create_status"
+        fi
+        if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
+            echo "ERROR: could not set the ownership alias for ${bridge}; rollback will remove the uncommitted bridge." >&2
             exit 1
         fi
         if ! record_created_bridge "$bridge" "$owner_alias"; then
-            if sudo ip link delete "$bridge"; then
-                if ip link show "$bridge" >/dev/null 2>&1; then
-                    echo "ERROR: ${bridge} remains after deletion failed; its owner alias allows teardown to reclaim it." >&2
-                else
-                    info "Removed ${bridge} after recording its ownership failed."
-                fi
-            elif ip link show "$bridge" >/dev/null 2>&1; then
-                echo "ERROR: could not record or remove ${bridge}; its owner alias lets a later prepare or teardown reclaim it." >&2
-            else
-                info "${bridge} was already absent after recording its ownership failed."
-            fi
+            echo "ERROR: could not record ownership of ${bridge}; rollback will remove the uncommitted bridge." >&2
             exit 1
         fi
+        forget_pending_bridge "$bridge"
     else
         if ! owner_alias="$(bridge_alias "$bridge")"; then
             exit 1
@@ -755,7 +899,7 @@ else
         file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"
         file_base64="$(sudo base64 "$SYSCTL_FILE" | tr -d '\n')"
     fi
-    state_tmp="$(mktemp)"
+    checkpoint_source_tmp="$(mktemp)"
     {
         printf 'state_version=2\n'
         printf 'net.bridge.bridge-nf-call-iptables=%s\n' "$ipt"
@@ -767,32 +911,32 @@ else
             printf 'sysctl_file_gid=%s\n' "$file_gid"
             printf 'sysctl_file_base64=%s\n' "$file_base64"
         fi
-    } >"$state_tmp"
-    state_pending="${STATE_FILE}.pending.$$"
-    if sudo test -L "$state_pending"; then
-        rm -f "$state_tmp"
-        echo "ERROR: ${state_pending} is a symlink; refusing to publish the checkpoint." >&2
+    } >"$checkpoint_source_tmp"
+    checkpoint_pending="${STATE_FILE}.pending.$$"
+    if sudo test -L "$checkpoint_pending"; then
+        echo "ERROR: ${checkpoint_pending} is a symlink; refusing to publish the checkpoint." >&2
         exit 1
     fi
-    if sudo test -e "$state_pending" && ! sudo rm -f "$state_pending"; then
-        rm -f "$state_tmp"
-        echo "ERROR: could not remove stale checkpoint staging file ${state_pending}." >&2
+    if sudo test -e "$checkpoint_pending" && ! sudo rm -f "$checkpoint_pending"; then
+        echo "ERROR: could not remove stale checkpoint staging file ${checkpoint_pending}." >&2
         exit 1
     fi
-    if ! sudo install -m 600 -o root -g root "$state_tmp" "$state_pending"; then
-        sudo rm -f "$state_pending" || echo "WARN: could not remove incomplete checkpoint staging file ${state_pending}." >&2
-        rm -f "$state_tmp"
+    if ! sudo install -m 600 -o root -g root "$checkpoint_source_tmp" "$checkpoint_pending"; then
+        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove incomplete checkpoint staging file ${checkpoint_pending}." >&2
         echo "ERROR: could not stage the bridge sysctl checkpoint." >&2
         exit 1
     fi
-    if ! sudo mv -f "$state_pending" "$STATE_FILE"; then
-        sudo rm -f "$state_pending" || echo "WARN: could not remove unpublished checkpoint staging file ${state_pending}." >&2
-        rm -f "$state_tmp"
+    # Reserve rollback ownership before the atomic rename. TERM immediately
+    # after publication must still remove this attempt's uncommitted checkpoint.
+    checkpoint_created=1
+    if ! sudo mv -f "$checkpoint_pending" "$STATE_FILE"; then
+        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove unpublished checkpoint staging file ${checkpoint_pending}." >&2
         echo "ERROR: could not publish ${STATE_FILE}." >&2
         exit 1
     fi
-    checkpoint_created=1
-    rm -f "$state_tmp"
+    checkpoint_pending=""
+    rm -f "$checkpoint_source_tmp"
+    checkpoint_source_tmp=""
 fi
 # Save the values that this run will need for rollback before writing the
 # persistent override, which could be reloaded into the live kernel.
@@ -815,9 +959,9 @@ net.bridge.bridge-nf-call-ip6tables = 0
 EOF
 sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
 sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
-sysctl_file_written=0
 preparation_committed=1
-# The host settings are committed only after both runtime writes succeed.
+sysctl_file_written=0
+# The file rollback marker is cleared only after the host settings are committed.
 trap - ERR EXIT HUP INT TERM
 if [[ -n "$attempt_sysctl_file_backup" ]]; then
     rm -f "$attempt_sysctl_file_backup" || echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}." >&2

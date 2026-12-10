@@ -38,6 +38,19 @@ BGP_UPSTREAM_AS=65000
 
 info() { echo "==> $*"; }
 
+prepare_bridge_pid=""
+forward_prepare_signal() {
+    local signal="$1" status="$2" child_pid="${prepare_bridge_pid:-$!}"
+    # Let the child’s EXIT handler restore any uncommitted host changes before
+    # this deploy shell returns its cancellation status.
+    trap - HUP INT TERM
+    if [[ -n "$child_pid" ]]; then
+        kill "-${signal}" "$child_pid" 2>/dev/null || true
+        wait "$child_pid" || true
+    fi
+    exit "$status"
+}
+
 # ---------- deploy containerlab ----------
 
 TOPO_FILE="${INFRA_DIR}/agentless-net-lab.clab.yml"
@@ -283,7 +296,21 @@ rm -f "$RESOLVED_INVENTORY"
 # cannot leave the host-wide bridge-netfilter override enabled.
 if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     info "Preparing host bridges for the BMaaS virtual BMH network..."
-    "${SCRIPT_DIR}/prepare-host-bridges.sh"
+    trap 'forward_prepare_signal TERM 143' TERM
+    trap 'forward_prepare_signal INT 130' INT
+    trap 'forward_prepare_signal HUP 129' HUP
+    "${SCRIPT_DIR}/prepare-host-bridges.sh" &
+    prepare_bridge_pid=$!
+    if wait "$prepare_bridge_pid"; then
+        prepare_status=0
+    else
+        prepare_status=$?
+    fi
+    prepare_bridge_pid=""
+    trap - HUP INT TERM
+    if [[ "$prepare_status" -ne 0 ]]; then
+        exit "$prepare_status"
+    fi
 fi
 
 info "deploy-fabric complete."
