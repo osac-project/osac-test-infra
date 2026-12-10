@@ -74,9 +74,9 @@
       HOST=$(oc get route fulfillment-internal-api -n {{ osac_namespace }} -o jsonpath='{.status.ingress[0].host}' 2>/dev/null)
       if [ -n "$TOKEN" ] && [ -n "$HOST" ]; then
         curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/bare_metal_instance_types" > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-instance-types.json 2>/dev/null
-        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/baremetal_instance_templates" > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-templates.json 2>/dev/null
-        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/baremetal_instance_catalog_items" > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-catalog-items.json 2>/dev/null
-        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/baremetal_instances" | python3 -c 'import sys,json; d=json.load(sys.stdin); [i.pop("template_parameters",None) for i in d.get("items",[])]; json.dump(d,sys.stdout,indent=2)' > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-instances.json 2>/dev/null
+        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/bare_metal_instance_templates" > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-templates.json 2>/dev/null
+        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/bare_metal_instance_catalog_items" > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-catalog-items.json 2>/dev/null
+        curl -sk -H "Authorization: Bearer $TOKEN" "https://${HOST}/api/private/v1/bare_metal_instances" | python3 -c 'import sys,json; d=json.load(sys.stdin); [i.pop("template_parameters",None) for i in d.get("items",[])]; json.dump(d,sys.stdout,indent=2)' > {{ _gather_dir }}/mgmt-cluster/bmaas/bmi-instances.json 2>/dev/null
       fi
   environment:
     KUBECONFIG: /root/.kube/config

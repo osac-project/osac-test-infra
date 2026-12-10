@@ -101,6 +101,8 @@ fulfillment_service_image: ""
 osac_aap_image: ""
 osac_ui_image: ""
 bmf_operator_image: ""
+metering_service_image: ""
+metering_echo_adapter_image: ""
 
 # AAP config-as-code project git overrides (leave empty to use installer defaults).
 # Point AAP at a PR branch to test osac-aap playbook/collection changes; the

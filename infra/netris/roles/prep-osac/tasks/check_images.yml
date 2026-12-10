@@ -15,7 +15,7 @@
       set to an image built from the PR branch
       (<registry>/<image>:<tag>, for example on-pr-<sha>; use a tag, not a digest, and not :latest or :main).
       The profile defaults are main images without the networking contract, and
-      the AAP bootstrap image carries the job templates AAP will use. Set
+      the AAP image carries the job templates and the execution environment AAP will use. Set
       fulfillment_service_image, osac_operator_image and osac_aap_image, for
       example EXTRA_VARS="fulfillment_service_image=<registry>/fulfillment-service:<tag> ...".
       Current {{ item.key }}: '{{ item.value | default('') }}'.

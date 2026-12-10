@@ -716,7 +716,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_templates/{{ bmaas_bmi_template }}"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_templates/{{ bmaas_bmi_template }}"
     method: GET
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -726,12 +726,27 @@
   until: _bmi_template.status == 200
   retries: 40
   delay: 15
+  # no_log hides the response; the next task says what was missing.
+  failed_when: false
+
+- name: Report a BMI template AAP did not publish
+  when:
+    - bmaas_create_catalog_items | default(true) | bool
+    - _bmi_template.status | default(-1) != 200
+  ansible.builtin.fail:
+    msg: >-
+      BMI template {{ bmaas_bmi_template }} was not published: GET
+      /api/private/v1/baremetal_instance_templates/{{ bmaas_bmi_template }}
+      on the fulfillment API (host left out of the log) last returned HTTP {{ _bmi_template.status | default('none') }} after 40 attempts.
+      Read the osac-publish-templates AAP job output (aap-jobs in the artifacts):
+      "BMaaS service not available (HTTP 404)" there means the execution
+      environment published to an API path this fulfillment-service does not serve.
 
 - name: Create BMI catalog item
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -761,7 +776,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/baremetal_instance_catalog_items"
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"

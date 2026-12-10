@@ -12,15 +12,16 @@
 # The build needs only podman and the OSAC commit, so a job starts it before
 # the lab and OCP deploy and collects the result once the node exists.
 #
-# Fulfillment Service, OSAC Operator, the AAP execution environment and the
-# Bare-metal Fulfillment Operator are always built from OSAC_REPO at
-# OSAC_BRANCH. COMPONENTS_JSON_INPUT adds more; an entry whose imageKey names
-# one of those four is dropped.
+# Fulfillment Service, OSAC Operator, the AAP execution environment, the
+# Bare-metal Fulfillment Operator, the metering service and the metering echo
+# adapter are always built from OSAC_REPO at OSAC_BRANCH, so a release branch
+# never runs main's images. COMPONENTS_JSON_INPUT adds more; an entry whose
+# imageKey names one of those core images is dropped.
 #
 # Env:
 #   COMPONENT_STATE_DIR     (all, required) directory for the files below
 #   COMPONENTS_JSON_INPUT   (build, start) JSON array of extra components
-#   OSAC_REPO, OSAC_BRANCH  (build, start) source of the four core images
+#   OSAC_REPO, OSAC_BRANCH  (build, start) source of the core images
 #   GITHUB_RUN_ID           (build, start) image tag suffix
 #   COMPONENT_PYTHON        (build) Python that creates the ansible-builder
 #                           venv, default /usr/bin/python3
@@ -50,11 +51,13 @@ var_name_for() {
     operator.image.repository) echo osac_operator_image ;;
     aap.bootstrap.image) echo osac_aap_image ;;
     bmf.image.repository) echo bmf_operator_image ;;
+    metering.image.repository) echo metering_service_image ;;
+    metering.echoAdapter.image.repository) echo metering_echo_adapter_image ;;
     *) return 1 ;;
   esac
 }
 
-# The four core components followed by the extra ones.
+# The core components followed by the extra ones.
 components_json() {
   local core
   core=$(jq -nc \
@@ -64,7 +67,9 @@ components_json() {
       {repo: $repo, ref: $ref, containerfile: "fulfillment-service/Containerfile", context: ".", imageKey: "service.images.service"},
       {repo: $repo, ref: $ref, containerfile: "osac-operator/Containerfile", context: ".", imageKey: "operator.image.repository"},
       {repo: $repo, ref: $ref, containerfile: "osac-aap/execution-environment/execution-environment.yaml", imageKey: "aap.bootstrap.image", buildType: "ansible-builder"},
-      {repo: $repo, ref: $ref, containerfile: "bare-metal-fulfillment-operator/Containerfile", context: ".", imageKey: "bmf.image.repository"}
+      {repo: $repo, ref: $ref, containerfile: "bare-metal-fulfillment-operator/Containerfile", context: ".", imageKey: "bmf.image.repository"},
+      {repo: $repo, ref: $ref, containerfile: "osac-metering/metering-service/Containerfile", context: ".", imageKey: "metering.image.repository"},
+      {repo: $repo, ref: $ref, containerfile: "osac-metering/adapters/Containerfile.echo-adapter", context: ".", imageKey: "metering.echoAdapter.image.repository"}
     ]')
   local input="${COMPONENTS_JSON_INPUT:-}"
   if [[ -z "${input}" || "${input}" == "[]" ]]; then
@@ -77,7 +82,9 @@ components_json() {
       .imageKey != "operator.image.repository" and
       .imageKey != "aap.bootstrap.image" and
       .imageKey != "aap.configAsCode.eeImage" and
-      .imageKey != "bmf.image.repository"
+      .imageKey != "bmf.image.repository" and
+      .imageKey != "metering.image.repository" and
+      .imageKey != "metering.echoAdapter.image.repository"
     )) as $additional
     | $core + $additional
   ' <<<"${input}"

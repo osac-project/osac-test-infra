@@ -23,6 +23,11 @@
 # aap.instanceGroups.networkFulfillment. clusterFulfillment.config rejects keys
 # outside its declared schema, so the BM provisioning V-Net stays only on
 # networkFulfillment.
+# osac_aap_image sets both AAP images. A job whose playbook sits inside a
+# collection (osac-publish-templates) loads the osac collections from the
+# execution environment, not from the project checkout. With the profile's
+# ghcr :latest EE such a job runs main's code, not the branch under test. A
+# localhost/ image exists only on the node, so AAP must not pull it.
 - name: Build values overrides
   ansible.builtin.set_fact:
     _values_overrides: >-
@@ -77,26 +82,41 @@
              if netris_storage_endpoint_enabled | default(false) | bool else {}), recursive=true)
          | combine(({'operator': {'image': {
                'repository': osac_operator_image | regex_replace(':([^/]+)$', ''),
-               'tag': (osac_operator_image | regex_search(':([^/]+)$', '\1') | first | default('latest')),
+               'tag': (osac_operator_image | regex_search(':([^/]+)$', '\1') or ['latest']) | first,
                'pullPolicy': ('IfNotPresent' if osac_operator_image.startswith('localhost/') else 'Always')
              }}} if osac_operator_image | default('') | length > 0 else {}), recursive=true)
          | combine(({'service': {'images': {'service': {
                        'repository': fulfillment_service_image | regex_replace(':([^/]+)$', ''),
-                       'tag': (fulfillment_service_image | regex_search(':([^/]+)$', '\1') | first | default('latest')),
+                       'tag': (fulfillment_service_image | regex_search(':([^/]+)$', '\1') or ['latest']) | first,
                        'pullPolicy': ('IfNotPresent' if fulfillment_service_image.startswith('localhost/') else 'Always')
                      }}},
                      'dbMigrate': {'image': fulfillment_service_image}}
                     if fulfillment_service_image | default('') | length > 0 else {}), recursive=true)
-         | combine(({'aap': {'bootstrap': {'image': osac_aap_image}}}
+         | combine(({'aap': {'bootstrap': {'image': osac_aap_image},
+                             'configAsCode': {'eeImage': osac_aap_image}
+                                             | combine({'eeImagePull': 'missing'}
+                                                       if osac_aap_image.startswith('localhost/') else {})}}
                     if osac_aap_image | default('') | length > 0 else {}), recursive=true)
          | combine(({'ui': {'images': {'ui': osac_ui_image}}}
                     if osac_ui_image | default('') | length > 0 else {}), recursive=true)
          | combine(({'bmf': {'image': {
                'repository': bmf_operator_image | regex_replace(':([^/]+)$', ''),
-               'tag': (bmf_operator_image | regex_search(':([^/]+)$', '\1') | first | default('latest')),
+               'tag': (bmf_operator_image | regex_search(':([^/]+)$', '\1') or ['latest']) | first,
                'pullPolicy': ('IfNotPresent' if bmf_operator_image.startswith('localhost/') else 'Always')
              }}}
                     if bmf_operator_image | default('') | length > 0 else {}), recursive=true)
+         | combine(({'metering': {'image': {
+               'repository': metering_service_image | regex_replace(':([^/]+)$', ''),
+               'tag': (metering_service_image | regex_search(':([^/]+)$', '\1') or ['latest']) | first,
+               'pullPolicy': ('IfNotPresent' if metering_service_image.startswith('localhost/') else 'Always')
+             }}}
+                    if metering_service_image | default('') | length > 0 else {}), recursive=true)
+         | combine(({'metering': {'echoAdapter': {'image': {
+               'repository': metering_echo_adapter_image | regex_replace(':([^/]+)$', ''),
+               'tag': (metering_echo_adapter_image | regex_search(':([^/]+)$', '\1') or ['latest']) | first,
+               'pullPolicy': ('IfNotPresent' if metering_echo_adapter_image.startswith('localhost/') else 'Always')
+             }}}}
+                    if metering_echo_adapter_image | default('') | length > 0 else {}), recursive=true)
          | combine({'aap': {'configAsCode': {
                'projectGitUri': aap_project_git_uri | default(osac_repo, true),
                'projectGitBranch': aap_project_git_branch | default(osac_ref | default(osac_branch), true)}}}, recursive=true)

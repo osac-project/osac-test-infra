@@ -14,12 +14,15 @@ cat > "${WORK}/bin/git" <<'STUB'
 echo "git $*" >> "${STUB_LOG}"
 case "$*" in
   "init "*)
-    mkdir -p "$2/fulfillment-service" "$2/osac-operator" "$2/bare-metal-fulfillment-operator"
-    for dir in fulfillment-service osac-operator bare-metal-fulfillment-operator; do
+    mkdir -p "$2/fulfillment-service" "$2/osac-operator" "$2/bare-metal-fulfillment-operator" \
+      "$2/osac-metering/metering-service" "$2/osac-metering/adapters"
+    for file in fulfillment-service/Containerfile osac-operator/Containerfile \
+      bare-metal-fulfillment-operator/Containerfile osac-metering/metering-service/Containerfile \
+      osac-metering/adapters/Containerfile.echo-adapter; do
       {
         echo 'FROM registry.access.redhat.com/ubi10/go-toolset:1.26.10-1793622842 AS builder'
         echo 'FROM registry.access.redhat.com/ubi10-minimal:10.2-1793642335'
-      } > "$2/$dir/Containerfile"
+      } > "$2/$file"
     done
     ;;
   *"rev-parse HEAD"*) echo "${STUB_SHA:-abc123}" ;;
@@ -83,7 +86,7 @@ export OSAC_REPO=https://example.test/osac.git
 export OSAC_BRANCH=deadbeef
 export COMPONENT_POLL_SECONDS=1
 
-CORE_OVERRIDES='{"fulfillment_service_image":"localhost/component-0:777","osac_operator_image":"localhost/component-1:777","osac_aap_image":"localhost/component-2:777","bmf_operator_image":"localhost/component-3:777"}'
+CORE_OVERRIDES='{"fulfillment_service_image":"localhost/component-0:777","osac_operator_image":"localhost/component-1:777","osac_aap_image":"localhost/component-2:777","bmf_operator_image":"localhost/component-3:777","metering_service_image":"localhost/component-4:777","metering_echo_adapter_image":"localhost/component-5:777"}'
 
 FAILED=0
 CURRENT=""
@@ -119,21 +122,21 @@ test_build_core_only() {
   assert_eq "${RC}" 0 "exit code (${OUT})"
   assert_eq "$(jq -cS . "${COMPONENT_STATE_DIR}/overrides.json" 2>&1)" "$(jq -cS . <<<"${CORE_OVERRIDES}")" "overrides.json"
   assert_eq "$(tr '\n' ' ' < "${COMPONENT_STATE_DIR}/images.txt" 2>&1)" \
-    "localhost/component-0:777 localhost/component-1:777 localhost/component-2:777 localhost/component-3:777 " "images.txt"
-  assert_eq "$(count_calls '^podman build')" 4 "podman build count"
-  assert_eq "$(count_calls '^podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG')" 3 "Containerfile builds with GODEBUG flags"
-  assert_eq "$(count_calls '^git .* fetch ')" 4 "git fetch count"
-  # The first clone resolves OSAC_BRANCH; the other three reuse the commit it resolved to.
+    "localhost/component-0:777 localhost/component-1:777 localhost/component-2:777 localhost/component-3:777 localhost/component-4:777 localhost/component-5:777 " "images.txt"
+  assert_eq "$(count_calls '^podman build')" 6 "podman build count"
+  assert_eq "$(count_calls '^podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG')" 5 "Containerfile builds with GODEBUG flags"
+  assert_eq "$(count_calls '^git .* fetch ')" 6 "git fetch count"
+  # The first clone resolves OSAC_BRANCH; the other five reuse the commit it resolved to.
   assert_eq "$(count_calls '^git .* fetch .* deadbeef$')" 1 "git fetches of OSAC_BRANCH"
-  assert_eq "$(count_calls '^git .* fetch .* abc123$')" 3 "git fetches of the commit the first clone resolved"
+  assert_eq "$(count_calls '^git .* fetch .* abc123$')" 5 "git fetches of the commit the first clone resolved"
 }
 
 test_build_ignores_overridden_core_keys() {
   reset build_ignores_overridden_core_keys
-  export COMPONENTS_JSON_INPUT='[{"repo":"x/y","ref":"main","imageKey":"service.images.service"},{"repo":"x/y","ref":"main","imageKey":"aap.configAsCode.eeImage"}]'
+  export COMPONENTS_JSON_INPUT='[{"repo":"x/y","ref":"main","imageKey":"service.images.service"},{"repo":"x/y","ref":"main","imageKey":"aap.configAsCode.eeImage"},{"repo":"x/y","ref":"main","imageKey":"metering.image.repository"},{"repo":"x/y","ref":"main","imageKey":"metering.echoAdapter.image.repository"}]'
   run build
   assert_eq "${RC}" 0 "exit code (${OUT})"
-  assert_eq "$(count_calls '^podman build')" 4 "podman build count"
+  assert_eq "$(count_calls '^podman build')" 6 "podman build count"
   assert_eq "$(jq -cS . "${COMPONENT_STATE_DIR}/overrides.json" 2>&1)" "$(jq -cS . <<<"${CORE_OVERRIDES}")" "overrides.json"
 }
 
@@ -167,13 +170,13 @@ test_build_prepulls_and_retags_ubi_bases() {
   reset build_prepulls_and_retags_ubi_bases
   run build
   assert_eq "${RC}" 0 "exit code (${OUT})"
-  assert_eq "$(count_calls '^podman build')" 4 "podman build count"
-  # Three components build on the two mirrored bases, and the generated
+  assert_eq "$(count_calls '^podman build')" 6 "podman build count"
+  # Five components build on the two mirrored bases, and the generated
   # ansible-builder Containerfile adds a third ref. Every copy is already in
   # local storage, so prepull retags it without pulling.
-  assert_eq "$(count_calls '^podman image inspect ghcr.io/osac-project/')" 7 "prepull inspections"
+  assert_eq "$(count_calls '^podman image inspect ghcr.io/osac-project/')" 11 "prepull inspections"
   assert_eq "$(count_calls '^podman pull ')" 0 "prepull pulls for images already local"
-  assert_eq "$(count_calls '^podman tag ghcr.io/osac-project/')" 7 "prepull retags"
+  assert_eq "$(count_calls '^podman tag ghcr.io/osac-project/')" 11 "prepull retags"
   assert_contains "$(grep '^podman tag ' "${STUB_LOG}")" \
     "ghcr.io/osac-project/ubi10-minimal:10.2-1793642335 registry.access.redhat.com/ubi10-minimal:10.2-1793642335" \
     "mirror retagged as the source reference"
@@ -187,8 +190,8 @@ test_build_pulls_mirror_when_missing_locally() {
   export STUB_IMAGE_INSPECT_RC=1
   run build
   assert_eq "${RC}" 0 "exit code (${OUT})"
-  assert_eq "$(count_calls '^podman pull ghcr.io/osac-project/')" 7 "prepull pulls"
-  assert_eq "$(count_calls '^podman tag ghcr.io/osac-project/')" 7 "prepull retags"
+  assert_eq "$(count_calls '^podman pull ghcr.io/osac-project/')" 11 "prepull pulls"
+  assert_eq "$(count_calls '^podman tag ghcr.io/osac-project/')" 11 "prepull retags"
 }
 
 test_build_falls_back_when_mirror_pull_fails() {
@@ -199,7 +202,7 @@ test_build_falls_back_when_mirror_pull_fails() {
   assert_eq "${RC}" 0 "exit code (${OUT})"
   assert_contains "${OUT}" "could not pull ghcr.io/osac-project/ubi10-minimal" "fallback warning"
   assert_eq "$(count_calls '^podman tag ')" 0 "prepull retags after a failed pull"
-  assert_eq "$(count_calls '^podman build')" 4 "podman build count"
+  assert_eq "$(count_calls '^podman build')" 6 "podman build count"
 }
 
 test_requires_state_dir() {
@@ -239,8 +242,8 @@ test_load_success() {
   run load
   assert_eq "${RC}" 0 "exit code (${OUT})"
   assert_contains "${OUT}" "stub build output for" "build log in the load output"
-  assert_eq "$(count_calls '^oc debug node/node-a ')" 4 "oc debug count"
-  assert_eq "$(count_calls '^podman save localhost/component-')" 4 "podman save count"
+  assert_eq "$(count_calls '^oc debug node/node-a ')" 6 "oc debug count"
+  assert_eq "$(count_calls '^podman save localhost/component-')" 6 "podman save count"
   assert_eq "$(cat "${GITHUB_OUTPUT}")" "overrides=${CORE_OVERRIDES}" "step output"
 }
 
@@ -250,7 +253,7 @@ test_load_waits_for_running_build() {
   run start
   run load
   assert_eq "${RC}" 0 "exit code (${OUT})"
-  assert_eq "$(count_calls '^oc debug node/node-a ')" 4 "oc debug count"
+  assert_eq "$(count_calls '^oc debug node/node-a ')" 6 "oc debug count"
 }
 
 test_load_fails_on_build_failure() {
