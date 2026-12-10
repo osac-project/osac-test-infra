@@ -15,10 +15,28 @@ INFRA_DIR="${SCRIPT_DIR}/.."
 source "${SCRIPT_DIR}/host-bridge-lock.sh"
 acquire_agentless_host_lock
 
-# prepare-host-bridges.sh saved the previous values. Restore them even when
-# a later teardown step fails. With no saved state the runtime values stay
-# as they are, and a second run finds nothing left to restore.
-trap '"${SCRIPT_DIR}/prepare-host-bridges.sh" restore' EXIT
+# Restore host state on normal completion and on earlier exits. The normal path
+# runs restoration before printing its completion message; this trap is the
+# fallback and preserves the original failure status if restoration also fails.
+HOST_BRIDGE_RESTORE_DONE=0
+restore_host_bridge_on_exit() {
+    local original_status=$? restore_status=0
+    trap - EXIT HUP INT TERM
+    if [[ "$HOST_BRIDGE_RESTORE_DONE" -ne 1 ]]; then
+        "${SCRIPT_DIR}/prepare-host-bridges.sh" restore || restore_status=$?
+        if [[ "$restore_status" -ne 0 ]]; then
+            echo "ERROR: fallback host bridge restoration failed." >&2
+            if [[ "$original_status" -eq 0 ]]; then
+                original_status="$restore_status"
+            fi
+        fi
+    fi
+    exit "$original_status"
+}
+trap restore_host_bridge_on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 MGMT_CLONE_NAME="${MGMT_CLONE_NAME:-agentless-lab-mgmt}"
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
@@ -63,6 +81,13 @@ if [ -f "${INFRA_DIR}/.mgmt-network" ]; then
     else
         echo "WARN: the recorded management cluster is unavailable; skipping inventory ConfigMap cleanup." >&2
     fi
+fi
+
+if "${SCRIPT_DIR}/prepare-host-bridges.sh" restore; then
+    HOST_BRIDGE_RESTORE_DONE=1
+else
+    restore_status=$?
+    exit "$restore_status"
 fi
 
 info "destroy-fabric complete."

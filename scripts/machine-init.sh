@@ -152,19 +152,26 @@ create_runner_user() {
         echo "    User ${RUNNER_USER} created."
     fi
 
-    # The AgentlessNet deploy and destroy scripts share this root-owned lock
-    # across all runner accounts before changing the host bridges and sysctls.
+    # Install a tmpfiles rule so the shared AgentlessNet host lock is recreated
+    # after reboot, and apply it now for new and already-provisioned hosts.
     HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
+    HOST_BRIDGE_TMPFILES_RULE=/etc/tmpfiles.d/osac-agentless-net-host-bridge.conf
+    HOST_BRIDGE_TMPFILES_STAGING="$(mktemp /etc/tmpfiles.d/.osac-agentless-net-host-bridge.XXXXXX)"
     if [[ -L /run/lock || ! -d /run/lock ]]; then
         echo "ERROR: /run/lock is not a stable lock directory." >&2
         exit 1
     fi
-    if [[ ! -e "${HOST_BRIDGE_LOCK_FILE}" && ! -L "${HOST_BRIDGE_LOCK_FILE}" ]]; then
-        if ! (umask 000; set -C; : >"${HOST_BRIDGE_LOCK_FILE}") 2>/dev/null && [[ ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
-            echo "ERROR: could not create ${HOST_BRIDGE_LOCK_FILE}." >&2
-            exit 1
-        fi
+    if [[ -L "${HOST_BRIDGE_TMPFILES_RULE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_TMPFILES_RULE} is a symlink." >&2
+        exit 1
     fi
+    cat >"${HOST_BRIDGE_TMPFILES_STAGING}" <<'EOF'
+# Keep one lock inode for every account that manages the AgentlessNet host fabric.
+f /run/lock/osac-agentless-net-host-bridge.lock 0666 root root -
+EOF
+    install -o root -g root -m 0644 "${HOST_BRIDGE_TMPFILES_STAGING}" "${HOST_BRIDGE_TMPFILES_RULE}"
+    rm -f "${HOST_BRIDGE_TMPFILES_STAGING}"
+    systemd-tmpfiles --create "${HOST_BRIDGE_TMPFILES_RULE}"
     if [[ -L "${HOST_BRIDGE_LOCK_FILE}" || ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
         echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is not a regular lock file." >&2
         exit 1

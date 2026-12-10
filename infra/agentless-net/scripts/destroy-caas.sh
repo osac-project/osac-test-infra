@@ -8,6 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
+# CaaS cleanup removes the same host bridges used by BMaaS AgentlessNet.
+# Hold the common lock before tearing down VMs or deleting those bridges.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 LAB_NAME="agentless-net-lab"
 VM_DIR="/var/lib/libvirt/images/${LAB_NAME}"
 HOST_VMS=("host-1" "host-2")

@@ -74,13 +74,6 @@ done
 wait
 info "All switches ready."
 
-# Host bridges must exist before a virtual BMH fabric NIC is attached.
-# The sysctl change is BMaaS-only. CaaS still creates its bridges in setup-caas.
-if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
-    info "Preparing host bridges for fabric NICs..."
-    "${SCRIPT_DIR}/prepare-host-bridges.sh"
-fi
-
 # ---------- fix sudo on switches ----------
 
 info "Fixing sudo permissions on switches..."
@@ -284,5 +277,13 @@ KUBECONFIG="$KUBECONFIG" oc create configmap agentless-net-inventory \
     --dry-run=client -o yaml | \
     KUBECONFIG="$KUBECONFIG" oc apply -f -
 rm -f "$RESOLVED_INVENTORY"
+
+# Host bridges are needed by a later virtual BMH step, not by this fabric
+# deployment. Prepare them last so an earlier switch, route, or inventory error
+# cannot leave the host-wide bridge-netfilter override enabled.
+if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
+    info "Preparing host bridges for the BMaaS virtual BMH network..."
+    "${SCRIPT_DIR}/prepare-host-bridges.sh"
+fi
 
 info "deploy-fabric complete."
