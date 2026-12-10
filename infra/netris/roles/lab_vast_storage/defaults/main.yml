@@ -67,6 +67,8 @@ lab_vast_public_bridge: "br-public"
 lab_vast_nat_slice_cidr: "198.51.100.24/29"
 lab_vast_nat_slice_start: "198.51.100.24"
 lab_vast_nat_slice_end: "198.51.100.31"
+# iptables chain holding the data-bridge isolation (tenant_isolation.yml).
+lab_vast_isolation_chain: "OSAC-VAST-DATA"
 lab_vast_data_prefix: 24
 # The appliance's own data subnet, as VAST client IPs: it reads the export back
 # for the suite's server-side check, read-only, over the VIP.
@@ -81,8 +83,11 @@ lab_vast_data_ip: "192.168.124.11"
 lab_vast_data_gateway: "192.168.124.1"
 lab_vast_nat_pool_cidr: "198.51.100.0/24"
 # Resolvers the guest needs for the one-time docker install. The appliance
-# image carries VAST's internal resolvers, which do not exist in this lab.
-lab_vast_dns_servers: ["10.11.5.160", "10.2.32.85"]
+# image carries VAST's internal resolvers, which do not exist in this lab, so
+# the guest follows the lab's own `dns_server` (8.8.8.8 by default, overridden
+# once for a site whose network cannot reach it -- the same variable the rest of
+# the backend uses, so there is one answer, not two).
+lab_vast_dns_servers: "{{ [dns_server | default('8.8.8.8')] }}"
 lab_vast_ssh_user: "centos"
 lab_vast_ssh_key: "/root/.ssh/lab-vast"
 # Guest console password from the appliance image; used only for the one-time

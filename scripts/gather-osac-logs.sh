@@ -647,6 +647,142 @@ for pod in $(oc get pods -n openshift-storage -o jsonpath='{.items[*].metadata.n
     oc logs "${pod}" -n openshift-storage > "$STORAGE_DIR/pod-${pod}.log" 2>&1 || true
 done
 
+# ── VAST storage endpoint (OSAC-8073) ─────────────────────────────────────────
+# Only present on a lab that deployed the storage endpoint, and the appliance runs as a
+# libvirt domain on this host, so the cluster side and the host side are both collected.
+# Nothing here reads a Secret: the tenant config Secrets are listed by name only, and the
+# IG ConfigMap holds settings (VAST_*, POD_*) rather than credentials.
+if oc get namespace vast-csi-system >/dev/null 2>&1 || capture_with_timeout "virsh discovery" 3s virsh list --all --name 2>/dev/null | grep -qi vast; then
+    echo "Collecting VAST storage endpoint diagnostics..."
+    VAST_DIR="$MGMT_CLUSTER_DIR/storage/vast"
+    mkdir -p "$VAST_DIR"
+
+    # The two controllers and two node agents, plus the CSI operator: a provisioning or
+    # attach failure (VIP pool resolution, VMS TLS) shows up only in their logs.
+    if oc get namespace vast-csi-system >/dev/null 2>&1; then
+        capture_with_timeout "vast-csi-system pods" 30s oc get pods -n vast-csi-system -o wide > "$VAST_DIR/csi-pods.txt" 2>&1 || true
+        capture_with_timeout "vast-csi-system pod descriptions" 30s oc describe pods -n vast-csi-system > "$VAST_DIR/csi-pods-describe.txt" 2>&1 || true
+        for pod in $(oc get pods -n vast-csi-system -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            capture_with_timeout "vast pod ${pod} log" 30s oc logs "${pod}" -n vast-csi-system > "$VAST_DIR/pod-${pod}.log" 2>&1 || true
+            capture_with_timeout "vast pod ${pod} previous log" 30s oc logs "${pod}" -n vast-csi-system --previous > "$VAST_DIR/pod-${pod}.previous.log" 2>&1 || true
+        done
+    fi
+
+    # Registration state: which drivers exist, what the tenants were granted, and the
+    # StorageClass parameters (they name the per-tenant CSI Secrets, not their contents).
+    capture_with_timeout "csidrivers" 30s oc get csidrivers -o yaml > "$VAST_DIR/csidrivers.yaml" 2>&1 || true
+    capture_with_timeout "tenants" 30s oc get tenants -A -o yaml > "$VAST_DIR/tenants.yaml" 2>&1 || true
+    capture_with_timeout "storageclasses" 30s oc get sc -o yaml > "$VAST_DIR/storageclasses.yaml" 2>&1 || true
+    capture_with_timeout "volumesnapshotclasses" 30s oc get volumesnapshotclasses -o yaml > "$VAST_DIR/volumesnapshotclasses.yaml" 2>&1 || true
+    capture_with_timeout "volumeattachments" 30s oc get volumeattachments -o wide > "$VAST_DIR/volumeattachments.txt" 2>&1 || true
+    oc get pvc -A -o wide > "$VAST_DIR/pvcs-all.txt" 2>&1 || true
+
+    # The AAP install lock: a storage job whose Lease was rejected (empty ownerReferences,
+    # POD_NAME/POD_UID missing) retries for ~40 minutes and leaves no other trace.
+    capture_with_timeout "aap leases" 30s oc get leases -n "${E2E_NAMESPACE}" -o yaml > "$VAST_DIR/aap-leases.yaml" 2>&1 || true
+
+    # The instance group's inputs decide TLS validation, the VIP pool supernet and the
+    # POD_* variables, and are what a lab patch changes.
+    capture_with_timeout "storage IG config" 30s oc get configmap storage-operations-ig -n "${E2E_NAMESPACE}" -o yaml > "$VAST_DIR/storage-ig-configmap.yaml" 2>&1 || true
+    oc get secret -n "${E2E_NAMESPACE}" -o custom-columns='NAME:.metadata.name,LABELS:.metadata.labels' 2>/dev/null \
+        | grep -E "vast-(tenant|csi)-" > "$VAST_DIR/storage-secrets-index.txt" 2>&1 || true
+
+    # Host side: the appliance domain, its disks, and the golden image it was cloned from.
+    if command -v virsh >/dev/null 2>&1; then
+        for domain in $(capture_with_timeout "virsh list" 3s virsh list --all --name 2>/dev/null | grep -i vast); do
+            capture_with_timeout "virsh dominfo ${domain}" 5s virsh dominfo "${domain}" > "$VAST_DIR/domain-${domain}-info.txt" 2>&1 || true
+            capture_with_timeout "virsh dumpxml ${domain}" 5s virsh dumpxml "${domain}" > "$VAST_DIR/domain-${domain}.xml" 2>&1 || true
+            capture_with_timeout "virsh domblklist ${domain}" 5s virsh domblklist "${domain}" --details > "$VAST_DIR/domain-${domain}-disks.txt" 2>&1 || true
+            capture_with_timeout "virsh dommemstat ${domain}" 5s virsh dommemstat "${domain}" > "$VAST_DIR/domain-${domain}-memory.txt" 2>&1 || true
+            for target in $(capture_with_timeout "virsh domblklist ${domain}" 5s virsh domblklist "${domain}" 2>/dev/null | awk 'NR>2 {print $1}'); do
+                capture_with_timeout "virsh domblkinfo ${domain} ${target}" 5s virsh domblkinfo "${domain}" "${target}" > "$VAST_DIR/domain-${domain}-${target}-blk.txt" 2>&1 || true
+            done
+        done
+    fi
+    ls -la /var/lib/libvirt/images/vast/ > "$VAST_DIR/golden-files.txt" 2>&1 || true
+    # The host firewall decides whether tenant and node traffic reaches the
+    # appliance, and deploy-storage edits it during the run; a capture taken after
+    # a failure needs the rules as they stood, not as the role meant them.
+    capture_with_timeout "firewalld zones" 10s firewall-cmd --list-all > "$VAST_DIR/host-firewall-zones.txt" 2>&1 || true
+    capture_with_timeout "firewalld direct rules" 10s firewall-cmd --direct --get-all-rules > "$VAST_DIR/host-firewall-direct.txt" 2>&1 || true
+    capture_with_timeout "nft ruleset" 15s sudo nft list ruleset > "$VAST_DIR/host-nft-ruleset.txt" 2>&1 || true
+
+    # The appliance itself: a deploy that never reaches READY leaves its reason only
+    # on the box (a failed platform install, a stuck DB copy, NO_NFS_EXPORT). SSH
+    # needs the key the deploy used, which _storage-env records in .env.infra; its
+    # VMS API needs credentials, so the journal is what this captures -- the deploy
+    # logs already report the degraded_reason it waited on.
+    ENV_INFRA="${GITHUB_WORKSPACE:-.}/infra/netris/.env.infra"
+    if [ -f "${ENV_INFRA}" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "${ENV_INFRA}" 2>/dev/null || true
+        set +a
+    fi
+    # .env.infra is written after a successful deploy-storage, so a run that
+    # *failed* to deploy the appliance -- the case worth collecting -- has none.
+    # Fall back to the backend Makefile's defaults (LAB_VAST_MGMT_IP /
+    # LAB_VAST_SSH_IDENTITY), which is what the playbooks used anyway.
+    : "${OSAC_STORAGE_SSH_HOST:=centos@192.168.16.60}"
+    : "${OSAC_STORAGE_SSH_IDENTITY:=/root/.ssh/lab-vast}"
+    if [[ -n "${OSAC_STORAGE_SSH_HOST:-}" && -n "${OSAC_STORAGE_SSH_IDENTITY:-}" && -r "${OSAC_STORAGE_SSH_IDENTITY}" ]]; then
+        VAST_SSH=(ssh -i "${OSAC_STORAGE_SSH_IDENTITY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10)
+        capture_with_timeout "appliance journal" 60s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" \
+            'sudo journalctl --no-pager -n 600 2>&1' > "$VAST_DIR/appliance-journal.txt" 2>&1 || true
+        capture_with_timeout "appliance log inventory" 30s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" \
+            'ls -la /var/log 2>&1; echo; sudo bash -c "ls -la /var/log/vms /var/log/vast* /vast/log 2>&1"' \
+            > "$VAST_DIR/appliance-log-inventory.txt" 2>&1 || true
+        # Why the VMS never left NO_NFS_EXPORT: the journal tail above is two
+        # minutes of nvme_cli noise. Its own state, the cluster create log, its
+        # containers, the NFS side, and VAST's logs filtered to the export. The
+        # remote login shell is zsh, whose unmatched globs abort the command, so
+        # this runs as one bash script.
+        capture_with_timeout "appliance diagnostics" 120s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" 'sudo bash -s' \
+            > "$VAST_DIR/appliance-diagnostics.txt" 2>&1 <<'APPLIANCE' || true
+section() { echo; echo "=== $*"; }
+section uptime and top CPU
+uptime; top -bn1 -o %CPU | head -25
+section disks
+df -h; mount | grep -Ei 'nfs|vast' | head -40
+section VMS state
+# The VMS API listens on the management address, not on localhost.
+mgmt=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+curl -sk -m 20 -u admin:123456 "https://${mgmt}/api/latest/vms/" \
+  | python3 -c 'import json,sys; [print({k: v.get(k) for k in ("state","degraded_reason","build","mgmt_vip","ip","sw_version")}) for v in json.load(sys.stdin)]' 2>&1
+curl -sk -m 20 -u admin:123456 "https://${mgmt}/api/latest/clusters/" \
+  | python3 -c 'import json,sys; [print({k: v.get(k) for k in ("name","state","sw_version","leader_cnode","mgmt_vip")}) for v in json.load(sys.stdin)]' 2>&1
+section cluster create log
+tail -n 200 /home/centos/vast-cluster-create.log 2>&1
+section containers
+docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 | head -60
+for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -i vms); do
+  section "docker logs ${c} (NFS/export/error, last 300)"
+  docker logs --tail 20000 "${c}" 2>&1 | grep -aiE 'nfs|export|mount|degraded|error|traceback' | tail -n 300
+done
+section NFS exports
+timeout -k 2 10 exportfs -v 2>&1 | head -40; timeout -k 2 10 showmount -e localhost 2>&1 | head -40
+section VAST log files
+find /vast /var/log /opt /home -xdev -maxdepth 6 -type f -name '*.log' -mmin -360 -size +0 2>/dev/null \
+  | grep -iE 'vast|vms|cnode|dnode|mcvms' | head -60
+for f in $(find /vast /var/log /opt /home -xdev -maxdepth 6 -type f -name '*vms*.log' -mmin -360 2>/dev/null | head -8); do
+  section "${f} (NFS/export/error, last 200)"
+  grep -aiE 'nfs|export|mount|degraded|error|traceback' "${f}" | tail -n 200
+done
+section messages NFS/export
+grep -aiE 'nfs|export|mount' /var/log/messages 2>/dev/null | tail -n 200
+section failed logins by source and user
+grep -aE 'Failed password|Invalid user|authentication failure' /var/log/secure 2>/dev/null \
+  | grep -oE '(for (invalid user )?[^ ]+ from [0-9.]+)|(user=[^ ]+)|(rhost=[^ ]*)' | sort | uniq -c | sort -rn | head -20
+grep -aE 'Failed password|Invalid user' /var/log/secure 2>/dev/null | head -3
+grep -aE 'Failed password|Invalid user' /var/log/secure 2>/dev/null | tail -3
+section journal warnings since boot
+journalctl --no-pager -b -p warning -n 3000 2>&1 | grep -v nvme_cli | tail -n 300
+APPLIANCE
+    fi
+    cat /var/lib/libvirt/images/vast/*.meta > "$VAST_DIR/golden-meta.txt" 2>&1 || true
+    du -sh /var/lib/libvirt/images/vast 2>/dev/null > "$VAST_DIR/vast-dir-size.txt" || true
+fi
+
 echo "Collecting MachineConfig diagnostics..."
 mkdir -p "$MGMT_CLUSTER_DIR/mco"
 oc get mcp -o wide > "$MGMT_CLUSTER_DIR/mco/mcp.txt" 2>&1 || true

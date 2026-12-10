@@ -344,7 +344,7 @@ The playbook shown is the direct backend Makefile entry point.
 | `push-golden` | `oras push` of the golden qcow2 and its `.meta` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`; publishes the artifact `deploy-storage` pulls. |
 | `vast-ui-forward` | `deploy-storage.yml --tags lab_vast_ui` | `EXTRA_VARS`; reinstalls the `:9445` socat forward to the appliance UI on the lab host. |
 | `vast-vip-routes` | `deploy-storage.yml --tags lab_vast_vip_routes` | `EXTRA_VARS`; re-aligns the VIP policy routes once; the host timer repeats it every 60 s. |
-| `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; registers the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and appends `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. Needs the running appliance and an installed OSAC; `prepare-suite` runs it when the VM is up. |
+| `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; registers the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and appends `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER` (only `test-vmaas-storage` maps them onto `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`). Needs the running appliance and an installed OSAC; `prepare-suite` runs it when the VM is up. |
 | `clean-netris` | `scripts/netris-orphan-sweep.py --preserve-external-ip-pool` | `config` (`netris_password`) or `NETRIS_PASSWORD`, `NETRIS_K3S_KUBECONFIG`; deletes tenant `osac-*` Netris objects and keeps `osac-pool-*`, so the installed cluster stays usable. |
 | `netris-orphan-sweep` | `scripts/netris-orphan-sweep.py` | Same inputs; also deletes `osac-pool-*`. `destroy-ocp` runs it, because a fresh install otherwise collides with the previous ExternalIPPool CIDR. |
 | `clean-vast` | `scripts/vast-orphan-sweep.py` | `LAB_VAST_DOMAIN`, `LAB_VAST_MGMT_IP`, `LAB_VAST_ADMIN_USER`, `LAB_VAST_ADMIN_PASSWORD`, `DRY_RUN`; deletes the OSAC-owned VAST objects and keeps the lab's own. Skipped when the appliance is not running. `destroy-ocp` runs the same script. |
@@ -581,7 +581,7 @@ The VMaaS and stretched tests reach guests through a helper Pod, not `virtctl`. 
 
 `deploy-osac` writes `infra/netris/.env.infra` with `KUBECONFIG`, `OSAC_NAMESPACE`, `OSAC_VM_KUBECONFIG` and
 `OSAC_PULL_SECRET_PATH`. `deploy-storage` appends the `OSAC_STORAGE_*` endpoint keys while the VAST appliance runs
-(`deploy-osac` refreshes them too), and `setup-storage` adds `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`.
+(`deploy-osac` refreshes them too), and `setup-storage` adds `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER`.
 `setup-bmaas` appends the BMaaS keys (`OSAC_BMH_SSH_HOSTS`, `OSAC_BMI_INSTANCE_TYPE`,
 `OSAC_BMI_NETWORK_INTERFACE`) that the contracts in `infra/netris/contracts/<test-suite>` require (`bmaas`,
 `stretched`, `full`; `vmaas` needs only `KUBECONFIG`, `OSAC_NAMESPACE`, `OSAC_VM_KUBECONFIG`). `setup-vmaas` adds `OSAC_NETRIS_VM_EXTERNAL_PATH_ENABLED=true` only when the `172.27.0.0/16`

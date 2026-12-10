@@ -31,6 +31,8 @@ VMAAS_STORAGE_TEST ?= tests/e2e/networking/vmaas/test_vmaas_networking_storage.p
 test-vmaas-storage:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) || exit 2; \
+	OSAC_STORAGE_TIER="$${OSAC_VAST_NFS_TIER:?OSAC_VAST_NFS_TIER unset: run make setup-storage and load .env.infra}" \
+	OSAC_STORAGE_BLOCK_TIER="$${OSAC_VAST_BLOCK_TIER:-}" \
 	uv run pytest $(VMAAS_STORAGE_TEST) -x -n 0 -v --tb=short \
 		--junitxml=$(abspath $(REPORTS_DIR))/vmaas-storage.xml
 
@@ -192,10 +194,10 @@ deploy-osac: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) deploy-osac EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)
 
 deploy-storage: _require-backend
-	$(MAKE) -C $(INFRA_DIR) deploy-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) -C $(INFRA_DIR) deploy-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
 verify-storage: _require-backend
-	$(MAKE) -C $(INFRA_DIR) verify-storage EXTRA_VARS='$(EXTRA_VARS)'
+	$(MAKE) -C $(INFRA_DIR) verify-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
 setup-storage: _require-backend
 	$(MAKE) -C $(INFRA_DIR) setup-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)

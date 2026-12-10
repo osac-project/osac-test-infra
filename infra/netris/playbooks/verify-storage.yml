@@ -202,9 +202,9 @@
 
         # Only the tenants' SNAT slice may cross the host into the data bridge;
         # a tenant VRF without a NATGateway also routes there, un-translated.
-        - name: Read the firewalld direct rules
+        - name: Read the data-bridge isolation rules
           ansible.builtin.command:
-            argv: [firewall-cmd, --direct, --get-all-rules]
+            argv: [iptables, -S]
           register: _lab_vast_verify_fw
           changed_when: false
           failed_when: false
@@ -212,8 +212,9 @@
         - name: Require the data-bridge isolation rules
           ansible.builtin.assert:
             that:
-              - _lab_vast_verify_fw.stdout is search('-o ' ~ lab_vast_bridge ~ ' -s ' ~ lab_vast_nat_slice_cidr ~ ' -j ACCEPT')
-              - _lab_vast_verify_fw.stdout is search('-o ' ~ lab_vast_bridge ~ ' -j DROP')
+              - ('-A FORWARD -i ' ~ lab_vast_public_bridge ~ ' -o ' ~ lab_vast_bridge ~ ' -j ' ~ lab_vast_isolation_chain) in _lab_vast_verify_fw.stdout
+              - ('-A ' ~ lab_vast_isolation_chain ~ ' -s ' ~ lab_vast_nat_slice_cidr ~ ' -j ACCEPT') in _lab_vast_verify_fw.stdout
+              - ('-A ' ~ lab_vast_isolation_chain ~ ' -j DROP') in _lab_vast_verify_fw.stdout
             fail_msg: >-
               The host forwards any source onto {{ lab_vast_bridge }}. Restore the
               isolation rules: only {{ lab_vast_nat_slice_cidr }} may cross from

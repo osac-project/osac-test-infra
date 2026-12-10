@@ -114,6 +114,11 @@ on:
         required: false
         type: string
         default: ""
+      notify-on-failure:
+        description: "Post a Slack alert when the run fails or is cancelled (set by the scheduled callers)"
+        required: false
+        type: boolean
+        default: false
     outputs:
       result:
         description: "Overall result: PASSED or FAILED"
@@ -600,3 +605,84 @@ jobs:
       test-infra-repository: ${{ inputs.test-infra-repository }}
       test-infra-ref: ${{ inputs.test-infra-ref }}
       test-infra-sha: ${{ inputs.test-infra-sha }}
+
+  notify:
+    # Same shape as the VMaaS Netris suite: a run that fails before the suite
+    # (a Vault fetch, or no EC2 capacity in provision) never reaches the e2e
+    # job, so the alert cannot live there. It also cannot read the Slack
+    # credentials from push-secrets' outputs -- vault-action masks every value
+    # it fetches and GitHub drops a masked value from a job output -- so this
+    # job authenticates to Vault itself, on the orchestrator runner.
+    needs: [authorize, provision, push-secrets, e2e, teardown]
+    if: >-
+      always()
+      && inputs.notify-on-failure
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ inputs.test-infra-repository || job.workflow_repository }}
+          ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch Slack credentials from Vault
+        id: secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
+      # The action puts failed-step in the Slack header, which Slack caps at 150
+      # characters, so it has to stay short: the names of the jobs that did not
+      # succeed, not their five results.
+      - name: Summarize what did not succeed
+        id: failed
+        run: |
+          failed=""
+          for result in \
+            "authorize:${{ needs.authorize.result }}" \
+            "provision:${{ needs.provision.result }}" \
+            "push-secrets:${{ needs.push-secrets.result }}" \
+            "e2e:${{ needs.e2e.result }}" \
+            "teardown:${{ needs.teardown.result }}"; do
+            name="${result%%:*}"
+            [ "${result##*:}" = "success" ] || failed="${failed:+$failed, }${name}"
+          done
+          echo "jobs=${failed:-the run}" >> "$GITHUB_OUTPUT"
+          echo "Did not succeed: ${failed:-none}"
+
+      # Same bot token and channel as the other full-install suites; the webhook
+      # is the fallback when chat.postMessage is unavailable. Only the scheduled
+      # callers set notify-on-failure, so a pull-request run does not page anyone.
+      - name: Notify Slack
+        continue-on-error: true  # a Slack hiccup must not hide the run's own failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'warning' }}
+          workflow-name: "E2E BMaaS Netris Full Install"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          failed-step: ${{ steps.failed.outputs.jobs }}

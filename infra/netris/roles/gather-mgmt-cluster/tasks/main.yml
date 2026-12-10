@@ -16,6 +16,8 @@
         'cert-manager-operator',
         'metallb-system',
         'openshift-cnv',
+        'openshift-dns',
+        'openshift-dns-operator',
         'openshift-machine-api',
         'openshift-marketplace',
         'openshift-operators',
@@ -66,6 +68,54 @@
 
 - name: Gather snapshot-recert markers from SNO VM
   ansible.builtin.shell: "{{ _sno_ssh }} 'ls -la /var/lib/snapshot-recert/markers/ 2>&1 || echo \"(no markers)\"' > {{ _gather_dir }}/mgmt-cluster/node/snapshot-recert-markers 2>&1 || echo 'SSH unreachable' > {{ _gather_dir }}/mgmt-cluster/node/snapshot-recert-markers"
+  changed_when: false
+  failed_when: false
+
+# Probe DNS the way the fulfillment health probes experience it. The probes dial
+# dns:///localhost:8000 (fulfillment-service/internal/network/grpc_client.go), and
+# grpc-go resolves that with a TXT lookup first, so a slow cluster resolver makes a
+# healthy server fail its own liveness check -- the pattern behind the OSAC-8073
+# restarts. Timed lookups from a fulfillment pod and from the node separate "slow
+# DNS" from "slow server" in an artifact instead of in an argument.
+- name: Gather DNS resolution probe from a fulfillment pod and the SNO node
+  ansible.builtin.shell: |
+    set +e
+    {
+      echo "=== fulfillment pod resolv.conf and timed lookups ==="
+      pod=$(oc get pods -n {{ osac_namespace }} -o name 2>/dev/null | grep -m1 'fulfillment-grpc-server')
+      echo "pod: ${pod:-none}"
+      if [ -n "$pod" ]; then
+        oc exec -n {{ osac_namespace }} "$pod" -c grpc-server -- sh -c '
+          cat /etc/resolv.conf 2>&1
+          for name in _grpc_config.localhost kubernetes.default.svc; do
+            echo "-- $name"
+            start=$(date +%s%N)
+            out=$(getent hosts "$name" 2>&1); rc=$?
+            echo "$out" | head -2
+            echo "rc=$rc elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))"
+          done
+        ' 2>&1 || echo "(oc exec failed: image may have no shell)"
+      fi
+      echo
+      echo "=== node resolver and the same lookups from the SNO ==="
+      {{ _sno_ssh }} '
+        cat /etc/resolv.conf
+        for name in _grpc_config.localhost kubernetes.default.svc; do
+          echo "-- $name"
+          start=$(date +%s%N)
+          out=$(getent hosts "$name" 2>&1); rc=$?
+          echo "$out" | head -2
+          echo "rc=$rc elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))"
+        done
+      ' 2>&1 || echo "(SSH unreachable)"
+      echo
+      echo "=== CoreDNS configuration and endpoints ==="
+      oc get svc -n openshift-dns -o wide 2>&1
+      oc get endpoints -n openshift-dns 2>&1
+      oc get configmap dns-default -n openshift-dns -o yaml 2>&1 | grep -vE '^\s*(ca\.crt|tls\.crt|tls\.key):' | head -80
+    } > {{ _gather_dir }}/mgmt-cluster/node/dns-probe.txt 2>&1
+  environment:
+    KUBECONFIG: /root/.kube/config
   changed_when: false
   failed_when: false
 

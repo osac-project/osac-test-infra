@@ -24,3 +24,30 @@
       checksum: "{{ (cache_role_checksums | default({})).get((item | default({})).name | default(''), omit) }}"
   roles:
     - setup-infra
+
+# The published VAST golden is a one-time host precondition like the cloud
+# images the setup-infra role caches: pulling it here keeps it out of the
+# 120-minute storage deploy, needs neither the fabric nor OCP, and fails early.
+# Gated on the same flag that enables the storage endpoint, and on a ref being
+# configured -- a golden *build* sets neither, because it installs from the base
+# image and publishes rather than pulls. Tagged so it can be run on its own.
+#
+# Last on purpose: disk-setup may move /var/lib/libvirt/images onto the data
+# disk, and a golden pulled before that lands on the root filesystem (or is
+# removed by disk-setup's copy-then-rm); setup-infra installs zstd, which the
+# compressed parts need.
+- name: Pull the published VAST golden image when storage is enabled
+  hosts: all
+  gather_facts: false
+  become: true
+  tags: [vast_golden]
+  tasks:
+    # include_role, not a `roles:` entry: tasks_from is not honoured on a play's
+    # roles list, and the role's main.yml would import the whole storage install.
+    - name: Pull the published VAST golden image
+      ansible.builtin.include_role:
+        name: lab_vast_storage
+        tasks_from: pull-golden
+      when:
+        - netris_storage_endpoint_enabled | default(false) | bool
+        - lab_vast_golden_ref | default('') | length > 0
