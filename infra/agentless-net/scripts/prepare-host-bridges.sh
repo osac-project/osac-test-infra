@@ -14,6 +14,7 @@
 #
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRIDGES=(br-host1 br-host2)
 VETHS=(leaf1-swp2 leaf2-swp2)
 SYSCTL_FILE=/etc/sysctl.d/99-osac-host-bridges.conf
@@ -24,40 +25,12 @@ SYSCTL_FILE=/etc/sysctl.d/99-osac-host-bridges.conf
 STATE_DIR=/var/lib/osac-host-bridges
 STATE_FILE=/var/lib/osac-host-bridges/sysctl.prior
 BRIDGE_STATE_FILE=/var/lib/osac-host-bridges/bridges.created
-LOCK_DIR="${HOME}/.cache/osac-agentless-net"
-LOCK_FILE="${LOCK_DIR}/host-bridge-state.lock"
+
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
 
 info() { echo "==> $*"; }
-
-# Preparation and teardown share the bridges and checkpoint on one host.
-# Serialize both operations so a retry cannot overwrite another run's state.
-acquire_host_bridge_lock() {
-    if ! command -v flock >/dev/null 2>&1; then
-        echo "ERROR: flock is required to serialize host-bridge setup and teardown." >&2
-        return 1
-    fi
-    if [[ -L "$LOCK_DIR" ]]; then
-        echo "ERROR: ${LOCK_DIR} is a symlink; refusing to use it for the host-bridge lock." >&2
-        return 1
-    fi
-    mkdir -p "$LOCK_DIR"
-    if [[ -L "$LOCK_DIR" || ! -d "$LOCK_DIR" ]]; then
-        echo "ERROR: ${LOCK_DIR} is not a safe directory for the host-bridge lock." >&2
-        return 1
-    fi
-    chmod 700 "$LOCK_DIR"
-    if [[ -L "$LOCK_FILE" || ( -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ) ]]; then
-        echo "ERROR: ${LOCK_FILE} is not a regular lock file." >&2
-        return 1
-    fi
-    exec 9>>"$LOCK_FILE"
-    if ! flock -n 9; then
-        echo "ERROR: another host-bridge prepare or teardown is already running." >&2
-        return 1
-    fi
-}
-
-acquire_host_bridge_lock
 
 ensure_private_state_dir() {
     # sudo test: the caller is not root, and a 700 directory is invisible to [[ -e ]].
@@ -98,6 +71,7 @@ bridge_state_file_is_trusted() {
         echo "ERROR: ${BRIDGE_STATE_FILE} is not a root-owned private file." >&2
         return 1
     fi
+    return 0
 }
 
 ensure_bridge_state_file() {
@@ -119,14 +93,23 @@ ensure_bridge_state_file() {
     rm -f "$state_tmp"
 }
 
+bridge_alias() {
+    local bridge="$1" alias_file="/sys/class/net/${1}/ifalias"
+    if ! sudo test -r "$alias_file"; then
+        echo "ERROR: cannot read the ownership alias for ${bridge}." >&2
+        return 1
+    fi
+    sudo cat "$alias_file"
+}
+
 bridge_is_recorded() {
-    local bridge="$1" grep_status
-    if sudo grep -Fxq -- "$bridge" "$BRIDGE_STATE_FILE"; then
+    local bridge="$1" awk_status
+    if sudo awk -F'|' -v name="$bridge" '$1 == name { found = 1 } END { exit !found }' "$BRIDGE_STATE_FILE"; then
         return 0
     else
-        grep_status=$?
+        awk_status=$?
     fi
-    if [[ "$grep_status" -eq 1 ]]; then
+    if [[ "$awk_status" -eq 1 ]]; then
         return 1
     fi
     echo "ERROR: could not read ${BRIDGE_STATE_FILE}." >&2
@@ -134,69 +117,125 @@ bridge_is_recorded() {
 }
 
 record_created_bridge() {
-    local bridge="$1" grep_status
+    local bridge="$1" owner_alias="$2" recorded_alias awk_status
     bridge_state_file_is_trusted || return 1
-    if bridge_is_recorded "$bridge"; then
-        return 0
+    if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
+        echo "ERROR: invalid ownership alias for ${bridge}." >&2
+        return 1
+    fi
+    if recorded_alias="$(sudo awk -F'|' -v name="$bridge" '$1 == name { print $2; exit }' "$BRIDGE_STATE_FILE")"; then
+        if [[ "$recorded_alias" == "$owner_alias" ]]; then
+            return 0
+        fi
+        if [[ -n "$recorded_alias" ]]; then
+            echo "ERROR: ${BRIDGE_STATE_FILE} already records a different ${bridge} instance." >&2
+            return 1
+        fi
     else
-        grep_status=$?
-        if [[ "$grep_status" -ne 1 ]]; then
+        awk_status=$?
+        if [[ "$awk_status" -ne 1 ]]; then
+            echo "ERROR: could not read ${BRIDGE_STATE_FILE}." >&2
             return 1
         fi
     fi
-    if ! printf '%s\n' "$bridge" | sudo tee -a "$BRIDGE_STATE_FILE" >/dev/null; then
+    if ! printf '%s|%s\n' "$bridge" "$owner_alias" | sudo tee -a "$BRIDGE_STATE_FILE" >/dev/null; then
         echo "ERROR: could not record ownership of ${bridge}." >&2
         return 1
     fi
 }
 
 remove_created_bridges() {
-    if ! sudo test -e "$BRIDGE_STATE_FILE" && ! sudo test -L "$BRIDGE_STATE_FILE"; then
-        return 0
-    fi
-    bridge_state_file_is_trusted || return 1
-    local contents bridge veth members
-    if ! contents="$(sudo cat "$BRIDGE_STATE_FILE")"; then
-        echo "ERROR: could not read ${BRIDGE_STATE_FILE}; leaving recorded bridges in place." >&2
+    local bridge veth members owner_alias cleanup_failed=0
+    local ledger_exists=0 contents=""
+    BRIDGE_CLEANUP_ACTIVE=1
+    if ! command -v ip >/dev/null 2>&1; then
+        echo "ERROR: ip is unavailable; cannot confirm that the AgentlessNet fabric is detached." >&2
         return 1
     fi
-    while IFS= read -r bridge; do
-        [[ -n "$bridge" ]] || continue
-        case "$bridge" in
-            br-host1) veth=leaf1-swp2 ;;
-            br-host2) veth=leaf2-swp2 ;;
-            *)
-                echo "ERROR: ${BRIDGE_STATE_FILE} contains an unknown bridge name; refusing cleanup." >&2
-                return 1
-                ;;
-        esac
+    # Confirm the fabric is detached before touching any host bridge state.
+    for veth in "${VETHS[@]}"; do
         if ip link show "$veth" >/dev/null 2>&1; then
-            echo "ERROR: ${veth} still exists; keeping ${bridge} until the fabric is removed." >&2
+            echo "ERROR: ${veth} still exists; leaving host bridges and sysctls for the active fabric." >&2
             return 1
         fi
-        if ip link show "$bridge" >/dev/null 2>&1; then
-            if ! members="$(ip -o link show master "$bridge" 2>/dev/null)"; then
-                echo "ERROR: could not inspect members of ${bridge}; refusing cleanup." >&2
+    done
+    BRIDGE_CLEANUP_ACTIVE=0
+    if sudo test -e "$BRIDGE_STATE_FILE" || sudo test -L "$BRIDGE_STATE_FILE"; then
+        bridge_state_file_is_trusted || return 1
+        ledger_exists=1
+        if ! contents="$(sudo cat "$BRIDGE_STATE_FILE")"; then
+            echo "ERROR: could not read ${BRIDGE_STATE_FILE}; leaving recorded bridges in place." >&2
+            return 1
+        fi
+        while IFS='|' read -r bridge owner_alias; do
+            [[ -n "$bridge" ]] || continue
+            case "$bridge" in
+                br-host1|br-host2) ;;
+                *)
+                    echo "ERROR: ${BRIDGE_STATE_FILE} contains an unknown bridge name; refusing cleanup." >&2
+                    return 1
+                    ;;
+            esac
+            if [[ -n "$owner_alias" && ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
+                echo "ERROR: ${BRIDGE_STATE_FILE} contains an invalid owner token for ${bridge}." >&2
                 return 1
             fi
-            if [[ -n "$members" ]]; then
-                echo "ERROR: ${bridge} still has attached interfaces; refusing cleanup." >&2
-                return 1
+        done <<< "$contents"
+    fi
+
+    for bridge in "${BRIDGES[@]}"; do
+        if ! ip link show "$bridge" >/dev/null 2>&1; then
+            if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
+                info "The recorded lab bridge ${bridge} is already absent."
             fi
+            continue
+        fi
+        if ! owner_alias="$(bridge_alias "$bridge")"; then
+            cleanup_failed=1
+            continue
+        fi
+        if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
+            if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
+                echo "WARN: ${bridge} no longer has this lab's ownership alias; preserving the bridge and its record." >&2
+                cleanup_failed=1
+            fi
+            continue
+        fi
+        if ! members="$(ip -o link show master "$bridge" 2>/dev/null)"; then
+            echo "ERROR: could not inspect members of ${bridge}; leaving its owner alias and ledger record for retry." >&2
+            cleanup_failed=1
+            continue
+        fi
+        if [[ -n "$members" ]]; then
+            echo "ERROR: ${bridge} still has attached interfaces after fabric teardown; preserving it and restoring the host sysctls." >&2
+            cleanup_failed=1
+            continue
+        fi
+        if [[ "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
             if ! sudo ip link delete "$bridge"; then
-                echo "ERROR: could not remove lab-created bridge ${bridge}." >&2
-                return 1
+                if ip link show "$bridge" >/dev/null 2>&1; then
+                    echo "ERROR: could not remove lab-created bridge ${bridge}; keeping its owner alias and ledger record for retry." >&2
+                    cleanup_failed=1
+                else
+                    info "${bridge} was already absent after the delete command failed."
+                fi
+                continue
             fi
             if ip link show "$bridge" >/dev/null 2>&1; then
-                echo "ERROR: ${bridge} is still present after cleanup." >&2
-                return 1
+                echo "ERROR: ${bridge} remains after the delete command; keeping its ledger record for retry." >&2
+                cleanup_failed=1
+                continue
             fi
+            info "Removed bridge created by this lab: ${bridge}"
         fi
-    done <<< "$contents"
-    if ! sudo rm -f "$BRIDGE_STATE_FILE"; then
-        echo "ERROR: could not remove ${BRIDGE_STATE_FILE}." >&2
-        return 1
+    done
+    if [[ "$cleanup_failed" -eq 0 && "$ledger_exists" -eq 1 ]]; then
+        if ! sudo rm -f "$BRIDGE_STATE_FILE"; then
+            echo "ERROR: could not remove ${BRIDGE_STATE_FILE}." >&2
+            cleanup_failed=1
+        fi
     fi
+    return "$cleanup_failed"
 }
 
 state_file_is_trusted() {
@@ -409,7 +448,7 @@ restore_host_bridge_sysctls() {
         echo "ERROR: cannot inspect ${STATE_FILE}; sudo is required." >&2
         return 1
     fi
-    local has_sysctl_state=1
+    local has_sysctl_state=1 bridge_cleanup_status=0
     if ! sudo test -e "$STATE_FILE" && ! sudo test -L "$STATE_FILE"; then
         has_sysctl_state=0
     else
@@ -420,12 +459,17 @@ restore_host_bridge_sysctls() {
             return 1
         fi
     fi
-    # This mode runs after containerlab teardown; only remove bridges recorded
-    # as created by this lab, and never while their fabric veths still exist.
-    if ! remove_created_bridges; then
+    # Try bridge cleanup after confirming the fabric veths are gone. A failed
+    # delete then leaves its record for retry without blocking sysctl restore.
+    remove_created_bridges || bridge_cleanup_status=$?
+    if [[ "$BRIDGE_CLEANUP_ACTIVE" -eq 1 ]]; then
         return 1
     fi
     if [[ "$has_sysctl_state" -eq 0 ]]; then
+        if [[ "$bridge_cleanup_status" -ne 0 ]]; then
+            echo "ERROR: bridge cleanup failed; its ownership record is retained for retry." >&2
+            return 1
+        fi
         return 0
     fi
     local ipt ip6
@@ -454,6 +498,10 @@ restore_host_bridge_sysctls() {
         return 1
     fi
     info "Restored bridge netfilter sysctls"
+    if [[ "$bridge_cleanup_status" -ne 0 ]]; then
+        echo "ERROR: sysctls were restored, but bridge cleanup failed; its ownership record is retained for retry." >&2
+        return 1
+    fi
 }
 
 if [[ "${1:-}" == "restore" ]]; then
@@ -527,10 +575,50 @@ for i in "${!BRIDGES[@]}"; do
     if ! ip link show "$bridge" >/dev/null 2>&1; then
         info "Creating ${bridge}"
         sudo ip link add "$bridge" type bridge
-        if ! record_created_bridge "$bridge"; then
-            sudo ip link delete "$bridge" || true
-            echo "ERROR: could not record ownership of ${bridge}; removed the untracked bridge." >&2
+        owner_alias="osac-agentless-net:$(cat /proc/sys/kernel/random/uuid)"
+        if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
+            if sudo ip link delete "$bridge"; then
+                if ip link show "$bridge" >/dev/null 2>&1; then
+                    echo "ERROR: ${bridge} remains after the delete command failed." >&2
+                else
+                    info "Removed ${bridge} after its owner alias could not be set."
+                fi
+            elif ip link show "$bridge" >/dev/null 2>&1; then
+                echo "ERROR: could not set an owner alias or remove ${bridge}; manual cleanup is required." >&2
+            else
+                info "${bridge} was already absent after its owner alias could not be set."
+            fi
             exit 1
+        fi
+        if ! record_created_bridge "$bridge" "$owner_alias"; then
+            if sudo ip link delete "$bridge"; then
+                if ip link show "$bridge" >/dev/null 2>&1; then
+                    echo "ERROR: ${bridge} remains after deletion failed; its owner alias allows teardown to reclaim it." >&2
+                else
+                    info "Removed ${bridge} after recording its ownership failed."
+                fi
+            elif ip link show "$bridge" >/dev/null 2>&1; then
+                echo "ERROR: could not record or remove ${bridge}; its owner alias lets a later prepare or teardown reclaim it." >&2
+            else
+                info "${bridge} was already absent after recording its ownership failed."
+            fi
+            exit 1
+        fi
+    else
+        if ! owner_alias="$(bridge_alias "$bridge")"; then
+            exit 1
+        fi
+        if [[ "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
+            # Recover an alias-tagged bridge left behind if the previous run
+            # stopped between creating the bridge and writing its ledger row.
+            record_created_bridge "$bridge" "$owner_alias"
+        elif bridge_is_recorded "$bridge"; then
+            echo "WARN: ${bridge} has a legacy name-only record; this run will preserve it during teardown because its instance cannot be verified." >&2
+        else
+            ledger_status=$?
+            if [[ "$ledger_status" -ne 1 ]]; then
+                exit 1
+            fi
         fi
     fi
     sudo ip link set "$veth" master "$bridge"
@@ -599,13 +687,15 @@ if [[ ! "$attempt_ipt" =~ ^[01]$ || ! "$attempt_ip6" =~ ^[01]$ ]]; then
 fi
 capture_attempt_sysctl_file
 sysctl_file_written=1
+# A failed tee can still publish the first setting before returning an error.
+# Mark runtime state as potentially changed so the rollback restores both values.
+changed_sysctls=1
 sudo tee "$SYSCTL_FILE" >/dev/null <<'EOF'
 # Host bridges br-host1 and br-host2 carry tenant DHCP. Bridged frames
 # must not enter iptables; the FORWARD policy drops 0.0.0.0 -> 255.255.255.255.
 net.bridge.bridge-nf-call-iptables = 0
 net.bridge.bridge-nf-call-ip6tables = 0
 EOF
-changed_sysctls=1
 sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
 sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
 sysctl_file_written=0

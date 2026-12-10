@@ -8,6 +8,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
+
+# Acquire the same lock before touching containerlab so teardown cannot race
+# with a deploy that is preparing the shared bridges or restoring sysctls.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 # prepare-host-bridges.sh saved the previous values. Restore them even when
 # a later teardown step fails. With no saved state the runtime values stay
 # as they are, and a second run finds nothing left to restore.

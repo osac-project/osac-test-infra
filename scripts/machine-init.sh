@@ -152,6 +152,26 @@ create_runner_user() {
         echo "    User ${RUNNER_USER} created."
     fi
 
+    # The AgentlessNet deploy and destroy scripts share this root-owned lock
+    # across all runner accounts before changing the host bridges and sysctls.
+    HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
+    if [[ -L /run/lock || ! -d /run/lock ]]; then
+        echo "ERROR: /run/lock is not a stable lock directory." >&2
+        exit 1
+    fi
+    if [[ ! -e "${HOST_BRIDGE_LOCK_FILE}" && ! -L "${HOST_BRIDGE_LOCK_FILE}" ]]; then
+        if ! (umask 000; set -C; : >"${HOST_BRIDGE_LOCK_FILE}") 2>/dev/null && [[ ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
+            echo "ERROR: could not create ${HOST_BRIDGE_LOCK_FILE}." >&2
+            exit 1
+        fi
+    fi
+    if [[ -L "${HOST_BRIDGE_LOCK_FILE}" || ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is not a regular lock file." >&2
+        exit 1
+    fi
+    chown root:root "${HOST_BRIDGE_LOCK_FILE}"
+    chmod 666 "${HOST_BRIDGE_LOCK_FILE}"
+
     # Add to libvirt group for VM management (group is created by libvirt package)
     if ! getent group libvirt &>/dev/null; then
         groupadd libvirt

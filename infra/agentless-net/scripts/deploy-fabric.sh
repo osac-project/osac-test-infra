@@ -10,6 +10,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
+# Hold the shared host lock before containerlab changes the topology. The
+# bridge helper inherits this lock while it updates bridge and sysctl state.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 # shellcheck source=use-kubeconfig.sh
 source "${SCRIPT_DIR}/use-kubeconfig.sh"
 use_kubeconfig "${INFRA_DIR}/.mgmt-network"
