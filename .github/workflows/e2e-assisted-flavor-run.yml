@@ -191,7 +191,7 @@ jobs:
           if ! grep -q 'default_backend api-' /etc/haproxy/haproxy.cfg 2>/dev/null; then
             install -m 0644 infra/assisted/haproxy-base.cfg /etc/haproxy/haproxy.cfg
           fi
-          setsebool -P haproxy_connect_any 1
+          setsebool -P haproxy_connect_any 1 || echo "::warning::setsebool unavailable or failed; SNO proxying may need manual fix"
           systemctl enable --now haproxy
 
           # --- libvirt and SELinux ---
