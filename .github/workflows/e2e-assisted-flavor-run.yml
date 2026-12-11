@@ -82,7 +82,7 @@ jobs:
           dnf install -y \
             git make jq unzip python3 python3-pip \
             podman libvirt-daemon libvirt-client libguestfs-tools qemu-img \
-            chrony haproxy NetworkManager-dnsmasq \
+            chrony haproxy dnsmasq \
             openssh-clients policycoreutils net-tools iproute
 
           # --- OpenShift CLI (version-matched with the host tooling) ---
