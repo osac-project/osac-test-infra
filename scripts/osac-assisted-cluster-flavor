@@ -85,7 +85,7 @@ SOURCE_PULL_SECRET="${SECRET_DIR}/pull-secret.json"
 [[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] ||
   fail "Assisted flavor name must match this workflow run and topology."
 [[ -f /root/.config/cluster-tool/config && -f /root/.config/cluster-tool/servers.json &&
-   -f /root/.config/cluster-tool/state.json && -s /root/.config/cluster-tool/cluster-tool.key &&
+   -s /root/.config/cluster-tool/cluster-tool.key &&
    -s /root/.config/cluster-tool/cluster-tool.key.pub ]] ||
   fail "cluster-tool is not configured for root on this runner."
 LIBVIRT_QEMU_USER=$(libvirt_qemu_user)
