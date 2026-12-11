@@ -113,10 +113,13 @@ jobs:
           unzip -o /tmp/terraform.zip -d /usr/local/bin terraform
           chmod 0755 /usr/local/bin/terraform
 
-          # --- cluster-tool (fresh install, fresh client keypair) ---
-          curl --retry 5 --retry-delay 2 -Lsf -o /usr/local/bin/cluster-tool \
-            "https://github.com/openshift-assisted/cluster-tool/releases/latest/download/cluster-tool-linux-amd64"
-          chmod 0755 /usr/local/bin/cluster-tool
+          # --- cluster-tool (pinned tag, fresh client keypair) ---
+          # v1.0.2 is the tag matching the Assisted flavor capture's pinned ref.
+          git clone --quiet --depth 1 --branch v1.0.2 \
+            https://github.com/osac-project/cluster-tool.git /tmp/cluster-tool-src
+          install -m 0755 /tmp/cluster-tool-src/cluster-tool /usr/local/bin/cluster-tool
+          rm -rf /tmp/cluster-tool-src
+          restorecon -F /usr/local/bin/cluster-tool || true
           cluster-tool connect local --host local --data-path /var/lib/cluster-tool
           cluster-tool setup client
 
