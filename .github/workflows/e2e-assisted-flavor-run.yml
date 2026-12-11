@@ -300,7 +300,7 @@ jobs:
 
           # cluster-tool runs as root. Copy its kubeconfig to RUNNER_TEMP so
           # the runner user owns it and podman can relabel it for :Z mounts.
-          bash scripts/osac-cluster-kubeconfig "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"
+          scripts/osac-cluster-kubeconfig "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
             bash scripts/osac-compact-dns add "${CLONE_NAME}"
           fi
@@ -559,7 +559,7 @@ jobs:
           # Compact boot may write a usable kubeconfig before its final
           # health gate fails. Stage it so artifact collection can still
           # inspect the clone before teardown.
-          if bash scripts/osac-cluster-kubeconfig \
+          if scripts/osac-cluster-kubeconfig \
               "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"; then
             if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
               bash scripts/osac-compact-dns add \
