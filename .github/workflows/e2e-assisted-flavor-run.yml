@@ -71,63 +71,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch OSAC installer and E2E tests
-        env:
-          OSAC_REF: ${{ inputs.osac-ref }}
-          TEST_SUITE: ${{ inputs.test-suite }}
-        run: |
-          [[ "$TEST_SUITE" =~ ^vmaas(/[a-z0-9][a-z0-9_-]*)*$ ]] || {
-            echo "::error::Choose a nonempty VMaaS E2E suite under tests/e2e/vmaas."
-            exit 2
-          }
-          OSAC_SOURCE="$RUNNER_TEMP/osac-source"
-          git init "$OSAC_SOURCE"
-          git -C "$OSAC_SOURCE" fetch --depth 1 \
-            https://github.com/osac-project/osac.git "$OSAC_REF"
-          git -C "$OSAC_SOURCE" checkout FETCH_HEAD
-          test -d "$OSAC_SOURCE/tests/e2e/vmaas/sanity"
-          [[ -d "$OSAC_SOURCE/tests/e2e/$TEST_SUITE" ]] || {
-            echo "::error::E2E test suite does not exist: $TEST_SUITE"
-            exit 2
-          }
-          OSAC_SHA=$(git -C "$OSAC_SOURCE" rev-parse HEAD)
-          echo "OSAC source: $OSAC_SHA"
-          if [[ -d "$OSAC_SOURCE/osac-installer" ]]; then
-            echo "INSTALLER_DIR=$OSAC_SOURCE/osac-installer" >> "$GITHUB_ENV"
-          else
-            echo "INSTALLER_DIR=$OSAC_SOURCE" >> "$GITHUB_ENV"
-          fi
-          rm -rf tests/
-          cp -r "$OSAC_SOURCE/tests" ./tests
-
-      - name: Validate and bootstrap
-        id: setup
-        uses: ./.github/actions/validate-assisted-and-bootstrap
-        with:
-          test-suite: ${{ inputs.test-suite }}
-          run-id: ${{ github.run_id }}
-
-      - name: Verify Assisted artifact credentials
-        env:
-          CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
-          FLAVOR_NAME: ${{ inputs.flavor-name }}
-          OSAC_NAMESPACE: ${{ inputs.namespace }}
-          ARTIFACT_APP_ID: ${{ secrets.osac-ci-app-id }}
-          ARTIFACT_APP_KEY: ${{ secrets.osac-ci-app-private-key }}
-        run: |
-          [[ -n "$ARTIFACT_APP_ID" && -n "$ARTIFACT_APP_KEY" ]] || {
-            echo "::error::Private diagnostic artifact credentials are required."
-            exit 1
-          }
-          [[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] || {
-            echo "::error::Flavor name must match this workflow run and topology."
-            exit 2
-          }
-          [[ ${#OSAC_NAMESPACE} -le 63 && "$OSAC_NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
-            echo "::error::Invalid OSAC namespace."
-            exit 2
-          }
-
       - name: Bootstrap the ephemeral EC2 box
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
@@ -198,6 +141,63 @@ jobs:
           systemctl enable --now libvirtd
           restorecon -R /var/log/ovn 2>/dev/null || true
           mkdir -p /var/lib/libvirt/images
+
+      - name: Fetch OSAC installer and E2E tests
+        env:
+          OSAC_REF: ${{ inputs.osac-ref }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+        run: |
+          [[ "$TEST_SUITE" =~ ^vmaas(/[a-z0-9][a-z0-9_-]*)*$ ]] || {
+            echo "::error::Choose a nonempty VMaaS E2E suite under tests/e2e/vmaas."
+            exit 2
+          }
+          OSAC_SOURCE="$RUNNER_TEMP/osac-source"
+          git init "$OSAC_SOURCE"
+          git -C "$OSAC_SOURCE" fetch --depth 1 \
+            https://github.com/osac-project/osac.git "$OSAC_REF"
+          git -C "$OSAC_SOURCE" checkout FETCH_HEAD
+          test -d "$OSAC_SOURCE/tests/e2e/vmaas/sanity"
+          [[ -d "$OSAC_SOURCE/tests/e2e/$TEST_SUITE" ]] || {
+            echo "::error::E2E test suite does not exist: $TEST_SUITE"
+            exit 2
+          }
+          OSAC_SHA=$(git -C "$OSAC_SOURCE" rev-parse HEAD)
+          echo "OSAC source: $OSAC_SHA"
+          if [[ -d "$OSAC_SOURCE/osac-installer" ]]; then
+            echo "INSTALLER_DIR=$OSAC_SOURCE/osac-installer" >> "$GITHUB_ENV"
+          else
+            echo "INSTALLER_DIR=$OSAC_SOURCE" >> "$GITHUB_ENV"
+          fi
+          rm -rf tests/
+          cp -r "$OSAC_SOURCE/tests" ./tests
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-assisted-and-bootstrap
+        with:
+          test-suite: ${{ inputs.test-suite }}
+          run-id: ${{ github.run_id }}
+
+      - name: Verify Assisted artifact credentials
+        env:
+          CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
+          FLAVOR_NAME: ${{ inputs.flavor-name }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
+          ARTIFACT_APP_ID: ${{ secrets.osac-ci-app-id }}
+          ARTIFACT_APP_KEY: ${{ secrets.osac-ci-app-private-key }}
+        run: |
+          [[ -n "$ARTIFACT_APP_ID" && -n "$ARTIFACT_APP_KEY" ]] || {
+            echo "::error::Private diagnostic artifact credentials are required."
+            exit 1
+          }
+          [[ "${FLAVOR_NAME}" == "osac-${CLUSTER_TOPOLOGY}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]] || {
+            echo "::error::Flavor name must match this workflow run and topology."
+            exit 2
+          }
+          [[ ${#OSAC_NAMESPACE} -le 63 && "$OSAC_NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+            echo "::error::Invalid OSAC namespace."
+            exit 2
+          }
 
       - name: Stage Assisted secrets
         run: |
