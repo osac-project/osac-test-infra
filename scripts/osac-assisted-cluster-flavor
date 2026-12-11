@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-RUNNER_USER="${OSAC_CALLER_USER:-}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+RUNNER_USER=root
 CLUSTER_TOOL_BIN=/usr/local/bin/cluster-tool
 # Use libvirt's SELinux-labeled image tree for the root-owned run work directory.
 WORK_ROOT=/var/lib/libvirt/images/osac-assisted-cluster-flavor
@@ -24,9 +26,8 @@ libvirt_qemu_user() {
   printf '%s\n' "${configured_user:-qemu}"
 }
 
-[[ "${EUID}" -eq 0 && -n "${RUNNER_USER}" && "${PKEXEC_UID:-}" == "${OSAC_CALLER_UID:-}" &&
-   "$(id -u "${RUNNER_USER}" 2>/dev/null)" == "${PKEXEC_UID:-}" ]] ||
-  fail "This helper must be invoked through osac-privileged."
+[[ "${EUID}" -eq 0 ]] ||
+  fail "This helper must run as root."
 
 case "${ACTION}" in
   check)
@@ -47,10 +48,6 @@ case "${ACTION}" in
       chronyc tracking | grep -Eq '^Leap status[[:space:]]*:[[:space:]]*Normal$' &&
       chronyc accheck 192.168.127.10 | grep -q 'Access allowed' ||
       fail "Host chronyd must be synchronized and serve the Assisted source network."
-    for helper in osac-assisted-cluster-tool cluster-tool-assisted-compact-boot assisted-compact-watchdog.py osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
-      [[ -x "/usr/local/sbin/${helper}" ]] ||
-        fail "Missing /usr/local/sbin/${helper}; run install-osac-privileged-helper.sh."
-    done
     if [[ "$2" == "sno" ]]; then
       [[ -f /etc/haproxy/haproxy.cfg ]] && systemctl is-active --quiet haproxy ||
         fail "SNO clone boot requires a configured, running HAProxy service."
@@ -98,8 +95,13 @@ LIBVIRT_QEMU_GROUP=$(id -gn "${LIBVIRT_QEMU_USER}")
 RUNNER_HOME=$(getent passwd "${RUNNER_USER}" | cut -d: -f6)
 RUNNER_UID=$(id -u "${RUNNER_USER}")
 RUNNER_TEMP_DIR="${PULL_SECRET_FILE%/pull-secret.json}"
-[[ "${RUNNER_TEMP_DIR}" =~ ^${RUNNER_HOME}/action-runners/runner-[1-9][0-9]*/_work/_temp$ ]] ||
-  fail "Pull secret must be in a registered GitHub runner temp directory."
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  [[ "${RUNNER_TEMP_DIR}" == "${RUNNER_TEMP}" ]] ||
+    fail "Pull secret must be in the runner temp directory."
+else
+  [[ "${RUNNER_TEMP_DIR}" =~ ^${RUNNER_HOME}/action-runners/runner-[1-9][0-9]*/_work/_temp$ ]] ||
+    fail "Pull secret must be in a registered GitHub runner temp directory."
+fi
 [[ -d "${RUNNER_TEMP_DIR}" && ! -L "${RUNNER_TEMP_DIR}" &&
    "$(stat -c '%u' -- "${RUNNER_TEMP_DIR}")" == "${RUNNER_UID}" ]] ||
   fail "Runner temp directory is not a runner-owned directory."
@@ -339,7 +341,7 @@ trap cleanup_source_cluster EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-/usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
+/usr/bin/python3 "${SCRIPT_DIR}/osac-copy-runner-secret" \
   "${PULL_SECRET_FILE}" "${SOURCE_PULL_SECRET}"
 PULL_SECRET_FILE="${SOURCE_PULL_SECRET}"
 

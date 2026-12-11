@@ -43,7 +43,7 @@ on:
         type: string
         default: "4.22"
       runner-label:
-        description: "Self-hosted runner label; use osac-ci-large for Assisted flavor builds"
+        description: "Runner label to run the Assisted flow on, typically the per-run ephemeral EC2 JIT runner label"
         required: false
         type: string
         default: "osac-ci-large"
@@ -107,7 +107,7 @@ jobs:
           test-suite: ${{ inputs.test-suite }}
           run-id: ${{ github.run_id }}
 
-      - name: Check Assisted flavor runner helper
+      - name: Verify Assisted artifact credentials
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
           FLAVOR_NAME: ${{ inputs.flavor-name }}
@@ -123,40 +123,105 @@ jobs:
             echo "::error::Flavor name must match this workflow run and topology."
             exit 2
           }
-          if ! podman info >/dev/null; then
-            echo "::error::The runner user cannot use rootless Podman. Configure user namespaces before running this workflow."
-            exit 1
-          fi
-          for tool in helm jq yq; do
-            command -v "$tool" >/dev/null || { echo "::error::$tool is required on the runner."; exit 1; }
-          done
           [[ ${#OSAC_NAMESPACE} -le 63 && "$OSAC_NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
             echo "::error::Invalid OSAC namespace."
             exit 2
           }
-          for helper in osac-privileged osac-assisted-cluster-flavor osac-assisted-cluster-tool \
-                        cluster-tool-assisted-compact-boot assisted-compact-watchdog.py \
-                        osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
-            cmp -s "scripts/$helper" "/usr/local/sbin/$helper" || {
-              echo "::error::Runner helper $helper is stale; reinstall the root-owned helpers before running."
-              exit 1
-            }
-          done
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor check "${CLUSTER_TOPOLOGY}"
-          bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
 
-      - name: Stage local Assisted secrets
-        uses: ./.github/actions/stage-local-assisted-secrets
-
-      - name: Prune expired Assisted flavors
-        # Captured Assisted flavors are kept local to this runner and would
-        # otherwise accumulate until the disk-space gate fails every run.
-        # Only flavors named osac-{sno,mno}-<run-id>-<attempt> older than
-        # seven days are deleted. A prune failure only warns; the disk-space
-        # gate before flavor creation still blocks the run when space is low.
+      - name: Bootstrap the ephemeral EC2 box
+        env:
+          CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
         run: |
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged prune-flavors 7 || \
-            echo "::warning::Could not prune expired Assisted flavors; the disk-space gate will still block this run if space is low."
+          set -euxo pipefail
+          [[ "${EUID}" -eq 0 ]] || { echo "::error::This job must run as root." >&2; exit 1; }
+
+          # --- System packages ---
+          dnf install -y \
+            git make jq unzip python3 python3-pip \
+            podman libvirt-daemon libvirt-client libguestfs-tools qemu-img \
+            chrony haproxy NetworkManager-dnsmasq \
+            openssh-clients policycoreutils net-tools iproute
+
+          # --- OpenShift CLI (version-matched with the host tooling) ---
+          curl --retry 5 --retry-delay 2 -Lsf \
+            "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz" \
+            | tar xz --no-same-owner -C /usr/local/bin oc kubectl
+
+          curl --retry 5 --retry-delay 2 -Lsf -o /tmp/helm.tgz \
+            "https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz"
+          tar xzf /tmp/helm.tgz -C /tmp linux-amd64/helm
+          install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+
+          curl --retry 5 --retry-delay 2 -Lsf -o /usr/local/bin/yq \
+            "https://github.com/mikefarah/yq/releases/download/v4.47.1/yq_linux_amd64"
+          chmod 0755 /usr/local/bin/yq
+
+          curl --retry 5 --retry-delay 2 -Lsf -o /usr/local/bin/kind \
+            "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64"
+          chmod 0755 /usr/local/bin/kind
+
+          python3 -m pip install --ignore-installed strato-skipper==2.0.2
+          for f in /usr/local/bin/oc /usr/local/bin/kubectl /usr/local/bin/helm /usr/local/bin/yq /usr/local/bin/kind; do
+            restorecon -F "$f" || true
+          done
+
+          curl --retry 5 --retry-delay 2 -Lsf -o /tmp/terraform.zip \
+            "https://releases.hashicorp.com/terraform/1.9.2/terraform_1.9.2_linux_amd64.zip"
+          unzip -o /tmp/terraform.zip -d /usr/local/bin terraform
+          chmod 0755 /usr/local/bin/terraform
+
+          # --- cluster-tool (fresh install, fresh client keypair) ---
+          curl --retry 5 --retry-delay 2 -Lsf -o /usr/local/bin/cluster-tool \
+            "https://github.com/openshift-assisted/cluster-tool/releases/latest/download/cluster-tool-linux-amd64"
+          chmod 0755 /usr/local/bin/cluster-tool
+          cluster-tool connect local --host local --data-path /var/lib/cluster-tool
+          cluster-tool setup client
+
+          # --- NTP: serve the Assisted source network ---
+          if ! grep -q '^[[:space:]]*allow[[:space:]]\+192.168.127' /etc/chrony.conf; then
+            printf '\n# Assisted source cluster network\nallow 192.168.127.0/24\n' >> /etc/chrony.conf
+            systemctl restart chronyd
+          fi
+          systemctl enable --now chronyd
+          chronyc tracking | grep -E 'Leap status'
+
+          # --- HAProxy (SNO clone boot requires a running instance) ---
+          # cluster-tool manages clone backends in this file and rewrites it
+          # on first boot; the base layout makes the strip/scan work.
+          if ! grep -q 'default_backend api-' /etc/haproxy/haproxy.cfg 2>/dev/null; then
+            install -m 0644 infra/assisted/haproxy-base.cfg /etc/haproxy/haproxy.cfg
+          fi
+          setsebool -P haproxy_connect_any 1
+          systemctl enable --now haproxy
+
+          # --- libvirt and SELinux ---
+          systemctl enable --now libvirtd
+          restorecon -R /var/log/ovn 2>/dev/null || true
+          mkdir -p /var/lib/libvirt/images
+
+      - name: Stage Assisted secrets
+        run: |
+          set -euo pipefail
+          install -m 0600 /root/assisted-secrets/pull-secret.json "${RUNNER_TEMP}/pull-secret.json"
+          install -m 0600 /root/assisted-secrets/aap-license.zip "${RUNNER_TEMP}/aap-license.zip"
+          jq -e '(.auths | type == "object")' "${RUNNER_TEMP}/pull-secret.json" > /dev/null
+          python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "${RUNNER_TEMP}/aap-license.zip"
+          # Keep the exact bytes used by this run for the artifact release gate.
+          install -m 0600 "${RUNNER_TEMP}/pull-secret.json" "${RUNNER_TEMP}/assisted-release-gate-secret.json"
+          echo "REGISTRY_AUTH_FILE=${RUNNER_TEMP}/pull-secret.json" >> "${GITHUB_ENV}"
+          echo "OSAC_ASSISTED_RELEASE_GATE_SECRET=${RUNNER_TEMP}/assisted-release-gate-secret.json" >> "${GITHUB_ENV}"
+
+      - name: Verify Assisted prerequisites
+        env:
+          CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          if ! podman info >/dev/null; then
+            echo "::error::Root Podman is not working on this box."
+            exit 1
+          fi
+          bash scripts/osac-assisted-cluster-flavor check "${CLUSTER_TOPOLOGY}"
+          bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
 
       - name: Create Assisted Test Infra cluster and capture flavor
         env:
@@ -175,7 +240,7 @@ jobs:
           exec 9>"${FLAVOR_LOCK}"
           flock --exclusive 9
           echo "Acquired flavor lock."
-          if ! /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool flavors 9>&- \
+          if ! python3 /usr/local/bin/cluster-tool flavors 9>&- \
               | awk -v flavor="${FLAVOR_NAME}" '$1 == flavor { found = 1 } END { exit !found }'; then
             echo "ERROR: Captured local flavor '${FLAVOR_NAME}' was not found." >&2
             exit 1
@@ -185,9 +250,9 @@ jobs:
           echo "Released flavor lock."
 
           # Destroy any leftover clone from a previous run attempt.
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}"
+          bash scripts/osac-assisted-cluster-tool destroy "${CLONE_NAME}"
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}"
+            bash scripts/osac-compact-dns remove "${CLONE_NAME}"
           fi
 
       - name: Boot cluster clone
@@ -203,11 +268,14 @@ jobs:
           # privileged process doesn't keep the lock alive after cancellation.
           exec 9>"${FLAVOR_LOCK}"
           flock --shared 9
+          eval "$(ssh-agent -s)"
+          ssh-add -q /root/.config/cluster-tool/cluster-tool.key
+          trap 'kill "${SSH_AGENT_PID}" 2>/dev/null || true' EXIT
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged compact-boot \
+            bash scripts/cluster-tool-assisted-compact-boot \
               "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}" 9>&-
           else
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool boot \
+            bash scripts/osac-assisted-cluster-tool boot \
               "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}" 9>&-
           fi
           exec 9>&-
@@ -216,9 +284,9 @@ jobs:
 
           # cluster-tool runs as root. Copy its kubeconfig to RUNNER_TEMP so
           # the runner user owns it and podman can relabel it for :Z mounts.
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged kubeconfig "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"
+          bash scripts/osac-cluster-kubeconfig "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns add "${CLONE_NAME}"
+            bash scripts/osac-compact-dns add "${CLONE_NAME}"
           fi
           chmod 600 "$RUNNER_TEMP/kubeconfig"
 
@@ -475,10 +543,10 @@ jobs:
           # Compact boot may write a usable kubeconfig before its final
           # health gate fails. Stage it so artifact collection can still
           # inspect the clone before teardown.
-          if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged kubeconfig \
+          if bash scripts/osac-cluster-kubeconfig \
               "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"; then
             if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-              /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns add \
+              bash scripts/osac-compact-dns add \
                 "${CLONE_NAME}" || true
             fi
           fi
@@ -506,7 +574,7 @@ jobs:
         if: always() && !cancelled()
         uses: ./.github/actions/upload-artifacts
         with:
-          artifact-name: osac-logs-full-install-${{ github.run_id }}
+          artifact-name: osac-logs-assisted-flavor-${{ github.run_id }}
           known-secret-files: ${{ env.OSAC_ASSISTED_RELEASE_GATE_SECRET }}
           require-known-secret-files: "true"
           private-repo: osac-project/osac-ci-artifacts

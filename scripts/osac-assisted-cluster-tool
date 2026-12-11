@@ -4,17 +4,18 @@
 # arbitrary cluster-tool arguments.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 CLUSTER_TOOL=/usr/local/bin/cluster-tool
-RUNNER_USER="${OSAC_CALLER_USER:-}"
+RUNNER_USER=root
 
 fail() {
   echo "ERROR: $*" >&2
   exit 1
 }
 
-[[ "${EUID}" -eq 0 && -n "${RUNNER_USER}" && "${PKEXEC_UID:-}" == "${OSAC_CALLER_UID:-}" &&
-   "$(id -u "${RUNNER_USER}" 2>/dev/null)" == "${PKEXEC_UID:-}" ]] ||
-  fail "This helper must be invoked through osac-privileged."
+[[ "${EUID}" -eq 0 ]] ||
+  fail "This helper must run as root."
 [[ -x "${CLUSTER_TOOL}" ]] || fail "cluster-tool is not installed at ${CLUSTER_TOOL}."
 
 validate_flavor() {
@@ -208,13 +209,13 @@ case "${1:-}" in
         fail "Invalid runner temp directory: ${dir}"
     done
     [[ -f "${secret}" && ! -L "${secret}" && -s "${secret}" &&
-       "$(stat -c '%u' -- "${temp_dir}")" == "${OSAC_CALLER_UID}" &&
-       "$(stat -c '%u' -- "${secret}")" == "${OSAC_CALLER_UID}" ]] ||
+       "$(stat -c '%u' -- "${temp_dir}")" == "0" &&
+       "$(stat -c '%u' -- "${secret}")" == "0" ]] ||
       fail "Pull secret must be a runner-owned regular file in RUNNER_TEMP."
     secret_dir=$(mktemp -d /run/osac-assisted-secret.XXXXXXXX)
     chmod 0700 "${secret_dir}"
     trap 'rm -rf -- "${secret_dir}"' EXIT
-    /usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
+    /usr/bin/python3 "${SCRIPT_DIR}/osac-copy-runner-secret" \
       "${secret}" "${secret_dir}/pull-secret.json"
     /usr/bin/python3 "${CLUSTER_TOOL}" boot \
       --flavor "$2" --name "$3" --pull-secret "${secret_dir}/pull-secret.json"

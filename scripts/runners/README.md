@@ -204,97 +204,76 @@ jobs:
       - run: echo "Running on self-hosted runner"
 ```
 
-### Assisted flavor workflow on restricted runners
+### Assisted flavor workflow on ephemeral EC2 runners
 
-The on-demand Assisted flavor workflow runs on the `osac-ci-large` label.
-Its default E2E selection is the real `tests/e2e/vmaas/sanity` suite from the
-OSAC monorepo. The `test-suite` input accepts only existing VMaaS suites under
-`tests/e2e/vmaas`; the job records the source commit SHA. The `osac-ref` input
-selects one commit for both installation and E2E tests.
-It uses a fixed root-owned helper through polkit for source-cluster creation,
-flavor capture, cluster-tool operations, and kubeconfig staging. The on-demand
-workflow keeps captured flavors local and does not publish images. Diagnostics
-are collected before clone teardown, then scanned and sent to the existing
-private artifact repository. The caller needs the `OSAC_CI_APP_ID` and
+The on-demand Assisted flavor workflow provisions a fresh `c5n.metal`
+EC2 instance for every run, registers it as a single-use (JIT) runner,
+bootstraps it fully as root (libvirt, cluster-tool with a fresh keypair
+generated per run, kind, skipper, Terraform, Helm, `yq`, the OpenShift CLI,
+chronyd, and HAProxy), runs the assist flow there, and terminates the
+instance when the run ends. No pet runner is provisioned; the AMI is a stock
+image with no pre-baked Assisted tooling.
+
+Its default E2E selection is the real `tests/e2e/vmaas/sanity` suite from
+the OSAC monorepo. The `test-suite` input accepts only existing VMaaS suites
+under `tests/e2e/vmaas`; the job records the source commit SHA. The
+`osac-ref` input selects one commit for both installation and E2E tests.
+
+Secrets come from Vault (`secret/data/osac/e2e/pull-secret` and
+`secret/data/osac/e2e/aap-license`), fetched on the orchestrator and pushed
+to the ephemeral box over SSH before the flow starts. The job never writes
+secrets to GitHub artifacts. Diagnostics are collected before clone teardown,
+then scanned and sent to the existing private artifact repository; the
+artifacts upload needs the `OSAC_CI_APP_ID` and
 `OSAC_CI_APP_PRIVATE_KEY` organization secrets for that upload.
-On cancellation, clone teardown takes priority and diagnostic upload is skipped.
-Provision the runner account with `~/.config/osac-assisted/pull-secret.json`
-and `~/.config/osac-assisted/aap-license.zip`, owned by that account with mode
-`0600`. The containing directory must be owned by the account with mode `0700`.
-The job copies them into its temporary workspace and stages pull-secret
-registry auth through the helper. The runner and root Podman auth paths are
-scoped to the workflow run; existing shared registry logins are left in place.
-This path does not use Vault or snapshot registry credentials.
-At staging time the job also writes a run-scoped snapshot,
-`assisted-release-gate-secret.json`, into its temporary workspace. The
-artifact release gate redacts by exact value using that snapshot, not the
-provisioned source, so the provisioned source rotating mid-run cannot leave
-the credential the run actually used uncensored; publication fails if the
-snapshot is unavailable. The workflow removes the snapshot after the upload
-step finishes (whether it succeeds or the job is cancelled).
-The helper loads root's cluster-tool key into a short-lived SSH agent for
-source capture and clone boot.
-For MNO boots, its root-owned watchdog approves only CSRs whose signer,
-requester, and certificate subject match the captured source nodes. Kubelet
-serving requests must also have the expected source-node DNS name and IP SAN.
+On cancellation, clone teardown takes priority and diagnostic upload is
+skipped. The release gate redacts by exact value using a run-scoped snapshot
+(`assisted-release-gate-secret.json`) created on the box at staging time, so
+the provisioned source rotating mid-run cannot leave the credential the run
+actually used uncensored; publication fails if the snapshot is unavailable.
+The workflow removes the snapshot after the upload step finishes.
+
+The job loads cluster-tool's per-run key into a short-lived SSH agent for
+source capture and clone boot. SNO boot uses HAProxy on the box to serve the
+clone API at the standard SNO port.
+
+For MNO boots, a root-run watchdog approves only CSRs whose signer, requester,
+and certificate subject match the captured source nodes. Kubelet serving
+requests must also have the expected source-node DNS name and IP SAN.
 The watchdog also replaces captured etcd member IPs after all three clone
 nodes are Ready, restarts the etcd operator to load them, replaces stale
 OVN/MCO pods, and clears transient MCD API errors when the
-clone's node identity and rendered configuration already match. The captured
-source prefix is stored in the helper's root-owned run directory.
-The compact clone rewrite retries API errors when updating the three new node
-objects; each command has a five-minute limit.
-If two masters claim the API VIP, the rewrite disables keepalived on a master
-whose local VIP cannot serve the API while another master can.
+clone's node identity and rendered configuration already match.
+The compact clone rewrite retries API errors when updating the three new
+node objects; each command has a five-minute limit.
+If two masters claim the API VIP, the rewrite disables keepalived on a
+master whose local VIP cannot serve the API while another master can.
 On MNO clones, the job lowers the memory requests of the installer-provided
 CoreDNS, HAProxy, and Keepalived static pods from 200 MiB to 16 MiB per
-container when present. It waits for each master's active pods to become Ready
-before proceeding; a disabled duplicate Keepalived pod is excluded.
+container when present. It waits for each master's active pods to become
+Ready before proceeding; a disabled duplicate Keepalived pod is excluded.
 The MNO E2E suite runs with one pytest worker so 8-GiB test VMs do not compete
 for the remaining node capacity. Before tests, it creates the test tenant,
 waits for its local StorageClass, and pins that class to the Ready master with
-at least 8,628 MiB of unreserved memory. This keeps an 8-GiB VM's local disk
+at least 8,500 MiB of unreserved memory. This keeps an 8-GiB VM's local disk
 on a node that can also schedule its 8,500-MiB launcher. SNO keeps the
 standard four workers.
-Provision each eligible runner host once as root with:
 
-```bash
-./scripts/install-osac-privileged-helper.sh github-runner
-```
+The workflow checks free space on the cluster-tool filesystem before
+creating the source cluster and again after booting the test clone: at
+least 160 GiB for SNO or 240 GiB for MNO. These limits leave room for the
+installer and E2E test VMs. A run exits before installation when the host
+has less space.
 
-For a test under a different account, pass that account instead (for example,
-`./scripts/install-osac-privileged-helper.sh kni`).
-The installer authorizes only the named user to invoke the fixed helper via
-polkit. Assisted jobs invoke it with `pkexec --disable-internal-agent`; they
-do not call sudo. Host package setup, libvirt configuration, and DNS service
-setup remain administrator provisioning tasks. The workflow checks for the
-helper and compares its installed files with this checkout before creating
-resources. Re-run the root install command after helper files change.
+Each run creates its own fresh source cluster. The captured flavor remains
+in the ephemeral box's local cluster-tool store only until the instance is
+terminated; nothing persists across runs.
 
-The host also needs the pinned cluster-tool at `/usr/local/bin/cluster-tool`
-with root's cluster-tool configuration, plus `kind`, `skipper`, Podman,
-Terraform, Helm, `yq`, and the OpenShift CLI. SNO clone boot needs a configured
-HAProxy service. The Assisted job builds its container image in the run; it
-does not run Assisted Test Infra's system-changing `make setup` target.
-The host's chronyd must be synchronized and allow NTP requests from the
-Assisted source network (`192.168.127.0/24`). The workflow points the source
-cluster at that network's host gateway (`192.168.127.1`) for time sync.
-The runner account must also be able to run rootless Podman. The workflow
-checks `podman info` as that account before it creates any cluster resources.
-Resolve any rootless Podman startup error on the host before starting an
-end-to-end run.
-The Assisted workflow checks free space on the cluster-tool overlay
-filesystem before creating the source cluster and again after booting the
-test clone: at least 160 GiB for SNO or 240 GiB for MNO. These limits leave
-room for the installer and E2E test VMs. A run exits before installation when
-the host has less space.
-Captured Assisted flavors are kept local to the runner, so the workflow
-prunes flavors named `osac-<topology>-<run-id>-<attempt>` that are older than
-seven days before creating each new source cluster; foreign and shared flavors
-(such as `mno-3node-24gb`) are never matched. A prune failure only warns; the
-disk-space gate still blocks the run when space is low. To reclaim space
-manually or adjust the window, run
-`pkexec --disable-internal-agent /usr/local/sbin/osac-privileged prune-flavors <days>`.
+Provision nothing on the box beyond the AMI's defaults: the workflow
+bootstraps everything (packages, cluster-tool, chrony allow rule, HAProxy)
+on every run. It does not use Vault or snapshot registry credentials on the
+box; the pull secret consumed there is the one staged from Vault at run
+time.
 
 ## Remove Runners
 
