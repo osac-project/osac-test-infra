@@ -124,11 +124,24 @@ jobs:
           cluster-tool setup client
 
           # --- NTP: serve the Assisted source network ---
+          # local stratum 8 gives chronyd an immediate valid local source so a
+          # fresh box reports "Leap status: Normal" without waiting for external
+          # sync (matches the fleet NTP layout used by the persistent runners).
+          if ! grep -q '^[[:space:]]*local[[:space:]]\+stratum' /etc/chrony.conf; then
+            printf '\nlocal stratum 8\nmanual\n' >> /etc/chrony.conf
+          fi
           if ! grep -q '^[[:space:]]*allow[[:space:]]\+192.168.127' /etc/chrony.conf; then
             printf '\n# Assisted source cluster network\nallow 192.168.127.0/24\n' >> /etc/chrony.conf
-            systemctl restart chronyd
           fi
           systemctl enable --now chronyd
+          systemctl restart chronyd
+          # Wait for chronyd to report a valid (Normal) leap state.
+          for ((attempt = 1; attempt <= 30; attempt++)); do
+            if chronyc tracking | grep -Eq 'Leap status[[:space:]]*:[[:space:]]*Normal'; then
+              break
+            fi
+            sleep 5
+          done
           chronyc tracking | grep -E 'Leap status'
 
           # --- HAProxy (SNO clone boot requires a running instance) ---
