@@ -81,7 +81,7 @@ jobs:
           # --- System packages ---
           dnf install -y \
             git make jq unzip python3 python3-pip \
-            podman libvirt-daemon libvirt-client libguestfs-tools qemu-img \
+            podman libvirt-daemon libvirt-client libguestfs qemu-img \
             chrony haproxy dnsmasq \
             openssh-clients policycoreutils net-tools iproute
 
