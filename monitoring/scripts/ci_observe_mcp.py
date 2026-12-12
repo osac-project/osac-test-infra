@@ -479,8 +479,13 @@ class ExporterError(Exception):
 
 
 def fetch_json(config: Config, path: str) -> tuple[int, object]:
+    # 300 s: the exporter's shared window parse (see ci_observe_insights'
+    # FACTS_CACHE_SECONDS) costs a cold 30-day window more than a minute,
+    # and since the parse is shared, the wait buys every later caller a
+    # cache hit. A shorter read timeout turns that into a wrong
+    # "not answerable" while the work is still being done once.
     try:
-        answer = requests.get(f"{config.exporter_url}{path}", timeout=120)
+        answer = requests.get(f"{config.exporter_url}{path}", timeout=300)
     except requests.RequestException as error:
         raise ExporterError(f"the exporter at {config.exporter_url} did not answer: {error}") from error
     try:
@@ -814,7 +819,8 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "time_to_result",
-        "Time to result (median, p90, mean), the runner wait and runner hours.",
+        "Time to result (median, p90, mean), the runner wait and runner hours. Ask 'how long do runs"
+        " take', 'is the suite slower than last week' or 'how long did the runner wait take' here.",
         "time",
         _rows_of("totals"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -822,7 +828,8 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "slowest_tests",
-        "The tests that take the most time in the window.",
+        "The tests that take the most time in the window. Ask 'which tests are slowest' or 'what is"
+        " the slowest test of the suite' here.",
         "tests",
         _rows_of("tests"),
         "ci-observe-home", "ci-observe-e28094-overview",
@@ -832,7 +839,8 @@ TOOLS: list[Tool] = [
         "time_phases",
         "Where a run's time goes, phase by phase (queue, setup, cluster, build, install, tests,"
         " teardown): each phase's median and mean per run and its share of the run, from the"
-        " job and step timelines.",
+        " job and step timelines. Ask 'which phase is slow' or 'where does the run spend its"
+        " time' here.",
         "time",
         _rows_of("phases"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -841,7 +849,8 @@ TOOLS: list[Tool] = [
     _insight_tool(
         "waits",
         "What the tests waited on the product for, from the in-test spans: each wait's resource"
-        " kind and what it waited for, how often, and how long in total and per run.",
+        " kind and what it waited for, how often, and how long in total and per run. Ask 'what"
+        " did the tests wait for' or 'what product resource slowed the suite' here.",
         "waits",
         _rows_of("waits"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -1366,10 +1375,12 @@ def _ci_queue(config: Config, arguments: dict) -> Answer:
         rate_limit = body.get("rate_limit") if isinstance(body.get("rate_limit"), dict) else {}
         runners = body.get("runners") if isinstance(body.get("runners"), dict) else {}
         queued_by_repo = body.get("queued_by_repo") if isinstance(body.get("queued_by_repo"), dict) else {}
+        zombie_by_repo = body.get("zombie_by_repo") if isinstance(body.get("zombie_by_repo"), dict) else {}
         in_progress_by_repo = (body.get("in_progress_by_repo")
                                if isinstance(body.get("in_progress_by_repo"), dict) else {})
         headline = {
             "queued_org": body.get("queued_org"),
+            "zombie_org": body.get("zombie_org"),
             "in_progress_org": body.get("in_progress_org"),
             "actions_api_remaining": rate_limit.get("actions_api_remaining"),
             "runner_api_remaining": rate_limit.get("runner_api_remaining"),
@@ -1377,17 +1388,30 @@ def _ci_queue(config: Config, arguments: dict) -> Answer:
             "runners_busy": runners.get("busy"),
         }
         per_repo = [
-            {"repo": repo, "queued": queued_by_repo.get(repo), "in_progress": in_progress_by_repo.get(repo)}
-            for repo in sorted(set(queued_by_repo) | set(in_progress_by_repo))
+            {"repo": repo, "queued": queued_by_repo.get(repo), "zombie": zombie_by_repo.get(repo),
+             "in_progress": in_progress_by_repo.get(repo)}
+            for repo in sorted(set(queued_by_repo) | set(zombie_by_repo) | set(in_progress_by_repo))
         ]
         # An all-null headline means the document said why it holds no numbers
-        # (a Prometheus the exporter could not read); six nulls would read as
-        # an empty -- and healthy -- queue.
+        # (a Prometheus the exporter could not read); seven nulls would read
+        # as an empty -- and healthy -- queue.
         every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo
         total = len(every)
         rows, cut = _capped(every, "rows (the queue headline, then one row per repository)",
                             "the headline, then the repositories by name")
         notes += cut
+        zombies = body.get("zombie_org")
+        if isinstance(zombies, int) and zombies > 0:
+            # The one discrepancy an investigator will otherwise hit: this
+            # answer's queued is smaller than GitHub's own status=queued
+            # total, on purpose, and the reason belongs in the answer, not
+            # only in the about row.
+            notes.append(
+                f"{zombies} zombie run(s) are excluded from 'queued': queued on GitHub for over the "
+                "zombie grace with no jobs ever created (outage artifacts that will never run), so "
+                "GitHub's own status=queued total still counts them. See the zombie columns, not a "
+                "contradiction."
+            )
         if not rows:
             not_answerable = "; ".join(notes) or "the fleet queue document holds no numbers"
     return Answer(
@@ -1426,10 +1450,13 @@ TOOLS.extend([
     Tool(
         name="ci_queue",
         description="The workflow queue and its capacity right now: queued and in-progress runs"
-                    " org-wide and per repository, both GitHub API rate limits, and how many runners"
-                    " are online and busy. Ask 'why is nothing running' here: a deep queue with idle"
-                    " runners, a deep queue with everything busy, and a spent rate limit each mean"
-                    " something different.",
+                    " org-wide and per repository, the zombie runs queued excludes (stuck queue"
+                    " entries GitHub never created jobs for, which will never run -- so this"
+                    " answer's queued can honestly read less than GitHub's own totals), both"
+                    " GitHub API rate limits, and how many runners are online and busy. Ask"
+                    " 'why is nothing running' here: a deep queue with idle runners, a deep"
+                    " queue with everything busy, zombies making GitHub's queue look deep, and"
+                    " a spent rate limit each mean something different.",
         schema={"type": "object", "properties": {}, "required": []},
         handler=_ci_queue,
     ),
