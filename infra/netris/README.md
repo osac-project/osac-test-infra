@@ -222,7 +222,6 @@ The PR E2E commands use the same split:
 |---|---|---|---|---|
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
-| `/test stretched-netris` | `full` | `stretched` | `full-ci` | `E2E / Stretched Netris Full Install` |
 | `/test vmaas-netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris VAST Full Install` |
 
 `vmaas-netris-vast` is manual-only in the policy (checkbox or `/test vmaas-netris-vast`) and also runs nightly from `e2e-vmaas-netris-vast-caller.yml`; no pull request runs it automatically.
@@ -450,7 +449,7 @@ The full-profile invocation is:
 make e2e INFRA=netris DEPLOY_SUITE=full EXTRA_VARS="$IMG"
 ```
 
-`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflow exposes `bmaas-netris`, `vmaas-netris`, and `stretched-netris`; the stretched check runs only the shared-subnet BMI/ComputeInstance test.
+`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflows expose `bmaas-netris` and `vmaas-netris`; the stretched suite runs only by hand.
 
 Suite fixtures create their own tenant `VirtualNetwork`, `Subnet`, `SecurityGroup`, and `ExternalIPPool` resources. Lab setup owns the cluster/fabric prerequisites and must not pre-create fixture-owned tenant resources. PodNetwork route advertisements support shared-subnet VMaaS/BMaaS traffic. Only the out-of-job `external_ip/` and `references/` tests of older osac checkouts require a separately provisioned and acknowledged route/return path for `172.27.0.0/16`; enable `ocp_vmaas_external_ip_tests_enabled` only after verifying that path. The NAT and ExternalIP tests of the main module and the billing files use the routed `198.51.100.24/29` pool and do not.
 

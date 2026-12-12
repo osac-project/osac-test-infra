@@ -71,9 +71,3 @@ jobs:
     # a nightly caller (e2e-vmaas-netris-vast-caller.yml), which is independent
     # of pull requests.
     manual_only: true
-  e2e-stretched-netris:
-    kind: e2e
-    check: "E2E / Stretched Netris Full Install"
-    suite: stretched-netris
-    workflow: e2e-pr-stretched-netris.yml  # a run of its own, started by the decision
-    manual_only: true
