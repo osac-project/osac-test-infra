@@ -42,7 +42,7 @@ from prometheus_client import (
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases
 from ci_observe_capture_view import CIObserveCaptureView
-from ci_observe_insights import CIObserveInsights
+from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
 from ci_observe_runs import CIObserveRuns
 import github_credentials
@@ -170,6 +170,20 @@ GAP_CHECK_VERIFIES_PER_PASS = int(os.getenv("GAP_CHECK_VERIFIES_PER_PASS", "4"))
 # and re-stores every run whose GitHub attempt is newer than the stored one:
 # with two repos and 29 days, each day is swept about once a day.
 GAP_CHECK_ATTEMPT_SWEEPS_PER_PASS = int(os.getenv("GAP_CHECK_ATTEMPT_SWEEPS_PER_PASS", "3"))
+
+# The central Prometheus the CI Fleet dashboards read (the org-runner
+# exporter, node_exporter and the textfile collector publish the fleet
+# metrics there). Distinct from CI_OBSERVE_METRICS_URL, which is the
+# ci-observe LGTM bundle's own Prometheus and holds capture telemetry, not
+# fleet metrics. The /api/fleet/* endpoints run pinned instant queries
+# here; the exporter container shares the host's loopback (Network=host),
+# so the default reaches it.
+FLEET_PROMETHEUS_URL = os.getenv("CI_OBSERVE_PROMETHEUS_URL", "http://127.0.0.1:9091")
+# A fleet snapshot is one read, no matter how many dashboards and MCP
+# questions ask for it inside this window (three fleet endpoints share
+# their runner queries through the same cache).
+FLEET_CACHE_SECONDS = float(os.getenv("FLEET_CACHE_SECONDS", "30"))
+FLEET_HTTP_TIMEOUT_SECONDS = 10
 
 # ---------------------------------------------------------------------------
 # Prometheus metrics
@@ -1650,6 +1664,12 @@ class WorkflowExporter:
         # failure and test pages (ci_observe_insights.py): read-only over
         # this DB and trends.db, cached per parameter set.
         self._insights = CIObserveInsights(DB_FILE, os.path.join(CACHE_DIR, "trends.db"))
+        # The fleet endpoints' instant-query results (see the fleet block
+        # below): {query text: (read at, result list)}. A read that failed
+        # is not cached -- the next request retries; the HTTP handler is
+        # threaded, so every read and write holds the lock.
+        self._fleet_cache = {}
+        self._fleet_cache_lock = threading.Lock()
         self._init_db()
 
     # -- SQLite persistence ---------------------------------------------------
@@ -6526,6 +6546,705 @@ class WorkflowExporter:
 
     # --- ci-observe insights (end) ------------------------------------------
 
+    # --- ci-observe alert history (begin): single additive block -------------
+    #
+    # GET /api/ci-observe/alerts-history?days=<n>&end=<date|time>
+    # The record behind "did an alert fire during this window": every alert
+    # episode the recorder (ci_observe_alerts.py, run by the
+    # ci-observe-alerts timer about once a minute) observed whose lifetime
+    # overlaps the window, and the episode counts per alertname. Why a
+    # record at all: Prometheus's /api/v1/alerts answers only what is
+    # firing now, so an alert that lives twenty minutes is invisible to a
+    # coarse query step -- the December 9-12 storm's three DiskAlmostFull
+    # firings on the monitoring host (10-20 minutes each) read as "no
+    # alerts fired" to a later one-hour-step investigation. The recorder
+    # writes what it sees minute by minute into trends.db's alerts_history;
+    # this endpoint answers windows from that record.
+    #
+    # An episode row is honest about what the recorder knows: active_since
+    # is Prometheus's activeAt (when the alert became active), seen_until is
+    # the last poll that saw it alive -- NOT the resolve instant, which no
+    # poll observed; the recorder resolves an episode to within about a
+    # minute of that stamp. state is the last state observed (firing or
+    # pending).
+    #
+    # Always 200 with the full shape, like the fleet documents: a missing
+    # recorder is a loud note, never an empty success -- a window with no
+    # episode says since when the record holds episodes and when the
+    # recorder last polled, so "no alerts" stays distinguishable from "the
+    # recorder is not running".
+
+    # The recorder polls about once a minute; a last successful pass this
+    # old means the timer is not running, or every poll since was refused
+    # (the pass is recorded only on a poll Prometheus answered) -- either
+    # way the record is missing whatever fired after the last pass.
+    ALERTS_STALE_MINUTES = 5
+
+    @staticmethod
+    def _alerts_first(params, name, default=""):
+        """The first value of a query parameter, the insights windows' rule."""
+        values = params.get(name) if hasattr(params, "get") else None
+        return (values[0] if values else default) or default
+
+    @staticmethod
+    def _alerts_duration(seconds):
+        """A short human span for a row's window text: 20m, 3h05m, 1d2h."""
+        seconds = max(0, int(seconds))
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes = rest // 60
+        if days:
+            return f"{days}d{hours}h"
+        if hours:
+            return f"{hours}h{minutes:02d}m"
+        return f"{minutes}m"
+
+    @classmethod
+    def _alerts_window_text(cls, row, still_live):
+        """One episode's lifetime as a person reads it: the stamps and the
+        span, and -- because seen_until is "alive as of", not the resolve
+        instant -- the difference between an episode the last poll still
+        saw and one a poll stopped seeing. An unreadable stamp is a corrupt
+        row, and the window says so instead of raising through the handler
+        thread -- the episode itself still answers."""
+        active, seen = row["active_since"], row["seen_until"]
+        active_at, seen_at = ci_observe_phases.parse_time(active), ci_observe_phases.parse_time(seen)
+        if active_at is None or seen_at is None:
+            return f"its stamps cannot be read (active {active!r}, seen {seen!r})"
+        span = cls._alerts_duration((seen_at - active_at).total_seconds())
+        if still_live:
+            return f"firing since {active}, alive as of {seen} ({span})"
+        # seen_until is the last poll that saw the alert; it resolved
+        # within about a minute after it.
+        return f"fired {active} to {seen} ({span})"
+
+    def get_ci_observe_alerts_history_json(self, params):
+        """The /api/ci-observe/alerts-history document: one row per alert
+        episode overlapping the window (newest active_since first), the
+        episode counts per alertname, and the recorder's health in the
+        notes."""
+        now = datetime.now(timezone.utc)
+        notes = []
+        # The window: days (default 7, at most the 90 the record keeps) and
+        # the optional end, read exactly like an insights window (a UTC date
+        # or time; a value in the future is clamped to now with a note, an
+        # unreadable one leaves the window ending now with a note). A days
+        # value that is not a whole number, or one past the record's bounds,
+        # is named in the notes and never silently rewritten -- a visitor who
+        # asked for the wrong window must not be answered as if they had
+        # asked for another.
+        days = DEFAULT_DAYS
+        asked_days = self._alerts_first(params, "days")
+        if asked_days:
+            try:
+                days = int(asked_days)
+            except ValueError:
+                notes.append(f"days {asked_days!r} is not a whole number; the window is the default"
+                             f" {DEFAULT_DAYS} days")
+            else:
+                if days < 1:
+                    notes.append(f"days {days} is below 1; the window is 1 day")
+                    days = 1
+                if days > INSIGHT_KEEP_DAYS:
+                    notes.append(f"days {days} is past the {INSIGHT_KEEP_DAYS} the record keeps;"
+                                 f" the window is {INSIGHT_KEEP_DAYS} days")
+                    days = INSIGHT_KEEP_DAYS
+        end = self._alerts_first(params, "end").strip()
+        window_to = now
+        end_iso = ""
+        if end:
+            parsed = None
+            for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+                try:
+                    parsed = datetime.strptime(end, pattern).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                notes.append(f"end {end!r} is neither a date (2026-12-11) nor a UTC time"
+                             " (2026-12-11T12:00:00Z); the window ends now")
+            elif parsed > now:
+                notes.append(f"end {end!r} is in the future; the window ends now")
+            else:
+                window_to = parsed
+                end_iso = window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
+        window_from = window_to - timedelta(days=days)
+        low, high = (window_from.strftime("%Y-%m-%dT%H:%M:%SZ"), window_to.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        stores = self._insights.stores
+        # Overlap, not containment: an alert that was firing while runs of
+        # the window were failing belongs to the window even when it
+        # started before the window opened or outlived its end.
+        rows = stores.trends_rows("alerts_history", "active_since < ? AND seen_until >= ?", (high, low))
+        # The whole table's first episode: the empty-window note says since
+        # when the record holds episodes, so "no episodes in this window"
+        # never reads as "the recorder has never recorded".
+        oldest = None
+        if rows is not None:
+            every = stores.trends_rows("alerts_history", "1=1", (), columns=("active_since",)) or []
+            stamps = [row["active_since"] for row in every if row.get("active_since")]
+            if stamps:
+                oldest = min(stamps)
+
+        passes = stores.rollup_passes()
+        last_pass = passes.get("alerts") if isinstance(passes, dict) else None
+        if passes is None:
+            notes.append("the rollup pass table could not be read, so when the alert recorder last polled"
+                         " is unknown")
+        elif last_pass is None:
+            notes.append("no alert recorder pass is recorded in trends.db: the recorder (ci_observe_alerts.py,"
+                         " the ci-observe-alerts timer) has never completed a poll Prometheus answered")
+        else:
+            finished = ci_observe_phases.parse_time(last_pass)
+            if finished is not None:
+                minutes = (now - finished).total_seconds() / 60
+                if minutes > self.ALERTS_STALE_MINUTES:
+                    notes.append(f"the alert recorder's last successful poll finished at {last_pass}"
+                                 f" ({minutes:.0f} minutes ago), so the ci-observe-alerts timer is not"
+                                 f" recording: alerts after {last_pass} are missing from this record")
+            else:
+                notes.append(f"the rollup pass the recorder wrote ({last_pass!r}) is not a timestamp"
+                             " anybody can read; the record's freshness is unknown")
+
+        episodes = []
+        if rows is None:
+            notes.append("trends.db has no alerts_history table: the alert recorder has never written an"
+                         " episode, so this window cannot be answered -- deploy the recorder"
+                         " (ci_observe_alerts.py and the ci-observe-alerts systemd timer)")
+        else:
+            for row in rows:
+                try:
+                    labels = json.loads(row.get("labels_json") or "{}")
+                except ValueError:
+                    labels = {}
+                    notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that could"
+                                 " not be decoded; its labels read as empty")
+                if not isinstance(labels, dict):
+                    # Valid JSON that is not a label map is the same defect
+                    # wearing a different dress: named, read as empty.
+                    notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that are"
+                                 f" not a label map ({type(labels).__name__}); its labels read as empty")
+                    labels = {}
+                episodes.append({
+                    "alertname": row["alertname"],
+                    "labels": labels,
+                    "state": row["state"],
+                    "active_since": row["active_since"],
+                    "seen_until": row["seen_until"],
+                    "window": self._alerts_window_text(row, still_live=row["seen_until"] == (last_pass or "")),
+                })
+            episodes.sort(key=lambda episode: episode["active_since"], reverse=True)
+            if not episodes:
+                if passes is None:
+                    quiet = "when the alert recorder last polled is unknown"
+                elif last_pass is None:
+                    quiet = "no alert recorder pass is recorded"
+                else:
+                    quiet = f"the alert recorder polled successfully at {last_pass}"
+                if oldest is not None:
+                    notes.append(f"no alert episode overlaps this window; the record holds episodes"
+                                 f" from {oldest} on ({quiet})")
+                else:
+                    notes.append(f"the record holds no episode yet ({quiet})")
+            counts = {}
+            for episode in episodes:
+                counts[episode["alertname"]] = counts.get(episode["alertname"], 0) + 1
+            counts = dict(sorted(counts.items()))
+
+        freshness = f", its last successful poll at {last_pass}" if last_pass else \
+            ", no successful poll recorded yet"
+        return {
+            "population": "every alert episode the recorder observed whose lifetime overlaps the window"
+                          " (a Prometheus alert: name, the labels that identify what fired, the state"
+                          " last observed, and the window it was alive in)",
+            "episodes": episodes,
+            "counts": counts if rows is not None else {},
+            "window": [{
+                "days": days,
+                "end": end_iso,
+                "window_from": low,
+                "window_to": high,
+            }],
+            "about": [{
+                "population": "every alert episode the recorder observed whose lifetime overlaps the"
+                              " window (Prometheus alerts the monitoring stack evaluates)",
+                "window": f"{window_from:%Y-%m-%d %H:%M} to {window_to:%Y-%m-%d %H:%M} UTC",
+                "missing": "; ".join(notes) or "Nothing is missing in this window.",
+                "sources": f"trends.db's alerts_history table, written by the alert recorder"
+                           f" (ci_observe_alerts.py, the ci-observe-alerts timer) from the monitoring"
+                           f" Prometheus at {FLEET_PROMETHEUS_URL}" + freshness,
+                "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }],
+            "notes": notes,
+        }
+
+    # --- ci-observe alert history (end) ---------------------------------------
+
+    # --- fleet (begin): single additive block --------------------------------
+    #
+    # GET /api/fleet/runners, /api/fleet/hosts and /api/fleet/queue answer
+    # the fleet questions a CI investigation asks first -- are the runners
+    # up, are the machines healthy, is the queue moving -- from the central
+    # Prometheus (FLEET_PROMETHEUS_URL), the same store the CI Fleet
+    # dashboards already query. None of this data is in this exporter's DB
+    # or its own metrics: the org-runner exporter, node_exporter and the
+    # textfile collector publish it, Prometheus scrapes it, and these
+    # endpoints post-process it. The queries are pinned instant queries as
+    # dumb as the dashboards' own; every join happens here in Python.
+    #
+    # Always 200 with the full document shape: a Prometheus that cannot be
+    # read degrades the way a down Tempo degrades the capture route (see
+    # CIObserveCaptureView._build_document's error states) -- empty rows,
+    # null numbers and notes naming every query that failed -- because a
+    # fleet question must read "cannot answer, and why", never as an empty
+    # success and never as a 500 that hides the reason. A field a query did
+    # not answer is null, never zero.
+
+    FLEET_RUNNERS_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("status", "github_runner_org_status"),
+        ("busy", "github_runner_org_busy"),
+    )
+
+    # The hosts document's pinned queries. The CPU expression is the runner
+    # health dashboard's own; the filesystem filter is the one its Disk
+    # panels use (/ and /disk1, tmpfs excluded).
+    FLEET_HOSTS_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("up", 'up{job=~"node-exporter.*"}'),
+        ("cpu", '(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100'),
+        ("mem_available", "node_memory_MemAvailable_bytes"),
+        ("mem_total", "node_memory_MemTotal_bytes"),
+        ("load1", "node_load1"),
+        ("boot", "node_boot_time_seconds"),
+        ("fs_avail", 'node_filesystem_avail_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}'),
+        ("fs_size", 'node_filesystem_size_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}'),
+        ("services", "osac_service_active"),
+    )
+
+    FLEET_QUEUE_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("queued_org", "github_actions_queued_runs_org"),
+        ("in_progress_org", "github_actions_in_progress_runs_org"),
+        ("queued", "github_actions_queued_runs"),
+        ("in_progress", "github_actions_in_progress_runs"),
+        ("actions_rate", "github_actions_api_rate_limit_remaining"),
+        ("runner_rate", "github_runner_api_remain_rate_limit"),
+        ("status", "github_runner_org_status"),
+        ("busy", "github_runner_org_busy"),
+    )
+
+    def _fleet_query(self, query):
+        """One instant query's result list, or the cache's copy while it is
+        fresher than FLEET_CACHE_SECONDS.
+
+        Raises ValueError with the reason for every way the read can fail
+        (connection refused, a non-200 answer, an answer that is not a
+        successful query result) -- the same checks CaptureRegistry._get_json
+        makes -- so the fleet documents can name the failure instead of
+        crashing the handler thread. A failure is not cached."""
+        now = time.time()
+        with self._fleet_cache_lock:
+            cached = self._fleet_cache.get(query)
+            if cached and now - cached[0] < FLEET_CACHE_SECONDS:
+                return cached[1]
+        try:
+            response = requests.get(
+                f"{FLEET_PROMETHEUS_URL}/api/v1/query?" + urllib.parse.urlencode({"query": query}),
+                timeout=FLEET_HTTP_TIMEOUT_SECONDS,
+            )
+        except requests.exceptions.RequestException as error:
+            raise ValueError(f"the request failed: {error}") from error
+        if not response.ok:
+            raise ValueError(f"HTTP {response.status_code}: {(response.text or '')[:200]}")
+        try:
+            document = response.json()
+        except ValueError as error:
+            raise ValueError("the answer is not JSON") from error
+        data = document.get("data") if isinstance(document, dict) else None
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(document, dict) or document.get("status") != "success" or not isinstance(result, list):
+            raise ValueError("the answer is not a successful query result")
+        for index, sample in enumerate(result):
+            # A malformed sample is a malformed answer, and the documents
+            # take the whole answer or none of it -- a sample that silently
+            # vanishes into a builder would read as a metric nobody
+            # reported, which is how missing data masquerades as healthy.
+            if not isinstance(sample, dict) or not isinstance(sample.get("metric"), dict):
+                raise ValueError(f"sample {index} carries no label map")
+            value = sample.get("value")
+            if not isinstance(value, list) or len(value) < 2:
+                raise ValueError(f"sample {index} carries no value")
+            try:
+                float(value[1])
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"sample {index} carries a value that is not a number: {value[1]!r}") from error
+        with self._fleet_cache_lock:
+            self._fleet_cache[query] = (now, result)
+        return result
+
+    def _fleet_queries(self, queries):
+        """({name: result list}, [error strings]) for a pinned query set. One
+        query failing does not stop the others, and every failure is named
+        with its query; the documents degrade on any error rather than mix
+        numbers read seconds apart with numbers not read at all."""
+        results, errors = {}, []
+        for name, query in queries:
+            try:
+                results[name] = self._fleet_query(query)
+            except ValueError as error:
+                results[name] = None
+                errors.append(f"{name} ({query}): {error}")
+        return results, errors
+
+    def _fleet_error_notes(self, errors, reason=None):
+        """One note per failed or malformed query, naming what went wrong.
+        The default reason names the store that was not read; a malformed
+        answer says so in its own words instead of blaming the store."""
+        reason = reason if reason is not None else f"Prometheus could not be read at {FLEET_PROMETHEUS_URL}"
+        return [f"{reason}: {error}" for error in errors]
+
+    @staticmethod
+    def _fleet_labels(item):
+        """The sample's label map. Raises ValueError when the sample is not
+        the shape _fleet_query validates -- this helper never invents an
+        empty label map, because a sample nobody can read is a bug to name,
+        not a fact to drop."""
+        if not isinstance(item, dict) or not isinstance(item.get("metric"), dict):
+            raise ValueError(f"the sample carries no label map: {item!r}")
+        return item["metric"]
+
+    @staticmethod
+    def _fleet_value(item):
+        """The sample's numeric value. Raises ValueError when the sample
+        carries none -- missing data must not read as a silent None."""
+        value = item.get("value") if isinstance(item, dict) else None
+        if not isinstance(value, list) or len(value) < 2:
+            raise ValueError(f"the sample carries no value: {item!r}")
+        try:
+            return float(value[1])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"the sample's value is not a number: {value[1]!r}") from error
+
+    def _fleet_scalar(self, series, query):
+        """The value of a single-series gauge (the org-wide counts and rate
+        limits), or None when the query answered no series -- a missing
+        gauge is missing, not zero. More than one series breaks the
+        single-series contract these queries are pinned to; that is an
+        error to name, never a silent first pick."""
+        if not series:
+            return None
+        if len(series) > 1:
+            raise ValueError(
+                f"the single-series query {query!r} answered {len(series)} series; the pinned "
+                "answer is one, so the contract of the gauge changed and this stopped being "
+                "a scalar")
+        return self._fleet_value(series[0])
+
+    @staticmethod
+    def _fleet_int(value):
+        """A gauge Prometheus stores whole (counts, rate limits), or None
+        when the query answered nothing."""
+        return int(value) if value is not None else None
+
+    def _fleet_about(self, population, notes, now):
+        """The one row an answer's about panel reads (the insights
+        documents' about row, with the fleet's own source): what is
+        counted, that it is one instant snapshot, and what is missing."""
+        return {
+            "population": population,
+            "window": f"an instant snapshot at {now.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            "missing": "; ".join(notes) or "Nothing is missing.",
+            "source": f"the monitoring Prometheus at {FLEET_PROMETHEUS_URL}",
+            "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    # -- fleet runners ------------------------------------------------------
+
+    def _fleet_runner_rows(self, status_series, busy_series):
+        """([rows sorted by name], totals, [notes]) from the two runner
+        metrics. The live shapes: github_runner_org_status is one series per
+        (name, status) and github_runner_org_busy one per (name, busy,
+        status); value 1 holds the fact, and the labels (id, labels, name,
+        os, status) ride along, including the scrape's instance/job labels.
+
+        A runner the status series do not name -- the org-runner exporter
+        hiccuped between its two gauge updates -- keeps its row: the busy
+        series still prove it exists, a busy series' own status label is
+        the status left, and the notes say which rows that happened to. A
+        runner no series value answers for reads "unknown", also noted. A
+        runner with no busy series reads as idle -- the same default the
+        dashboards' PromQL applies (`... or ... * 0`). A series whose name
+        label is missing is not a runner fact to skip: the metric's one
+        identity label gone means the answer is not the shape the pinned
+        queries are documented to answer, so the caller hears it."""
+        rows = {}
+        named = set()
+        for item in status_series or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("name") or "")
+            if not name:
+                raise ValueError("a github_runner_org_status series carries no name label")
+            row = rows.setdefault(
+                name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
+            for column in ("os", "labels"):
+                if labels.get(column):
+                    row[column] = str(labels[column])
+            if self._fleet_value(item) == 1:
+                row["status"] = str(labels.get("status") or "")
+                named.add(name)
+        for item in busy_series or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("name") or "")
+            if not name:
+                raise ValueError("a github_runner_org_busy series carries no name label")
+            row = rows.setdefault(
+                name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
+            for column in ("os", "labels"):
+                if labels.get(column):
+                    row[column] = str(labels[column])
+            if labels.get("busy") == "true" and self._fleet_value(item) == 1:
+                row["busy"] = True
+            if self._fleet_value(item) == 1 and not row["status"] and labels.get("status"):
+                row["status"] = str(labels["status"])
+        notes = []
+        for name in sorted(rows):
+            row = rows[name]
+            if name not in named and row["status"]:
+                notes.append(
+                    f"runner {name} is missing from github_runner_org_status; "
+                    "its status comes from github_runner_org_busy")
+            if not row["status"]:
+                row["status"] = "unknown"
+                notes.append(f"no series of runner {name} says a status; it reads as unknown")
+        ordered = [rows[name] for name in sorted(rows)]
+        totals = {
+            "online": sum(1 for row in ordered if row["status"] == "online"),
+            "offline": sum(1 for row in ordered if row["status"] == "offline"),
+            "busy": sum(1 for row in ordered if row["busy"]),
+            "idle": sum(1 for row in ordered if not row["busy"]),
+        }
+        return ordered, totals, notes
+
+    def get_fleet_runners_json(self):
+        """The /api/fleet/runners document: one row per self-hosted runner
+        (name, os, org labels string, online/offline status, busy) sorted by
+        name, plus the online/offline/busy/idle totals."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_RUNNERS_QUERIES)
+        runners, totals, notes = [], None, []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            try:
+                runners, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
+        return {
+            "runners": runners,
+            "totals": totals,
+            "about": [self._fleet_about(
+                "every self-hosted GitHub runner the org-runner exporter reports "
+                "(github_runner_org_status and github_runner_org_busy)",
+                notes, now)],
+            "notes": notes,
+        }
+
+    # -- fleet hosts --------------------------------------------------------
+
+    def _fleet_host_rows(self, results):
+        """One row per node-exporter instance, its metrics joined here in
+        Python. up{job=~"node-exporter.*"} names the fleet (the instance
+        label is the friendly host name); every other query fills a field of
+        that row, and a metric the query did not answer for a host stays
+        null -- a host with no metrics reads as missing, not as zero. Disks
+        are the / and /disk1 mounts the runner health dashboard watches;
+        services are every osac_service_active series of the instance,
+        keyed by the full systemd unit name."""
+        hosts = {}
+        for item in results["up"] or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("instance") or "")
+            if not name:
+                raise ValueError("an up series carries no instance label; a host nobody can name"
+                                 " is not a host to skip")
+            hosts[name] = {
+                "host": name,
+                "role": str(labels.get("role") or ""),
+                "up": self._fleet_value(item) == 1,
+                "cpu_busy_pct": None,
+                "mem_used_pct": None,
+                "load1": None,
+                "uptime_s": None,
+                "disks": [],
+                "services": {},
+            }
+
+        def by_instance(series):
+            """{instance: value}. A duplicate instance in one query breaks
+            the one-series-per-instance contract the pinned metric queries
+            carry; naming it beats a silent last pick, which would read whichever
+            series happened to answer last. An instance label that is missing
+            is the same break, not a fact to skip."""
+            values = {}
+            for item in series or []:
+                name = str(self._fleet_labels(item).get("instance") or "")
+                if not name:
+                    raise ValueError("a host metric series carries no instance label")
+                if name in values:
+                    raise ValueError(f"the query answered {len(series)} series and two of them"
+                                     f" name the instance {name!r}; the pinned metrics answer one")
+                values[name] = self._fleet_value(item)
+            return values
+
+        cpu = by_instance(results["cpu"])
+        available = by_instance(results["mem_available"])
+        total = by_instance(results["mem_total"])
+        load1 = by_instance(results["load1"])
+        boot = by_instance(results["boot"])
+
+        filesystems = {}
+        for key in ("fs_avail", "fs_size"):
+            for item in results[key] or []:
+                labels = self._fleet_labels(item)
+                name = str(labels.get("instance") or "")
+                mountpoint = str(labels.get("mountpoint") or "")
+                if not name or not mountpoint:
+                    raise ValueError(f"a {key} series carries no instance or mountpoint label"
+                                     f" (instance={name!r}, mountpoint={mountpoint!r})")
+                mount = filesystems.setdefault((name, mountpoint), {})
+                if key in mount:
+                    raise ValueError(f"the {key} query named the mount {name}:{mountpoint} twice;"
+                                     " one series per mount is the contract")
+                mount[key] = self._fleet_value(item)
+        services = {}
+        for item in results["services"] or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("instance") or "")
+            unit = str(labels.get("unit") or "")
+            if not name or not unit:
+                raise ValueError(f"a osac_service_active series carries no instance or unit label"
+                                 f" (instance={name!r}, unit={unit!r})")
+            host_services = services.setdefault(name, {})
+            if unit in host_services:
+                raise ValueError(f"the osac_service_active query named the unit {name}:{unit} twice;"
+                                 " one series per unit is the contract")
+            host_services[unit] = self._fleet_value(item) == 1
+
+        now = time.time()
+        for name, row in hosts.items():
+            if cpu.get(name) is not None:
+                row["cpu_busy_pct"] = round(cpu[name], 1)
+            if (available.get(name) is not None and total.get(name) is not None and total[name] > 0):
+                row["mem_used_pct"] = round((1 - available[name] / total[name]) * 100, 1)
+            if load1.get(name) is not None:
+                row["load1"] = round(load1[name], 2)
+            if boot.get(name) is not None and boot[name] > 0:
+                row["uptime_s"] = max(0, int(now - boot[name]))
+            for _, mountpoint in sorted(pair for pair in filesystems if pair[0] == name):
+                entry = filesystems[(name, mountpoint)]
+                avail, size = entry.get("fs_avail"), entry.get("fs_size")
+                row["disks"].append({
+                    "mountpoint": mountpoint,
+                    "used_pct": round((1 - avail / size) * 100, 1)
+                    if avail is not None and size else None,
+                    "free_gb": round(avail / (1 << 30), 1) if avail is not None else None,
+                })
+            row["services"] = dict(sorted(services.get(name, {}).items()))
+        return [hosts[name] for name in sorted(hosts)]
+
+    def get_fleet_hosts_json(self):
+        """The /api/fleet/hosts document: one row per machine the central
+        Prometheus scrapes with node-exporter -- up state, CPU, memory,
+        load, uptime, the / and /disk1 disks and the systemd services the CI
+        depends on -- sorted by host name."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_HOSTS_QUERIES)
+        notes = []
+        hosts = []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            try:
+                hosts = self._fleet_host_rows(results)
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
+        return {
+            "hosts": hosts,
+            "about": [self._fleet_about(
+                "every machine the central Prometheus scrapes with node-exporter "
+                "(the friendly instance label is the host name)",
+                notes, now)],
+            "notes": notes,
+        }
+
+    # -- fleet queue --------------------------------------------------------
+
+    def _fleet_by_repo(self, series):
+        """{repo: count} of a per-repo gauge, sorted by repository name. A
+        series that carries no repo label is not a per-repo fact to skip:
+        the identity label of the pinned metric is gone, so the caller
+        hears an answer that is not the documented shape."""
+        counts = {}
+        for item in series or []:
+            labels = self._fleet_labels(item)
+            repo = str(labels.get("repo") or "")
+            if not repo:
+                raise ValueError("a per-repo series carries no repo label")
+            counts[repo] = self._fleet_int(self._fleet_value(item))
+        return dict(sorted(counts.items()))
+
+    def get_fleet_queue_json(self):
+        """The /api/fleet/queue document: the workflow queue's depth
+        org-wide and per repository, both GitHub API rate limits, and the
+        runner totals -- the same runner fetch /api/fleet/runners makes,
+        through the same helper and cache."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_QUEUE_QUERIES)
+        document = {
+            "queued_org": None,
+            "in_progress_org": None,
+            "queued_by_repo": {},
+            "in_progress_by_repo": {},
+            "rate_limit": {"actions_api_remaining": None, "runner_api_remaining": None},
+            "runners": {"online": None, "busy": None},
+        }
+        notes = []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            try:
+                answer = {
+                    "queued_org": self._fleet_int(
+                        self._fleet_scalar(results["queued_org"], self.FLEET_QUEUE_QUERIES[0][1])),
+                    "in_progress_org": self._fleet_int(
+                        self._fleet_scalar(results["in_progress_org"], self.FLEET_QUEUE_QUERIES[1][1])),
+                    "queued_by_repo": self._fleet_by_repo(results["queued"]),
+                    "in_progress_by_repo": self._fleet_by_repo(results["in_progress"]),
+                    "rate_limit": {"actions_api_remaining": self._fleet_int(
+                        self._fleet_scalar(results["actions_rate"], self.FLEET_QUEUE_QUERIES[4][1])),
+                        "runner_api_remaining": self._fleet_int(
+                            self._fleet_scalar(results["runner_rate"], self.FLEET_QUEUE_QUERIES[5][1]))},
+                }
+                # The runner fetch the runners document makes; its notes ride
+                # along, and its scalar totals close the document.
+                _, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+                answer["runners"] = {"online": totals["online"], "busy": totals["busy"]}
+                document.update(answer)
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
+        document["about"] = [self._fleet_about(
+            "the workflow queue org-wide and per repository, the GitHub API rate "
+            "limits and the runner fleet's online/busy totals",
+            notes, now)]
+        document["notes"] = notes
+        return document
+
+    # --- fleet (end) ---------------------------------------------------------
+
 
 # ---------------------------------------------------------------------------
 # Custom HTTP handler: /metrics + /api/jobs
@@ -6971,6 +7690,60 @@ class ExporterHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload.encode())
         # --- ci-observe pull requests: end ---------------------------------
+        # --- ci-observe alert history (begin) ------------------------------
+        # GET /api/ci-observe/alerts-history?days=<n>&end=<date|time>
+        # One row per recorded alert episode overlapping the window, plus
+        # the episode counts per alertname and, in the notes, the recorder's
+        # health. Always 200: a recorder that has never written an episode,
+        # or whose last poll is old, is a loud note -- an empty table must
+        # never read as "no alerts fired". Read-only over trends.db's
+        # alerts_history table (see the alert history block in
+        # WorkflowExporter).
+        elif parsed.path == "/api/ci-observe/alerts-history":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            data = self.exporter.get_ci_observe_alerts_history_json(params)
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+        # --- ci-observe alert history (end) --------------------------------
+        # --- fleet (begin): single additive block ---------------------------
+        # GET /api/fleet/runners | /api/fleet/hosts | /api/fleet/queue
+        # The CI Fleet questions (runners, machines, queue), read from the
+        # central Prometheus -- the same queries the CI Fleet dashboards
+        # make. Always 200 with the full shape: a Prometheus that cannot be
+        # read degrades the way a down Tempo degrades the capture route --
+        # empty rows, null numbers, the reason in the notes -- never a bare
+        # 500. See the fleet block in WorkflowExporter.
+        elif parsed.path == "/api/fleet/runners":
+            data = self.exporter.get_fleet_runners_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        elif parsed.path == "/api/fleet/hosts":
+            data = self.exporter.get_fleet_hosts_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        elif parsed.path == "/api/fleet/queue":
+            data = self.exporter.get_fleet_queue_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+        # --- fleet (end) ------------------------------------------------------
         else:
             self.send_response(404)
             self.end_headers()

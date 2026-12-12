@@ -335,6 +335,232 @@ class TestParser:
         assert second["run_id"] == 5002
         assert json.loads(second["run_ids"]) == [5002]
 
+    def test_merged_via_is_stored(self, service):
+        """How a merged pull request merged, saved per row: queue when the
+        entry GitHub merged is the one the merger enqueued, person when a
+        human merged around (or without) the queue. A merged row without
+        either signal says so instead of guessing."""
+        run_backfill(service)
+        merged = pr_row(service, 101)
+        # The fixture carries no merger anywhere; the passing entry that
+        # preceded the merge by a minute is the evidence, and it is enough.
+        assert merged["merged_via"] == "queue"
+        assert merged["merged_by"] is None
+        closed = pr_row(service, 102)
+        assert closed["merged_via"] is None
+        assert closed["merged_by"] is None
+        ejected = pr_row(service, 103)
+        # A passed entry ten minutes before the merge is not the one GitHub
+        # merged; the GraphQL timeline naming no queue entries either, the
+        # row says it cannot tell.
+        assert ejected["merged_via"] is None
+
+    def test_merged_via_person_when_a_human_merged_directly(self, service, github):
+        fixture = load_fixture("merged_pr")
+        pr = dict(fixture["pr"])
+        pr.update({"number": 105, "html_url": fixture["pr"]["html_url"].replace("101", "105")})
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") not in ("merged", "commented")
+        ] + [{"event": "merged", "created_at": "2026-10-01T11:35:00Z", "actor": {"login": "human3"}}]
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/105/timeline?per_page=100",
+            FakeResponse(payload=timeline),
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/105/reviews?per_page=100",
+            FakeResponse(payload=fixture["reviews"]),
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/105/commits?per_page=100",
+            FakeResponse(payload=fixture["commits"]),
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/105",
+            FakeResponse(payload=pr),
+        )
+        github.add_graphql(REPO, 105, graphql_response(fixture["graph"]))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+
+        run_backfill(service)
+
+        row = pr_row(service, 105)
+        assert row["merged_by"] == "human3"
+        assert row["merged_via"] == "person"
+
+    def test_merged_via_person_when_a_human_merged_around_the_queue(self, service, github):
+        """The stuck-queue case: the author re-enqueued repeatedly, a person
+        merged anyway. GitHub's own actor is that person, and the queue's
+        enqueuer is left behind."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ] + [{"event": "merged", "created_at": "2026-10-05T16:00:00Z", "actor": {"login": "human5"}}]
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/104/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/104/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/104/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 104, graphql_response(fixture["graph"]))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+        row = pr_row(service, 104)
+        assert row["merged_by"] == "human5"
+        assert row["merged_via"] == "person"
+
+    def test_merged_via_is_null_when_no_one_is_named_as_the_merger(self, service, github):
+        """The queue's own history says the pull request rode it, but neither
+        the PR payload nor the timeline names the merger: there is nothing to
+        compare the enqueuer against, so the row stays not-measured."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 107
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ]  # no merged event at all: no actor, no merger
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/107/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/107/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/107/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 107, graphql_response(fixture["graph"]))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 107)
+        assert row["merged_by"] is None
+        assert row["merged_via"] is None
+
+    @staticmethod
+    def _runs_with_passed_completed_at(github, completed_at):
+        """The merged_pr queue run set, with the passing entry's completion
+        moved: the queue survives only inside the slack around the merge."""
+        created = datetime.fromisoformat(load_fixture("merged_pr")["pr"]["created_at"].replace("Z", "+00:00"))
+        runs = json.loads(json.dumps(load_fixture("merge_group_runs")["runs"]))
+        for run in runs:
+            if run["id"] == 5002:
+                run["updated_at"] = completed_at
+        github.add(runs_window_path(created, NOW),
+                   FakeResponse(payload={"total_count": len(runs), "workflow_runs": runs}))
+
+    def test_a_passed_entry_completed_exactly_at_the_merge_is_the_queue(self, service, github):
+        self._runs_with_passed_completed_at(github, "2026-10-01T11:35:00Z")
+        run_backfill(service)
+        assert pr_row(service, 101)["merged_via"] == "queue"
+
+    def test_a_passed_entry_completed_after_the_merge_is_not_evidence(self, service, github):
+        self._runs_with_passed_completed_at(github, "2026-10-01T11:36:00Z")
+        run_backfill(service)
+        assert pr_row(service, 101)["merged_via"] is None
+
+    def test_merged_via_person_when_the_queue_let_go_before_the_merger(self, service, github):
+        """The reviewer's blind spot: the last enqueuer is the same person
+        who merged, and the plain actor rule would say queue. But the queue
+        removed the pull request after its final entry -- an ejection, more
+        than the slack before the merge -- and a person merged what the
+        queue had let go. The removal timeline is the evidence."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 108
+        # The merger is author4, the last enqueuer: the actor rule alone
+        # cannot tell this from a queue merge.
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ] + [{"event": "merged", "created_at": "2026-10-05T16:00:00Z", "actor": {"login": "author4"}}]
+        graph = json.loads(json.dumps(fixture["graph"]))
+        # The final entry is 15:12; the queue ejected it at 15:20, and the
+        # person merged at 16:00 -- a removal the queue never undoes.
+        graph["timelineItems"]["nodes"].append({
+            "__typename": "RemovedFromMergeQueueEvent",
+            "actor": {"login": "github"},
+            "reason": "FAILED_CHECKS",
+            "createdAt": "2026-10-05T15:20:00Z",
+        })
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/108/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/108/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/108/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 108, graphql_response(graph))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 108)
+        assert row["merged_by"] == "author4"
+        assert row["merged_via"] == "person"
+
+    def test_merged_via_queue_forgets_the_merge_own_removal(self, service, github):
+        """The removal GitHub records when the queue merges -- reason
+        merged, in the slack before merged_at -- is the merge itself, not
+        evidence the queue let go: the actor rule answers queue."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 109
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ] + [{"event": "merged", "created_at": "2026-10-05T16:00:00Z", "actor": {"login": "author4"}}]
+        graph = json.loads(json.dumps(fixture["graph"]))
+        # The fixture's own ejection (13:50) sits before the final entry
+        # (15:12) -- a re-queue cadence, not evidence against this merge.
+        graph["timelineItems"]["nodes"].append({
+            "__typename": "RemovedFromMergeQueueEvent",
+            "actor": {"login": "github"},
+            "reason": "merged",
+            "createdAt": "2026-10-05T15:59:00Z",
+        })
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/109/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/109/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/109/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 109, graphql_response(graph))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 109)
+        assert row["merged_by"] == "author4"
+        assert row["merged_via"] == "queue"
+
     def test_closed_pull_request_has_no_queue_history(self, service):
         run_backfill(service)
         row = pr_row(service, 102)
@@ -1875,14 +2101,17 @@ class TestMachineAccountsAndTheFinalApproval:
                          "'osac-ci-bot', '', '', 120)", (REPO,))
         assert service._migrate_rows() == 2
         versions = {row["number"]: row["record_version"] for row in rows(service, "SELECT * FROM pr_events")}
-        assert versions == {101: 3, 102: prs.RECORD_VERSION, 103: prs.RECORD_VERSION}
+        assert versions == {101: 3, 102: prs.PROMOTED_RECORD_VERSION, 103: prs.PROMOTED_RECORD_VERSION}
         for row in rows(service, "SELECT * FROM pr_events"):
             assert row["review_seconds"] == prs.seconds_between(row["first_review_at"], row["last_approval_at"])
             assert row["waiting_seconds"] == prs.ordered_seconds(row["last_approval_at"], row["queued_at"])
         assert service._migrate_rows() == 0
-        # The next pass reads #101 again and stores it in the new format.
+        # The next pass reads #101 again and stores it in the new format; the
+        # promoted rows, one format short, are read again too and gain the
+        # columns the promotion could not fill.
         run_backfill(service)
-        assert pr_row(service, 101)["record_version"] == prs.RECORD_VERSION
+        assert {pr_row(service, n)["record_version"] for n in (101, 102, 103)} == {prs.RECORD_VERSION}
+        assert {pr_row(service, n)["merged_via"] for n in (101, 102, 103)} == {"queue", None, None}
 
     def test_a_row_without_its_events_is_read_again(self, prs, service):
         run_backfill(service)
@@ -1891,6 +2120,7 @@ class TestMachineAccountsAndTheFinalApproval:
             conn.execute("DELETE FROM pr_timeline WHERE number = 103")
         assert service._migrate_rows() == 2
         assert pr_row(service, 103)["record_version"] == 3
+        assert {pr_row(service, n)["record_version"] for n in (101, 102)} == {prs.PROMOTED_RECORD_VERSION}
 
 
 class TestAboutTheseNumbers:
@@ -2357,6 +2587,9 @@ class TestLifecycleStored:
         assert json.loads(row["removal_reasons"]) == ["failed checks"]
         # The queue entry is GitHub's own time; no merge_group run is needed.
         assert row["enqueued_at"] == row["queued_at"] == at("13:05")
+        # The entry GitHub merged at 16:00 was the one the merger enqueued at 15:12.
+        assert row["merged_by"] == "author4"
+        assert row["merged_via"] == "queue"
         # A dismissed approval was still the first one.
         assert row["first_approval_at"] == at("11:00")
         assert row["first_review_at"] == at("10:00")

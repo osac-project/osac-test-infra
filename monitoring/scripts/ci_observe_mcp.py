@@ -731,6 +731,20 @@ def _rows_of(*keys: str) -> Callable[[dict], list]:
     return pick
 
 
+def _hosts_with_totals(document: dict) -> list:
+    """The failure_hosts document's totals row first, then its host rows:
+    the same headline-first shape as the fleet tools' runner totals, so the
+    cut keeps the window's headline when the fleet outgrows a page. A
+    window with no host rows holds totals of nothing (no run matched the
+    population); that refuses the question -- an all-zero headline would
+    read as 'nothing failed', and the empty case is 'no runs to count'."""
+    totals = document.get("totals")
+    hosts = _rows_of("hosts")(document)
+    if not hosts:
+        return []
+    return ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + hosts
+
+
 TOOLS: list[Tool] = [
     _insight_tool(
         "suite_health",
@@ -764,6 +778,25 @@ TOOLS: list[Tool] = [
         _rows_of("causes"),
         "ci-observe-failures", "ci-observe-e28094-why-runs-fail",
         lambda pop: _population_question("Failure causes", pop),
+    ),
+    _insight_tool(
+        "failure_hosts",
+        "Which runner machines the window's failures lived on, one row per host: its failed runs, its"
+        " pass rate, one count per failure cause, and its share of the window's failures. The host is"
+        " the machine a fleet runner name points at (the part before '-runner-': osac-13-runner-02 is"
+        " host osac-13), not the runner instance, because a sick machine shows up whatever runner on"
+        " it took the job. Ask 'did the failures cluster on particular machines' when runs fail across"
+        " a suite or an area -- during the December 2026 build-failure storm the answer was six of"
+        " fifteen hosts, and finding it took a day of log forensics. Same population rules as"
+        " failure_causes. The first row totals the window, and rows with no runner recorded group"
+        " under the empty host, named in the notes. The Grafana URL opens the runner-status dashboard"
+        " of the CI Fleet folder -- the page that names the fleet's runners now; no dashboard breaks"
+        " failures out per host, so the rows are the record and the dashboard the next question: are"
+        " those hosts' runners up right now.",
+        "failure_hosts",
+        _hosts_with_totals,
+        "osac-runner-status", "ci-fleet-e28094-runner-status",
+        lambda pop: _population_question("Failure hosts", pop),
     ),
     _insight_tool(
         "failure_signatures",
@@ -972,50 +1005,6 @@ def _dict_rows(value: object) -> list[dict]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _incidents(config: Config, arguments: dict) -> Answer:
-    """The recorded incidents whose window overlaps the asked window. The
-    records are git-versioned, not telemetry: the answer distinguishes a
-    window no incident overlaps from a file that could not be read."""
-    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
-    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the suite-run archive")
-    params = {"days": str(days)}
-    question = f"Incidents overlapping the last {days} days"
-    if end:
-        params["end"] = end
-        question = f"Incidents overlapping the {days} days before {end}"
-    status, body = fetch_json(config, f"/api/ci-observe/incidents?{urllib.parse.urlencode(params)}")
-    rows: list[dict] = []
-    not_answerable = ""
-    notes: list[str] = []
-    total = 0
-    if status == 200 and isinstance(body, dict):
-        every = [row for row in body.get("incidents") or [] if isinstance(row, dict)]
-        total = len(every)
-        rows, cut = _capped(every, "incidents", "oldest window first")
-        notes = list(body.get("notes") or []) + cut
-        unavailable = body.get("unavailable")
-        if isinstance(unavailable, str) and unavailable:
-            not_answerable = unavailable
-        elif not rows:
-            not_answerable = "no recorded incident overlaps this window"
-    else:
-        not_answerable = f"the exporter answered HTTP {status} for the incidents document"
-    return Answer(
-        question=question,
-        rows=rows,
-        api_url=f"{config.exporter_url}/api/ci-observe/incidents?{urllib.parse.urlencode(params)}",
-        # No page of its own: the link opens Why runs fail over the same
-        # window, the page whose numbers the incidents explain.
-        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
-                     f"?var-days={days}"),
-        about=(body.get("about") or [None])[0] if isinstance(body, dict) else None,
-        window=(body.get("window") or [None])[0] if isinstance(body, dict) else None,
-        not_answerable=not_answerable,
-        notes=notes,
-        rows_total=total,
-    )
-
-
 def _pull_request_stats(config: Config, arguments: dict) -> Answer:
     repo = _need_str(arguments, "repo", REPOS)
     days = _need_int(arguments, "days", 1, PRS_MAX_DAYS)
@@ -1120,6 +1109,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
     else:
         not_answerable = f"the exporter answered HTTP {status} for the pull request document"
     keep = ("number", "repo", "title", "author", "state", "opened_at", "merged_at", "closed_at",
+            "merged_via", "merged_by",
             "queue_attempt_count", "ejected_attempt_count", "requeued_attempt_count", "url", "detail_url")
     rows = [{key: row.get(key) for key in keep if row.get(key) is not None} for row in rows]
     return Answer(
@@ -1251,7 +1241,8 @@ TOOLS.extend([
     Tool(
         name="pull_requests",
         description="The pull requests of a window as rows, latest first: number, title, author, when"
-                    " it merged, queue attempts and ejections. The change list behind a pass-rate"
+                    " it merged, who merged it and how (merged_via: queue or person, merged_by: the GitHub"
+                    " merger), queue attempts and ejections. The change list behind a pass-rate"
                     " move: ask 'which PRs merged in this window' here, then pull_request_detail on"
                     " the suspects. end moves the window into the past (a UTC date like 2026-11-06"
                     " or time like 2026-11-06T12:00:00Z), so the merges of the week a regression"
@@ -1274,7 +1265,9 @@ TOOLS.extend([
     ),
     Tool(
         name="pull_request_detail",
-        description="One pull request: its stages, queue attempts and how each ended.",
+        description="One pull request: its stages, queue attempts and how each ended, and for a merged"
+                    " pull request who merged it and how (merged_via: queue or person, merged_by: the"
+                    " GitHub merger).",
         schema={
             "type": "object",
             "properties": {
@@ -1285,27 +1278,257 @@ TOOLS.extend([
         },
         handler=_pull_request_detail,
     ),
+])
+
+# -- the fleet tools -----------------------------------------------------------------
+#
+# Three snapshot questions with no arguments: the runner fleet, the machines
+# it runs on, and the queue. They read the exporter's /api/fleet/* documents
+# -- the fleet data no ci-observe page holds (it lives in the central
+# Prometheus, and the CI Fleet dashboards read it through Grafana) -- point
+# their Grafana URLs at the CI Fleet dashboards, and answer "not answerable"
+# with the document's own reason when the exporter could not read Prometheus.
+
+
+def _fleet_document(config: Config, path: str, kind: str) -> tuple[dict, str]:
+    """(document, refusal): the fleet document and why it cannot be trusted
+    when it cannot. The exporter answers 200 even for a Prometheus it could
+    not read; the reason then rides the document's notes."""
+    status, body = fetch_json(config, path)
+    if status != 200 or not isinstance(body, dict):
+        return {}, f"the exporter answered HTTP {status} for the fleet {kind} document"
+    return body, ""
+
+
+def _runner_status(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/runners", "runners")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        runners = [row for row in body.get("runners") or [] if isinstance(row, dict)]
+        totals = body.get("totals")
+        # The headline first, like the test history's summary row: the cut
+        # keeps the totals when the fleet is bigger than a page.
+        every = ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + runners
+        total = len(every)
+        rows, cut = _capped(every, "runner rows", "the totals row, then the runners by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet runners document holds no runners"
+    return Answer(
+        question="GitHub self-hosted runner status",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/runners",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-status/ci-fleet-e28094-runner-status",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _runner_health(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/hosts", "hosts")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        hosts = [row for row in body.get("hosts") or [] if isinstance(row, dict)]
+        total = len(hosts)
+        rows, cut = _capped(hosts, "host rows", "the hosts by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet hosts document holds no hosts"
+    return Answer(
+        question="Runner host health",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/hosts",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-health/ci-fleet-e28094-runner-health",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _ci_queue(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/queue", "queue")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        rate_limit = body.get("rate_limit") if isinstance(body.get("rate_limit"), dict) else {}
+        runners = body.get("runners") if isinstance(body.get("runners"), dict) else {}
+        queued_by_repo = body.get("queued_by_repo") if isinstance(body.get("queued_by_repo"), dict) else {}
+        in_progress_by_repo = (body.get("in_progress_by_repo")
+                               if isinstance(body.get("in_progress_by_repo"), dict) else {})
+        headline = {
+            "queued_org": body.get("queued_org"),
+            "in_progress_org": body.get("in_progress_org"),
+            "actions_api_remaining": rate_limit.get("actions_api_remaining"),
+            "runner_api_remaining": rate_limit.get("runner_api_remaining"),
+            "runners_online": runners.get("online"),
+            "runners_busy": runners.get("busy"),
+        }
+        per_repo = [
+            {"repo": repo, "queued": queued_by_repo.get(repo), "in_progress": in_progress_by_repo.get(repo)}
+            for repo in sorted(set(queued_by_repo) | set(in_progress_by_repo))
+        ]
+        # An all-null headline means the document said why it holds no numbers
+        # (a Prometheus the exporter could not read); six nulls would read as
+        # an empty -- and healthy -- queue.
+        every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo
+        total = len(every)
+        rows, cut = _capped(every, "rows (the queue headline, then one row per repository)",
+                            "the headline, then the repositories by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet queue document holds no numbers"
+    return Answer(
+        question="The CI queue and its capacity",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/queue",
+        grafana_url=f"{config.grafana_url}/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
     Tool(
-        name="incidents",
-        description="The recorded incidents whose window overlaps the asked window: what broke,"
-                    " the root-cause chain, evidence links and follow-ups, from the git-versioned"
-                    " incidents file a person writes after a post-mortem. Ask this when a window"
-                    " looks bad, or when another answer notes it overlaps an incident. The records"
-                    " are not telemetry: a window with no incident answers 'no recorded incident"
-                    " overlaps this window', never 'nothing broke'. The Grafana link opens Why runs"
-                    " fail with the same window, the page whose numbers an incident explains.",
+        name="runner_status",
+        description="The self-hosted runner fleet right now: the online/offline/busy/idle totals, then"
+                    " one row per runner -- its name, os, org labels, online or offline, busy or idle."
+                    " Ask 'is a runner free / are runners down' here; with ci_queue it tells a busy"
+                    " fleet from a stuck queue.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_status,
+    ),
+    Tool(
+        name="runner_health",
+        description="The runner machines right now, one row per host: up state, CPU, memory, load,"
+                    " uptime, the / and /disk1 disks and the systemd services the CI depends on"
+                    " (runner agents, the libvirt daemon, haproxy, podman), keyed by their full unit"
+                    " names. Ask 'is a runner host sick' when runs fail on one machine or everything"
+                    " on one host stalls at once.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_health,
+    ),
+    Tool(
+        name="ci_queue",
+        description="The workflow queue and its capacity right now: queued and in-progress runs"
+                    " org-wide and per repository, both GitHub API rate limits, and how many runners"
+                    " are online and busy. Ask 'why is nothing running' here: a deep queue with idle"
+                    " runners, a deep queue with everything busy, and a spent rate limit each mean"
+                    " something different.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_ci_queue,
+    ),
+])
+
+
+# -- the alert record -----------------------------------------------------------------
+#
+# The one tool over the recorded alert episodes: "did an alert fire while
+# this was failing". Prometheus answers only what is firing now, so a
+# short-lived alert is invisible to a query an hour later; the recorder
+# (ci_observe_alerts.py, minute cadence) keeps the episodes, and this tool
+# answers windows from that record -- an episode counts when its lifetime
+# overlaps the window, even when it started before the window opened.
+
+
+def _alerts_history(config: Config, arguments: dict) -> Answer:
+    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
+    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the alert episode record")
+    params = {"days": str(days)}
+    question = f"Alert episodes overlapping the last {days} days"
+    if end:
+        params["end"] = end
+        question = f"Alert episodes overlapping the {days} days before {end}"
+    status, body = fetch_json(config, f"/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}")
+    rows: list[dict] = []
+    notes: list[str] = []
+    not_answerable = ""
+    total = 0
+    about = None
+    window = None
+    if status == 200 and isinstance(body, dict):
+        about = (body.get("about") or [None])[0]
+        window = (body.get("window") or [None])[0]
+        notes = list(body.get("notes") or [])
+        episodes = [row for row in body.get("episodes") or [] if isinstance(row, dict)]
+        counts = body.get("counts") if isinstance(body.get("counts"), dict) else {}
+        # The headline first, like the runner totals row: the per-alertname
+        # episode counts survive the cut when the window holds more
+        # episodes than a page.
+        every = ([dict(counts, episodes=len(episodes), totals=True)] if episodes else []) + episodes
+        total = len(every)
+        rows, cut = _capped(every, "rows (the episode counts per alert, then the episodes)",
+                            "the counts, then the episodes newest first")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "no alert episode overlaps this window"
+    else:
+        not_answerable = f"the exporter answered HTTP {status} for the alert history document"
+    return Answer(
+        question=question,
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}",
+        # No dashboard shows alert history. The link opens Why runs fail
+        # over the same window, the page whose failures the record explains
+        # -- the same destination the removed incidents tool chose for the
+        # same reason.
+        grafana_url=f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail?var-days={days}",
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="alerts_history",
+        description="The alert episodes whose lifetime overlaps the window, from the record a"
+                    " minute-cadence recorder keeps of every Prometheus alert the monitoring stack"
+                    " fires (the record keeps 90 days). Each row is one episode: the alert's name,"
+                    " the labels identifying what fired (the machine, the runner, the unit, the"
+                    " severity), the state last observed, and when it was alive -- active_since is"
+                    " when Prometheus saw it start, seen_until is the last poll that saw it alive"
+                    " (not the resolve instant; an episode the last poll still saw reads 'firing"
+                    " since'). Ask this when a window looks bad and you suspect the fleet --"
+                    " 'did DiskAlmostFull or a queue alert fire on those days' -- because live"
+                    " Prometheus cannot answer it: an alert that lives twenty minutes is gone from"
+                    " the live API an hour later, and answering 'no alerts fired' from a coarse"
+                    " query step is a sampling artifact this record exists to prevent. The first"
+                    " row counts the episodes per alert name. The notes say when the recorder last"
+                    " polled, so 'no episodes' never reads as 'recorder not running'. The Grafana"
+                    " link opens Why runs fail over the same window: Grafana shows the window's"
+                    " failures, the record holds the alerts.",
         schema={
             "type": "object",
             "properties": {
                 "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
-                         "description": "The window length in days (the archive keeps 90)."},
+                         "description": "The window length in days (the record keeps 90)."},
                 "end": {"type": "string",
-                        "description": "Optional window end, a UTC date (2026-11-01) or time"
-                                       " (2026-11-01T12:00:00Z). Without it the window ends now."},
+                        "description": "Optional window end, a UTC date (2026-12-11) or time"
+                                       " (2026-12-11T12:00:00Z). Without it the window ends now. An"
+                                       " episode counts when it overlaps the window, whatever its own"
+                                       " start. The window must lie inside the record's 90 days."},
             },
             "required": ["days"],
         },
-        handler=_incidents,
+        handler=_alerts_history,
     ),
 ])
 
