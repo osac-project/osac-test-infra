@@ -403,6 +403,7 @@ _STEP_PHASE = {
     "set clone name": "cluster",
     "prepare cluster environment": "cluster",
     "boot cluster clone": "cluster",
+    "preflight management lvms disk": "cluster",
     "prepare cluster prerequisites": "cluster",
     "activate ironic": "cluster",
     "setup virtual baremetalhosts": "cluster",

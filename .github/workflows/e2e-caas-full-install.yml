@@ -396,14 +396,32 @@ jobs:
           done
 
       - name: Boot cluster clone
+        id: boot
         env:
           FLAVOR_NAME: ${{ inputs.flavor-name }}
+          FLAVOR_IMAGE: ${{ inputs.flavor-image }}
+          # Enable in the calling repository after the fleet and installer updates.
+          CAAS_LVMS_BY_ID: ${{ vars.CAAS_LVMS_BY_ID }}
         run: |
+          set -o pipefail
+          disk_args=()
+          use_lvms_by_id=false
+          if [[ "${CAAS_LVMS_BY_ID}" == true && "${FLAVOR_NAME}" == sno-4-22 &&
+                "${FLAVOR_IMAGE}" == quay.io/osac-project/cluster-flavors:sno-4-22 ]]; then
+            if ! python3 /usr/local/bin/cluster-tool boot --help | grep -F -- '--lvms-data-disk' >/dev/null; then
+              echo "::error::LVMS by-id requires the released cluster-tool with --lvms-data-disk. Update it with Fleet cluster-tool install."
+              exit 1
+            fi
+            # The sno-4-22 flavor has RHCOS on disk-0.qcow2 and its
+            # dedicated LVM disk on disk-1.qcow2 (see restore-ocp).
+            disk_args=(--lvms-data-disk disk-1.qcow2)
+            use_lvms_by_id=true
+          fi
           exec 9>"${FLAVOR_LOCK}"
           flock --shared 9
           sudo python3 /usr/local/bin/cluster-tool boot \
             --flavor "${FLAVOR_NAME}" --name "${CLONE_NAME}" \
-            --pull-secret "$RUNNER_TEMP/pull-secret.json" 9>&-
+            --pull-secret "$RUNNER_TEMP/pull-secret.json" "${disk_args[@]}" 9>&-
           exec 9>&-
 
           echo "Cluster clone '${CLONE_NAME}' booted."
@@ -411,6 +429,36 @@ jobs:
           sudo cp "${HOME}/.kube/${CLONE_NAME}.kubeconfig" "$RUNNER_TEMP/kubeconfig"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/kubeconfig"
           chmod 600 "$RUNNER_TEMP/kubeconfig"
+          if ${use_lvms_by_id}; then
+            helpers_dir=$(mktemp -d "${GITHUB_WORKSPACE}/.caas-lvms-workflow.XXXXXXXX")
+            echo "lvms-helpers-dir=${helpers_dir##*/}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "lvms-by-id=${use_lvms_by_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout management LVMS helpers
+        if: >-
+          steps.boot.outputs.lvms-by-id == 'true' && steps.boot.outputs.lvms-helpers-dir != '' &&
+          job.workflow_repository != '' && job.workflow_sha != ''
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # These helpers replace inline workflow code. The primary checkout
+          # can select caller-provided test content.
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: ${{ steps.boot.outputs.lvms-helpers-dir }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/caas-lvms-preflight.sh
+            /.github/scripts/caas-lvms-guest-probe.py
+
+      - name: Preflight management LVMS disk
+        id: lvms-disk
+        if: steps.boot.outputs.lvms-by-id == 'true'
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          LVMS_HELPERS_DIR: ${{ steps.boot.outputs.lvms-helpers-dir }}
+        run: bash "${GITHUB_WORKSPACE}/${LVMS_HELPERS_DIR:?}/.github/scripts/caas-lvms-preflight.sh"
 
       # Loops over the `components` JSON array so any number of components
       # (one, two, or the 5-8 this repo is headed toward) can be built from
@@ -641,9 +689,32 @@ jobs:
         env:
           KUBECONFIG: ${{ runner.temp }}/kubeconfig
           INSTALLER_NAMESPACE: ${{ inputs.namespace }}
+          LVMS_VALUES_FILE: ${{ steps.lvms-disk.outputs.values-file }}
+          USE_LVMS_BY_ID: ${{ steps.boot.outputs.lvms-by-id }}
         run: |
+          set -euo pipefail
           cd "${INSTALLER_DIR}"
-          make install-infra PLATFORM=openshift PROFILE=caas-ci NS="${INSTALLER_NAMESPACE}"
+          extra_values=()
+          if [[ "${USE_LVMS_BY_ID}" == true ]]; then
+            # INFRA_VALUES_EXTRA is a space-delimited Helm argument list.
+            if [[ ! "${LVMS_VALUES_FILE}" =~ ^/[A-Za-z0-9_./-]+$ || ! -s "${LVMS_VALUES_FILE}" ]]; then
+              echo "::error::Required LVMS values from disk preflight are missing or unusable."
+              exit 1
+            fi
+            # An older installer can accept the extra values but ignore
+            # paths. Check its actual vg1 selector before invoking make.
+            if ! helm template osac-infra charts/osac-infra --namespace osac-infra \
+              --values values/caas-ci/infra.yaml --values "${LVMS_VALUES_FILE}" \
+              --set "osacNamespace=${INSTALLER_NAMESPACE}" --show-only templates/lvms.yaml \
+              | yq -o=json '.data."config.yaml" | from_yaml | .spec.storage.deviceClasses[] | select(.name == "vg1") | .deviceSelector' \
+              | jq -es --slurpfile values "${LVMS_VALUES_FILE}" \
+                '. == [{paths: $values[0].lvms.deviceSelector.paths}]' >/dev/null; then
+              echo "::error::The selected installer must render vg1 with only the verified required LVMS path."
+              exit 1
+            fi
+            extra_values=("INFRA_VALUES_EXTRA=-f ${LVMS_VALUES_FILE}")
+          fi
+          make install-infra PLATFORM=openshift PROFILE=caas-ci NS="${INSTALLER_NAMESPACE}" "${extra_values[@]}"
 
           # The osac chart's pre-install validation requires a cluster-scoped
           # Metal3 Provisioning CR whenever bmf.metal3.enabled is set in the
