@@ -6,7 +6,7 @@
 # It is the same deployment as vmaas-netris plus the storage endpoint: OSAC is
 # installed with netris_storage_endpoint_enabled=true, deploy-storage pulls the
 # published golden image (no local build), verify-storage gates on it, and
-# prepare-suite registers the vast-lab backend and its vast-nfs/vast-block tiers.
+# prepare-suite exports the vast-lab backend and vast-nfs/vast-block tier facts, which osac's E2E fixtures register.
 name: E2E VMaaS Netris VAST PR suite
 run-name: "E2E suite · vmaas-netris-vast · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
 

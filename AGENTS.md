@@ -64,6 +64,8 @@ pipeline; each step can also be run individually (`make setup-infra INFRA=netris
 `_validate-suite-contract` checks `.env.infra` against the backend's optional
 `infra/<backend>/contracts/<test-selection>` file before invoking `test-<test-selection>`.
 
+The CI setup steps (`setup-bmaas`, `lab-external-ip-pool`, `setup-vmaas`) no longer create osac objects or call the fulfillment API or `osac` CLI. They export lab facts to `.env.infra` (`OSAC_EXTERNAL_IP_POOL`, `OSAC_EXTERNAL_IP_POOL_CIDR`, `OSAC_BMI_INSTANCE_TYPE*`, `OSAC_BMI_NETWORK_INTERFACE`), and osac's E2E session fixtures create the ExternalIPPool, the BMaaS catalog items and the BMI type from them, and check the Netris EVPN ConfigMaps and the NetworkClass. See the table in `infra/netris/targets.md`. Only the manual `deploy-bmaas` and `deploy-caas` flows still create osac objects. Test-infra's Netris CI setup requires an osac checkout that contains these fixtures (osac#3057): older osac refs, such as release-0.5 until the backport lands and branches not rebased onto it, no longer get the pool, BMaaS catalog items, BMI type or VAST storage registration. The same holds for `setup-caas` and `setup-storage`: osac's fixtures create the storage backend and tiers from `OSAC_STORAGE_BACKEND_*` (the password is written with mode 0600). The CI setup path must stay free of osac calls (`/api/private/`, `fulfillment-*-api` routes, `osac` CLI, AAP job templates); `.github/scripts/ci-setup-no-osac-calls-test.sh` enforces it in CI, and manual-only osac work belongs in `tasks_from` files such as `osac-objects.yml` and `osac-catalog.yml`.
+
 Only touch this layer when working on infrastructure provisioning itself — for writing or fixing
 pytest tests, everything below in this file still applies unchanged.
 

@@ -8,7 +8,7 @@
 # API resources first, then BMHs/secrets/namespace, then the Provisioning CR,
 # then the virtual BMH VMs and their disks.
 
-# ── Phase 1: Fulfillment-service API teardown (reverse of setup Phase 7) ──
+# ── Phase 1: Fulfillment-service API teardown (reverse of the osac-objects.yml / deploy-bmaas creation) ──
 # Skipped gracefully if the fulfillment route is absent (e.g. osac already gone).
 - name: Look up fulfillment internal API route
   ansible.builtin.command:

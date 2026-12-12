@@ -66,6 +66,7 @@ jobs:
           bash .github/scripts/build-components-test.sh
           bash .github/scripts/router_gather_test.sh
           bash .github/scripts/ec2-provision-launch-test.sh
+          bash .github/scripts/ci-setup-no-osac-calls-test.sh
 
   CI:
     name: CI

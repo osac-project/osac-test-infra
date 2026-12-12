@@ -1,6 +1,6 @@
 ---
 # The BMaaS tests create a temporary Fedora DiskImage; persistent BMIs need one
-# that remains after pytest exits. The catalog item was published by setup-bmaas.
+# that remains after pytest exits. The catalog item is created by osac-objects.yml (manual) or the osac E2E fixtures.
 - name: Ensure the shared BMaaS DiskImage
   ansible.builtin.shell: |
     set -euo pipefail

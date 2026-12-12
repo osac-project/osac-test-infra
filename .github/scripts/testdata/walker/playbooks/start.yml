@@ -1,0 +1,6 @@
+---
+# Fixture for the walker self-test: an inline-dict role item.
+- name: Walker fixture
+  hosts: localhost
+  roles:
+    - { role: inline, tags: [fixture] }

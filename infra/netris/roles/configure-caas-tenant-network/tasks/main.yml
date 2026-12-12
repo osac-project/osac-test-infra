@@ -5,16 +5,12 @@
       - osac_test_tenant_name in ['tenant1', 'tenant2']
     fail_msg: "The shared OSAC E2E fixtures only create tenant1 and tenant2."
 
-- name: Check OSAC CLI configuration from setup-caas
-  ansible.builtin.stat:
-    path: /root/.config/osac/config.json
-  register: _caas_tenant_cli_config
-
-- name: Require OSAC CLI configuration from setup-caas
-  ansible.builtin.assert:
-    that:
-      - _caas_tenant_cli_config.stat.exists
-    fail_msg: "Run setup-caas before configuring the tenant network."
+# setup-caas no longer writes the osac CLI config (CI setup makes no osac calls),
+# so the manual flow creates it here, before the first osac CLI call below.
+- name: Configure the osac CLI
+  ansible.builtin.include_role:
+    name: create-caas
+    tasks_from: osac-cli-config
 
 # CaaS/MaaS select one of the shared test tenants. Resolve its VPC, never the management
 # or provisioning VPC, so DHCP is configured on the correct tenant V-Net.

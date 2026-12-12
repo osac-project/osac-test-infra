@@ -1,0 +1,4 @@
+---
+- name: Reached through the block-form include
+  ansible.builtin.debug:
+    msg: reached

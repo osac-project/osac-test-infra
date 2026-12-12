@@ -397,7 +397,7 @@ The lab needs an osac (#2051) commit that has the DNS removal (no `CUDN_EVPN_DNS
 
 Images from the PR branch are required. The profile's operator, fulfillment-service and AAP bootstrap images are ghcr `:latest`/`:main`. For an install of `DEPLOY_SUITE=vmaas` or `full`, `deploy-setup` and `deploy-infra` fail early on a lab host (`_check-osac-images`; it is skipped under GitHub Actions, where the images are built after `deploy-ocp`) and `prep-osac` checks again, unless `fulfillment_service_image`, `osac_operator_image` and `osac_aap_image` are set to a tagged image (a tag, not a `@sha256` digest) other than `:latest` or `:main`. Konflux builds them for each PR commit as `quay.io/redhat-user-workloads/osac-tenant/{osac-operator,fulfillment-service,osac-aap}:on-pr-<full commit sha>` (expire after 5 days); take the sha from `git rev-parse origin/<branch>`. The hub pull secret (`pull_secret_path`) must be able to pull from `quay.io/redhat-user-workloads`; this repository does not configure that registry anywhere, so verify it before the run.
 
-`setup-vmaas` checks the registrations (`immutable`, `ansible_role == osac.templates.netris`, `network_types` containing `evpn`) and waits through the private API until the default NetworkClass is `NETWORK_CLASS_STATE_READY` with `fabric_manager=netris` and `k8s_manager=cudn_evpn`.
+osac's E2E session fixtures check the registrations (`immutable`, `ansible_role == osac.templates.netris`, `network_types` containing `evpn`) and wait until the default NetworkClass is `NETWORK_CLASS_STATE_READY` with `fabric_manager=netris` and `k8s_manager=cudn_evpn`; `setup-vmaas` no longer calls osac.
 
 DNS: OSAC has no per-resource DNS. VMs on the primary UDN use the cluster DNS that OVN-K DHCP hands out. Bare metal gets an installation-level resolver (`dns_server`, default `8.8.8.8`) from the Netris default DHCP option set. `configure-netris` (run by `deploy-ocp` for every deployment suite) writes it through `/api/v2/dhcp-option-set` and fails when the default option set is missing. This is the lab's copy of the provider install step; it is not OSAC code. Bare metal without internet access needs no DNS reachability.
 
@@ -737,7 +737,7 @@ tenants to the appliance. In short:
 | `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
 | `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
 | `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
-| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
+| `make setup-storage` | Export the `vast-lab` StorageBackend and NFS/BLOCK tier facts (`OSAC_STORAGE_BACKEND_*`, `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`) to `.env.infra`; osac's E2E fixtures register them. It makes no osac calls. `prepare-suite` runs it when the appliance is up; it skips when OSAC was installed without the storage endpoint |
 | `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
 | `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
 | `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
@@ -749,8 +749,9 @@ configuration. It is an **install-time** switch, and it does three things in
 `global.networking.excludedIpv4Cidrs`, sets
 `operator.vendorControllers.vast`, and enables the `storageFulfillment` AAP
 instance group with the VIP-pool supernet and gateway. Pass it on
-`deploy-osac`; changing it later needs a reinstall. `setup-storage` refuses to
-run when the install did not have it, pointing at the flag.
+`deploy-osac`; changing it later needs a reinstall. `setup-storage` skips and
+exports no storage keys when the install did not have it
+(`OSAC_E2E_STORAGE_ENABLED` is not `true` in `.env.infra`).
 
 The default stays `false` deliberately: CI installs OSAC without an appliance,
 so enabling it there would add a vendor controller and an instance group that
@@ -768,7 +769,10 @@ OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
 OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
 ```
 
-`setup-storage` then appends the two tier names a consumer selects:
+`setup-storage` then appends the backend facts osac's E2E fixtures register
+(`OSAC_STORAGE_BACKEND_NAME`, `_PROVIDER`, `_ENDPOINT`, `_USERNAME`,
+`_PASSWORD`, so it leaves the file at mode 0600) and the two tier names a
+consumer selects:
 
 ```
 OSAC_STORAGE_TIER=vast-nfs
@@ -804,8 +808,9 @@ Why that order, and what actually constrains it:
   appliance is already running — but it puts the load on the install.
 - **`verify-storage` before anything consumes the endpoint**, and before
   `capture-golden` (which re-checks green itself).
-- **`setup-storage` runs after OSAC is up**, because it registers the backend
-  and tiers through the private API. `prepare-suite` runs `setup-<suite>` and
+- **`setup-storage` runs after OSAC is up**, because it reads the install choice
+  `deploy-osac` records; it exports the backend and tier facts that osac's E2E
+  fixtures register. `prepare-suite` runs `setup-<suite>` and
   then `setup-storage` when the appliance is running, so a `make e2e` flow that
   has already deployed the storage needs no extra step.
 - **Use `prepare-suite`, not `setup-suite`.** The root `make setup-suite` maps

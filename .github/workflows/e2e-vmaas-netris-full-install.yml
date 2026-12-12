@@ -554,7 +554,7 @@ jobs:
           STORAGE_ENABLED: ${{ inputs.storage-enabled }}
         run: |
           if [ "${STORAGE_ENABLED}" = "true" ]; then
-            # prepare-suite is setup-<suite> plus setup-storage (backend + tiers).
+            # prepare-suite is setup-<suite> plus setup-storage (exports the backend and tier facts).
             make prepare-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
           else
             make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"

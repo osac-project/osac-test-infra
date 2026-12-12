@@ -1,204 +1,116 @@
 ---
-# Register the lab VAST appliance in OSAC and create the storage tiers the E2E
-# suite selects. Idempotent: it reuses a backend/tier of the same name.
-- name: Read the VAST endpoint defaults
-  ansible.builtin.include_vars:
-    file: "{{ role_path }}/../lab_vast_storage/defaults/main.yml"
-
-- name: Read the VAST appliance state
-  ansible.builtin.command:
-    argv: [virsh, domstate, "{{ lab_vast_domain }}"]
-  register: _osac_storage_domain
-  changed_when: false
+# Export the lab VAST facts for the E2E tests. This role no longer calls osac:
+# the root E2E session fixture (shared_storage) creates the StorageBackend and the
+# NFS/BLOCK tiers from these .env.infra keys. It only checks the appliance runs.
+# deploy-osac records the install choice (netris_storage_endpoint_enabled) in
+# .env.infra; without the storage endpoint the tiers cannot work, so export nothing.
+- name: Read the recorded storage install choice
+  ansible.builtin.slurp:
+    src: "{{ inventory_dir }}/../.env.infra"
+  register: _osac_storage_env
   failed_when: false
 
-- name: Require the running VAST appliance
-  ansible.builtin.assert:
-    that:
-      - _osac_storage_domain.rc == 0
-      - _osac_storage_domain.stdout | trim == 'running'
-    fail_msg: >-
-      VAST {{ lab_vast_domain }} is not running. Run 'make deploy-storage' first.
-
-# netris_storage_endpoint_enabled is consumed at install time, not here: it adds
-# the storage CIDR to the excluded CIDRs, points the operator at the vendor CSI
-# controller and enables the storageFulfillment AAP instance group (which
-# carries the VIP-pool supernet). Without it, tenant onboarding cannot create a
-# VIP pool and a standalone Volume has no vendor controller, so fail here with
-# the fix instead of halfway through onboarding.
-- name: Read the storage fulfillment instance-group configuration
-  kubernetes.core.k8s_info:
-    kubeconfig: "{{ kubeconfig_path | default('/root/.kube/config') }}"
-    api_version: v1
-    kind: ConfigMap
-    name: storage-operations-ig
-    namespace: "{{ osac_namespace }}"
-  register: _osac_storage_ig
-
-- name: Require OSAC to have been installed with the storage endpoint enabled
-  ansible.builtin.assert:
-    that:
-      - _osac_storage_ig.resources | length > 0
-    fail_msg: >-
-      OSAC in namespace {{ osac_namespace }} was installed without
-      netris_storage_endpoint_enabled=true: configmap/storage-operations-ig is
-      missing, so tenant onboarding cannot create VIP pools and a standalone
-      Volume has no vendor controller. Reinstall OSAC with
-      EXTRA_VARS='netris_storage_endpoint_enabled=true'. There is no OSAC-only
-      teardown, so reset with destroy-ocp + deploy-ocp first.
-
-- name: Get the fulfillment internal API host
-  ansible.builtin.command:
-    argv:
-      - oc
-      - get
-      - route/fulfillment-internal-api
-      - -n
-      - "{{ osac_namespace }}"
-      - -o
-      - jsonpath={.status.ingress[0].host}
-  environment:
-    KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
-  register: _osac_storage_host
-  changed_when: false
-  until: _osac_storage_host.rc == 0 and _osac_storage_host.stdout | length > 0
-  retries: 10
-  delay: 15
-
-- name: Get a service account token for the private API
-  ansible.builtin.command:
-    argv: [oc, create, token, -n, "{{ osac_namespace }}", admin]
-  environment:
-    KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
-  register: _osac_storage_token
-  changed_when: false
-  no_log: true
-
-- name: List storage backends
-  ansible.builtin.uri:
-    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_backends"
-    method: GET
-    headers:
-      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
-    validate_certs: false
-    status_code: [200]
-  register: _osac_storage_backends
-  no_log: true
-
-- name: Find the VAST backend
+- name: Decide whether to export storage
   ansible.builtin.set_fact:
-    _osac_storage_backend: >-
-      {{ (_osac_storage_backends.json.get('items', [])
-         | selectattr('metadata.name', 'equalto', osac_storage_backend_name)
-         | list | first) | default({}) }}
+    _osac_storage_enabled: >-
+      {{ _osac_storage_env.content is defined and
+         'OSAC_E2E_STORAGE_ENABLED=true' in (_osac_storage_env.content | b64decode).splitlines() }}
 
-- name: Create the VAST backend when missing
-  when: _osac_storage_backend | length == 0
-  ansible.builtin.uri:
-    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_backends"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
-      Content-Type: application/json
-    body_format: json
-    body:
-      metadata:
-        name: "{{ osac_storage_backend_name }}"
-      spec:
-        provider: vast
-        # Bare host: the AAP role and the CSI driver prepend https://.
-        endpoint: "{{ lab_vast_mgmt_ip }}"
-        credentials:
-          username: "{{ lab_vast_admin_user }}"
-          password: "{{ lab_vast_admin_password }}"
-    validate_certs: false
-    status_code: [200, 201]
-  register: _osac_storage_backend_created
-  no_log: true
-
-- name: Select the VAST backend ID
-  ansible.builtin.set_fact:
-    _osac_storage_backend_id: >-
-      {{ _osac_storage_backend.id if _osac_storage_backend | length > 0
-         else (_osac_storage_backend_created.json.get('object', _osac_storage_backend_created.json)).id }}
-
-- name: List storage tiers
-  ansible.builtin.uri:
-    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
-    method: GET
-    headers:
-      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
-    validate_certs: false
-    status_code: [200]
-  register: _osac_storage_tiers
-  no_log: true
-
-- name: Create the NFS storage tier when missing
-  when: >-
-    (_osac_storage_tiers.json.get('items', [])
-     | selectattr('metadata.name', 'equalto', osac_storage_nfs_tier) | list | length) == 0
-  ansible.builtin.uri:
-    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
-      Content-Type: application/json
-    body_format: json
-    body:
-      metadata:
-        name: "{{ osac_storage_nfs_tier }}"
-      spec:
-        protocol: STORAGE_PROTOCOL_NFS
-        backends:
-          - backendId: "{{ _osac_storage_backend_id }}"
-    validate_certs: false
-    status_code: [200, 201]
-  no_log: true
-
-- name: Create the BLOCK storage tier when missing and enabled
-  when:
-    - osac_storage_block_tier_enabled | bool
-    - >-
-      (_osac_storage_tiers.json.get('items', [])
-       | selectattr('metadata.name', 'equalto', osac_storage_block_tier) | list | length) == 0
-  ansible.builtin.uri:
-    url: "https://{{ _osac_storage_host.stdout }}/api/private/v1/storage_tiers"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ _osac_storage_token.stdout }}"
-      Content-Type: application/json
-    body_format: json
-    body:
-      metadata:
-        name: "{{ osac_storage_block_tier }}"
-      spec:
-        protocol: STORAGE_PROTOCOL_BLOCK
-        backends:
-          - backendId: "{{ _osac_storage_backend_id }}"
-    validate_certs: false
-    status_code: [200, 201]
-  no_log: true
-
-- name: Publish the NFS tier for the E2E suite
-  ansible.builtin.lineinfile:
-    path: "{{ inventory_dir }}/../.env.infra"
-    regexp: '^OSAC_STORAGE_TIER='
-    line: "OSAC_STORAGE_TIER={{ osac_storage_nfs_tier }}"
-    create: true
-    mode: "0644"
-
-- name: Publish the BLOCK tier for the E2E suite
-  when: osac_storage_block_tier_enabled | bool
-  ansible.builtin.lineinfile:
-    path: "{{ inventory_dir }}/../.env.infra"
-    regexp: '^OSAC_STORAGE_BLOCK_TIER='
-    line: "OSAC_STORAGE_BLOCK_TIER={{ osac_storage_block_tier }}"
-    create: true
-    mode: "0644"
-
-- name: Report the registered storage
+- name: Skip the storage export when OSAC was installed without the storage endpoint
   ansible.builtin.debug:
     msg: >-
-      VAST backend '{{ osac_storage_backend_name }}' ({{ _osac_storage_backend_id }})
-      registered at {{ lab_vast_mgmt_ip }}; tiers
-      '{{ osac_storage_nfs_tier }}'{{ ' and ' ~ osac_storage_block_tier if osac_storage_block_tier_enabled | bool else '' }}.
+      OSAC_E2E_STORAGE_ENABLED is not true in .env.infra (install without
+      netris_storage_endpoint_enabled); exporting no storage keys.
+  when: not (_osac_storage_enabled | bool)
+
+- name: Export the lab storage facts
+  when: _osac_storage_enabled | bool
+  block:
+    - name: Read the VAST endpoint defaults
+      ansible.builtin.include_vars:
+        file: "{{ role_path }}/../lab_vast_storage/defaults/main.yml"
+
+    - name: Read the VAST appliance state
+      ansible.builtin.command:
+        argv: [virsh, domstate, "{{ lab_vast_domain }}"]
+      register: _osac_storage_domain
+      changed_when: false
+      failed_when: false
+
+    - name: Require the running VAST appliance
+      ansible.builtin.assert:
+        that:
+          - _osac_storage_domain.rc == 0
+          - _osac_storage_domain.stdout | trim == 'running'
+        fail_msg: >-
+          VAST {{ lab_vast_domain }} is not running. Run 'make deploy-storage' first.
+
+    # .env.infra otherwise holds only paths and endpoints (0644 elsewhere), but it now
+    # carries the VAST admin password, so the storage keys pin the file to 0600.
+    # Later 0644 writers elsewhere (setup-bmaas, lab-external-ip-pool, setup-vmaas)
+    # would widen it again if they re-run alone; prepare-suite runs storage last.
+    - name: Publish the storage backend name for the E2E suite
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BACKEND_NAME='
+        line: "OSAC_STORAGE_BACKEND_NAME={{ osac_storage_backend_name }}"
+        create: true
+        mode: "0600"
+
+    - name: Publish the storage backend provider for the E2E suite
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BACKEND_PROVIDER='
+        line: "OSAC_STORAGE_BACKEND_PROVIDER=vast"
+        create: true
+        mode: "0600"
+
+    # Bare host: the AAP role and the CSI driver prepend https://.
+    - name: Publish the storage backend endpoint for the E2E suite
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BACKEND_ENDPOINT='
+        line: "OSAC_STORAGE_BACKEND_ENDPOINT={{ lab_vast_mgmt_ip }}"
+        create: true
+        mode: "0600"
+
+    - name: Publish the storage backend username for the E2E suite
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BACKEND_USERNAME='
+        line: "OSAC_STORAGE_BACKEND_USERNAME={{ lab_vast_admin_user | quote }}"
+        create: true
+        mode: "0600"
+
+    - name: Publish the storage backend password for the E2E suite
+      no_log: true
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BACKEND_PASSWORD='
+        line: "OSAC_STORAGE_BACKEND_PASSWORD={{ lab_vast_admin_password | quote }}"
+        create: true
+        mode: "0600"
+
+    - name: Publish the NFS tier for the E2E suite
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_TIER='
+        line: "OSAC_STORAGE_TIER={{ osac_storage_nfs_tier }}"
+        create: true
+        mode: "0600"
+
+    - name: Publish the BLOCK tier for the E2E suite
+      when: osac_storage_block_tier_enabled | bool
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_STORAGE_BLOCK_TIER='
+        line: "OSAC_STORAGE_BLOCK_TIER={{ osac_storage_block_tier }}"
+        create: true
+        mode: "0600"
+
+    - name: Report the exported storage facts
+      ansible.builtin.debug:
+        msg: >-
+          VAST backend '{{ osac_storage_backend_name }}' at {{ lab_vast_mgmt_ip }} and tiers
+          '{{ osac_storage_nfs_tier }}'{{ ' and ' ~ osac_storage_block_tier if osac_storage_block_tier_enabled | bool else '' }}
+          exported to .env.infra for the E2E fixtures.

@@ -1,12 +1,12 @@
 ---
-- name: Set up BMaaS — repurpose HGX VMs, enable Ironic, register in fulfillment
+- name: Set up BMaaS — repurpose HGX VMs, enable Ironic, export the lab facts for the E2E fixtures
   hosts: all
   gather_facts: false
   become: true
   roles:
     - setup-bmc
     - setup-bmaas
-    # The lab ExternalIPPool is a prerequisite for tenant default networking,
-    # which the E2E session gate requires before any test runs; setup-caas used
-    # to own it, so a BMaaS-only deploy depended on a previous CaaS run.
+    # Exports the lab ExternalIPPool facts to .env.infra; osac's E2E session
+    # fixtures create the pool (tenant default networking needs it READY before
+    # any test runs), so a BMaaS-only deploy does not depend on a CaaS run.
     - lab-external-ip-pool

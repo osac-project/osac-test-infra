@@ -1,0 +1,49 @@
+---
+# osac CLI config and the private fulfillment API URL/token the manual CaaS
+# flow needs. CI setup no longer calls osac (osac's E2E fixtures own it), so
+# deploy-caas creates the config here; it is idempotent.
+- name: Get fulfillment internal API URL
+  ansible.builtin.shell:
+    cmd: oc get route fulfillment-internal-api -n {{ osac_namespace }} -o jsonpath='{.status.ingress[0].host}'
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: _fulfillment_host
+  changed_when: false
+  until: _fulfillment_host.rc == 0 and _fulfillment_host.stdout | length > 0
+  retries: 10
+  delay: 15
+
+- name: Set fulfillment API URL
+  ansible.builtin.set_fact:
+    caas_fulfillment_api: "https://{{ _fulfillment_host.stdout }}"
+
+# Must run before any osac CLI invocation -- otherwise the CLI has no config yet
+# ("Error: there is no configuration, run the 'login' command").
+- name: Ensure osac CLI config directory exists
+  ansible.builtin.file:
+    path: /root/.config/osac
+    state: directory
+    mode: "0700"
+
+- name: Configure osac CLI
+  ansible.builtin.copy:
+    content: |
+      {
+        "token_script": "oc create token -n {{ osac_namespace }} admin --duration 1h",
+        "insecure": true,
+        "address": "{{ _fulfillment_host.stdout }}:443"
+      }
+    dest: /root/.config/osac/config.json
+    mode: "0600"
+
+- name: Get service account token
+  no_log: true
+  ansible.builtin.shell:
+    cmd: oc create token -n {{ osac_namespace }} admin
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: _sa_token
+  changed_when: false
+  until: _sa_token.rc == 0 and _sa_token.stdout | length > 0
+  retries: 10
+  delay: 15

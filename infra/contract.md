@@ -65,8 +65,10 @@ REQUIRED_VARS="KUBECONFIG OSAC_NAMESPACE OSAC_VM_KUBECONFIG"
 
 Before `run-tests`, the top-level Makefile sources `.env.infra` and checks each
 variable listed by `contracts/<test-selection>`. The Netris `bmaas`, `full`, and
-`stretched` contracts also require the BMaaS SSH host map, instance type, and
-guest-visible interface name published by setup. A backend owns these
+`stretched` contracts also require the BMaaS SSH host map, instance type, its
+host label, guest-visible interface name and the lab ExternalIPPool CIDR
+published by setup; the `vmaas` contract requires the pool CIDR too, so a lab
+that does not export the facts osac's E2E fixtures need fails before the tests. A backend owns these
 contracts because required connection details depend on its deployment. Keeping
 them beside the backend avoids coupling the infrastructure interface to test
 implementation details in the OSAC mono-repo.

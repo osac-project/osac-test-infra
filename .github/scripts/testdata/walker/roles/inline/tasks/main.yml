@@ -1,0 +1,9 @@
+---
+# Fixture: a block-form include whose value is on a file: child line.
+- name: Block-form include
+  ansible.builtin.include_tasks:
+    file: more.yml
+
+- name: Block-form role include
+  ansible.builtin.include_role:
+    name: blockinc

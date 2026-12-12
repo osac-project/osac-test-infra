@@ -164,7 +164,7 @@ caas_baremetal_instance_type_fabric_port:
   type: "Ethernet"
   speed: "100Gbps"
 # Netris per-resource-class entry merged into cluster-fulfillment-ig
-# NETRIS_RESOURCE_CLASS_MAP when the resource-class key is missing (setup-caas / setup-maas).
+# NETRIS_RESOURCE_CLASS_MAP when the resource-class key is missing (setup-caas).
 caas_netris_server_cluster_template_id: 2
 caas_netris_mgmt_interface: "ens4"
 caas_netris_vpc_interfaces:

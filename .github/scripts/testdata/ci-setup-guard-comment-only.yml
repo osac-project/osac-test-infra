@@ -1,0 +1,6 @@
+---
+# A comment may mention /api/private/ or osac get diskimages without being a call.
+    # fulfillment-internal-api and fulfillment-api are fine in indented comments too.
+- name: A task that makes no osac call
+  ansible.builtin.debug:
+    msg: nothing to see

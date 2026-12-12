@@ -1,4 +1,9 @@
 ---
+# CI setup no longer registers the osac catalog, DiskImage, BMI types or cluster
+# template; the manual flow does it first.
+- name: Register the osac objects the CaaS cluster needs
+  ansible.builtin.include_tasks: osac-catalog.yml
+
 - name: Check if cluster already exists
   ansible.builtin.shell:
     cmd: |

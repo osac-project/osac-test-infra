@@ -8,6 +8,14 @@
       - (bmaas_deploy_tenants | length) <= (bmaas_vm_patterns | length)
     fail_msg: "BMaaS deployment needs its catalog and one configured BMH per tenant."
 
+# CI setup no longer creates these osac objects (osac's E2E fixtures do), so the
+# manual flow creates the CLI config, catalog items, shared DiskImage and BMI
+# type itself.
+- name: Create the osac objects the persistent BMIs need
+  ansible.builtin.include_role:
+    name: setup-bmaas
+    tasks_from: osac-objects
+
 - name: Wait for each tenant's default subnet
   ansible.builtin.shell: |
     set -euo pipefail

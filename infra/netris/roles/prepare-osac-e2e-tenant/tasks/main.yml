@@ -34,5 +34,9 @@
     OSAC_NAMESPACE: "{{ osac_namespace }}"
     OSAC_JWT_USERNAME: tenant1_admin
     OSAC_NETWORK_CLASS_K8S_ONLY: ""
+    # Manual deploy-bmaas/deploy-caas no longer get the pool from CI setup; osac's
+    # root fixture creates it from these before tenant onboarding.
+    OSAC_EXTERNAL_IP_POOL: "{{ osac_external_ip_pool_name }}"
+    OSAC_EXTERNAL_IP_POOL_CIDR: "{{ osac_external_ip_pool_cidr }}"
   no_log: true
   changed_when: false

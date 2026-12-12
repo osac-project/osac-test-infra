@@ -1,0 +1,4 @@
+---
+- name: Reached through include_role
+  ansible.builtin.debug:
+    msg: reached
