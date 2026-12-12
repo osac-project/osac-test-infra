@@ -409,6 +409,9 @@ def seed_queue(prom):
 
     prom.answers["github_actions_queued_runs_org"] = [org_gauge("github_actions_queued_runs_org", 2)]
     prom.answers["github_actions_in_progress_runs_org"] = [org_gauge("github_actions_in_progress_runs_org", 5)]
+    prom.answers["github_actions_zombie_queued_runs_org"] = [
+        org_gauge("github_actions_zombie_queued_runs_org", 18)
+    ]
     prom.answers["github_actions_queued_runs"] = [
         repo_gauge("github_actions_queued_runs", "osac", 2),
         repo_gauge("github_actions_queued_runs", "osac-test-infra", 0),
@@ -416,6 +419,10 @@ def seed_queue(prom):
     prom.answers["github_actions_in_progress_runs"] = [
         repo_gauge("github_actions_in_progress_runs", "osac", 4),
         repo_gauge("github_actions_in_progress_runs", "osac-test-infra", 1),
+    ]
+    prom.answers["github_actions_zombie_queued_runs"] = [
+        repo_gauge("github_actions_zombie_queued_runs", "osac", 18),
+        repo_gauge("github_actions_zombie_queued_runs", "osac-test-infra", 0),
     ]
     prom.answers["github_actions_api_rate_limit_remaining"] = [
         org_gauge("github_actions_api_rate_limit_remaining", 14714)
@@ -432,8 +439,10 @@ def test_the_queue_document_numbers(api, prom):
     assert status == 200
     assert document["queued_org"] == 2
     assert document["in_progress_org"] == 5
+    assert document["zombie_org"] == 18
     assert document["queued_by_repo"] == {"osac": 2, "osac-test-infra": 0}
     assert document["in_progress_by_repo"] == {"osac": 4, "osac-test-infra": 1}
+    assert document["zombie_by_repo"] == {"osac": 18, "osac-test-infra": 0}
     assert document["rate_limit"] == {"actions_api_remaining": 14714, "runner_api_remaining": 14794}
     # The runner totals come from the same helper and cache as the runners
     # endpoint's, not from a second fetch.
@@ -441,6 +450,10 @@ def test_the_queue_document_numbers(api, prom):
     assert document["notes"] == [
         "runner osac-2-runner-01 is missing from github_runner_org_status; its status comes from github_runner_org_busy"
     ]
+    # queued excludes zombies, so the answer must say what it subtracts --
+    # the 0-vs-18 discrepancy of 2026-12-12 read as a stale metric until it
+    # did. The definition rides in the about row, verbatim.
+    assert "queued already excludes the zombie runs" in document["about"][0]["population"]
 
 
 def test_the_queue_reuses_the_runners_fetch_not_a_second_one(api, prom):
@@ -470,7 +483,9 @@ def test_a_prometheus_that_does_not_answer_is_a_200_with_the_reason(api, prom, w
                 assert document[key] == value, key
         else:
             assert document["queued_org"] is None
+            assert document["zombie_org"] is None
             assert document["queued_by_repo"] == {}
+            assert document["zombie_by_repo"] == {}
             assert document["runners"]["online"] is None
         assert len(document["notes"]) > 0, path
         assert all(

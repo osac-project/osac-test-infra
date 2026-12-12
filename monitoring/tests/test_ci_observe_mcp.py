@@ -649,9 +649,10 @@ def test_runner_health_answers_host_rows_and_urls(config, web):
 
 def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
     web.add("http://exporter/api/fleet/queue", {
-        "queued_org": 2, "in_progress_org": 5,
+        "queued_org": 2, "in_progress_org": 5, "zombie_org": 18,
         "queued_by_repo": {"osac": 2, "osac-test-infra": 0},
         "in_progress_by_repo": {"osac": 4, "osac-test-infra": 1},
+        "zombie_by_repo": {"osac": 18, "osac-test-infra": 0},
         "rate_limit": {"actions_api_remaining": 14714, "runner_api_remaining": 14794},
         "runners": {"online": 3, "busy": 2},
         "about": [{"population": "the workflow queue"}],
@@ -659,10 +660,10 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
     })
     answer = tool_call(config, "ci_queue", {})
     assert answer["rows"] == [
-        {"queued_org": 2, "in_progress_org": 5, "actions_api_remaining": 14714,
+        {"queued_org": 2, "zombie_org": 18, "in_progress_org": 5, "actions_api_remaining": 14714,
          "runner_api_remaining": 14794, "runners_online": 3, "runners_busy": 2},
-        {"repo": "osac", "queued": 2, "in_progress": 4},
-        {"repo": "osac-test-infra", "queued": 0, "in_progress": 1},
+        {"repo": "osac", "queued": 2, "zombie": 18, "in_progress": 4},
+        {"repo": "osac-test-infra", "queued": 0, "zombie": 0, "in_progress": 1},
     ]
     assert answer["api_url"] == "http://exporter/api/fleet/queue"
     # The workflow-metrics dashboard: its panels show the queue depth, the
@@ -670,6 +671,12 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
     assert answer["grafana_url"] == "https://grafana/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics"
     assert answer["about"] == {"population": "the workflow queue"}
     assert answer["not_answerable"] == ""
+    # Zombies are the one place this answer honestly disagrees with GitHub's
+    # own status=queued total; the note says so before an investigator reads
+    # the 2-vs-20 gap as a stale metric (the 0-vs-18 read of 2026-12-12).
+    assert len(answer["notes"]) == 1
+    assert "18 zombie run(s) are excluded from 'queued'" in answer["notes"][0]
+    assert "GitHub's own status=queued total still counts them" in answer["notes"][0]
 
 
 def test_a_prometheus_the_exporter_cannot_read_is_not_answerable(config, web):
@@ -686,8 +693,8 @@ def test_a_prometheus_the_exporter_cannot_read_is_not_answerable(config, web):
                               "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
                                         "the request failed: connection refused"],
                               "about": [{}]}),
-        ("/api/fleet/queue", {"queued_org": None, "in_progress_org": None,
-                              "queued_by_repo": {}, "in_progress_by_repo": {},
+        ("/api/fleet/queue", {"queued_org": None, "in_progress_org": None, "zombie_org": None,
+                              "queued_by_repo": {}, "in_progress_by_repo": {}, "zombie_by_repo": {},
                               "rate_limit": {"actions_api_remaining": None,
                                              "runner_api_remaining": None},
                               "runners": {"online": None, "busy": None},
