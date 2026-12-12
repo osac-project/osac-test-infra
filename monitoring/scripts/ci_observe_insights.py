@@ -86,10 +86,25 @@ CACHE_SECONDS = 120
 # per suite and trigger) parsed some 20,000 runs thirteen times at once and
 # timed out at the exporter's 120 s. The parsed runs of a window are shared
 # for this long, and each document filters its own population from them.
-FACTS_CACHE_SECONDS = 60
+# The key is aligned to the FACTS_CACHE_GRID below, so a shelf that
+# outlived only the first minute of its own key made every fan-out pay the
+# whole parse again once a minute: on 2026-12-12 seven concurrent suite
+# documents each re-paid ~15 s of parsing a minute apart. Five minutes
+# spans any fan-out's spread while keeping the newest runs at most one
+# grid step old.
+FACTS_CACHE_SECONDS = 5 * 60
+FACTS_CACHE_GRID_MINUTES = 5
 # A window's facts take about 6 KB a run (a 30-day page reads 60 days, some
-# 80,000 runs): at most this many windows are kept, the newest.
+# 80,000 runs): at most this many windows are kept, the newest -- the live
+# grid step and the one before it.
 FACTS_CACHE_ENTRIES = 2
+# The test_runs scan and the in-scope suite-run id set _test_rows filters
+# in Python are suite-independent, so they are shared per window too
+# (see _test_rows): a fan-out of one document per suite pays them once.
+# Retries and small column sets make a few live keys at once; none is
+# anywhere near the facts' memory. Same shelf life as the facts.
+SCAN_CACHE_SECONDS = 5 * 60
+SCAN_CACHE_ENTRIES = 4
 CACHE_MAX_ENTRIES = 64
 # How old a source may be before the page says its numbers stop early. The
 # rollups run hourly. The exporter stores every workflow run it polls, and
@@ -128,6 +143,19 @@ def percentile(values, fraction):
 def mean(values):
     values = [value for value in values if value is not None]
     return round(sum(values) / len(values), 3) if values else None
+
+
+def grid_align(moment, step_minutes, up=False):
+    """The moment moved to a grid-step boundary: floor by default, ceil when
+    up. The shared caches below key on aligned windows so the value one
+    document produced is reused by every other document of the same grid
+    step, instead of being keyed to the minute each request happened to
+    arrive and expiring a minute later (see FACTS_CACHE_SECONDS)."""
+    base = moment.replace(second=0, microsecond=0)
+    minutes = base.hour * 60 + base.minute
+    carry, offset = divmod(minutes, step_minutes)
+    aligned = (carry + (1 if up and offset else 0)) * step_minutes
+    return base.replace(hour=0, minute=0) + timedelta(minutes=aligned)
 
 
 def ratio(part, whole):
@@ -265,6 +293,18 @@ class Filters:
             self.notes.append(f"trigger {trigger!r} is unknown; the filter was ignored")
             trigger = "all"
         self.trigger = trigger
+        if trigger == "merge_queue":
+            # Verifiable on any failed merge-queue run: GitHub marks the run
+            # itself cancelled once the queue cancels the rest after a failed
+            # check, while the failed gate job reads failure. ci-observe
+            # counts the job's own conclusion -- the suite run's -- so an
+            # audit that reads run-level conclusions finds fewer failed
+            # merge-group runs than the failed suite runs these pages show.
+            self.notes.append(
+                "merge-queue runs read cancelled at GitHub's run level while the failed gate job reads "
+                "failure; these numbers count the job's own conclusion, so GitHub's run list shows "
+                "fewer failed merge-group runs than the failed suite runs here"
+            )
         self.now = now
         # The end of the window. Without `end` it is now, so the dashboards'
         # fixed windows are unchanged; with it, the window is the `days`
@@ -736,6 +776,8 @@ class CIObserveInsights:
         self._lock = threading.Lock()
         self._facts_cache = {}
         self._facts_inflight = {}
+        self._scan_cache = {}
+        self._scan_inflight = {}
 
     # -- cache -------------------------------------------------------------
     def get_json(self, kind, params):
@@ -895,51 +937,74 @@ class CIObserveInsights:
         return " · ".join(parts), notes
 
     # -- facts -------------------------------------------------------------
-    def _window_facts(self, since, until):
-        """(facts, notes): every suite run created in [since, until), parsed
-        once per minute-aligned window for FACTS_CACHE_SECONDS and shared by
-        every document and population (see FACTS_CACHE_SECONDS). The facts
-        are read-only to their readers. Concurrent askers of one window wait
-        for the first one's parse instead of parsing it again."""
-        start = since.replace(second=0, microsecond=0)
-        end = until.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        key = (start, end)
+    def _shared_entry(self, cache, inflight, key, produce, ttl, keep):
+        """One value per key, produced once: concurrent askers of one key
+        wait for the first one's produce() instead of each producing their
+        own (a fan-out of documents for one window must not pay the
+        window's parse per document). A produce() that returns None -- a
+        read that failed -- is not cached, and the next asker produces
+        again, which also gives a follower whose leader failed its own
+        turn."""
         while True:
             with self._lock:
                 now = time.monotonic()
-                for stale in [k for k, (expires, _) in self._facts_cache.items() if expires <= now]:
-                    del self._facts_cache[stale]
-                entry = self._facts_cache.get(key)
+                for stale in [k for k, (expires, _) in cache.items() if expires <= now]:
+                    del cache[stale]
+                entry = cache.get(key)
                 if entry:
-                    value = entry[1]
-                    break
-                event = self._facts_inflight.get(key)
+                    return entry[1]
+                event = inflight.get(key)
                 leader = event is None
                 if leader:
                     event = threading.Event()
-                    self._facts_inflight[key] = event
+                    inflight[key] = event
             if not leader:
                 event.wait(timeout=60)
                 continue
             try:
-                rows, notes = self.stores.suite_run_rows(start, end)
-                captures = self.stores.captures()
-                facts = latest_attempt_facts(
-                    [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None])
-                value = (facts, notes)
-                with self._lock:
-                    self._facts_cache[key] = (time.monotonic() + FACTS_CACHE_SECONDS, value)
-                    while len(self._facts_cache) > FACTS_CACHE_ENTRIES:
-                        oldest = min(self._facts_cache, key=lambda k: self._facts_cache[k][0])
-                        del self._facts_cache[oldest]
+                value = produce()
+                if value is not None:
+                    with self._lock:
+                        cache[key] = (time.monotonic() + ttl, value)
+                        while len(cache) > keep:
+                            oldest = min(cache, key=lambda k: cache[k][0])
+                            del cache[oldest]
             finally:
                 with self._lock:
-                    self._facts_inflight.pop(key, None)
+                    inflight.pop(key, None)
                 event.set()
-            break
-        facts, notes = value
+            # One produce per leader, whatever came back: a leader whose read
+            # failed returns the failure now -- only a follower that waited
+            # gets its own turn at producing. Falling through to the loop's
+            # top instead would make the leader re-produce forever on a
+            # store that cannot be read.
+            return value
+
+    def _window_facts(self, since, until):
+        """(facts, notes): every suite run created in [since, until), parsed
+        once per grid-aligned window (aligned outward, so every document of
+        one grid step shares one parse, whatever its population; see
+        FACTS_CACHE_SECONDS and FACTS_CACHE_GRID_MINUTES). The facts are
+        read-only to their readers. Concurrent askers of one window wait
+        for the first one's parse instead of parsing it again."""
+        key = (grid_align(since, FACTS_CACHE_GRID_MINUTES),
+               grid_align(until, FACTS_CACHE_GRID_MINUTES, up=True))
+        facts, notes = self._shared_entry(
+            self._facts_cache, self._facts_inflight, key,
+            lambda: self._parse_window_facts(*key),
+            FACTS_CACHE_SECONDS, FACTS_CACHE_ENTRIES,
+        )
         low, high = iso(since), iso(until)
         return [fact for fact in facts if low <= fact["created_at"] < high], list(notes)
+
+    def _parse_window_facts(self, start, end):
+        """The parse one window's facts shelf holds: every suite run created
+        in the aligned [start, end), as facts, with the stores' own notes."""
+        rows, notes = self.stores.suite_run_rows(start, end)
+        captures = self.stores.captures()
+        facts = latest_attempt_facts(
+            [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None])
+        return facts, notes
 
     def _facts(self, filters, since=None, until=None):
         since = since or filters.previous_from
@@ -984,6 +1049,20 @@ class CIObserveInsights:
             "queue_measured": sum(1 for fact in facts if fact["queue_s"] is not None),
         }
 
+    def _scan_test_rows(self, since, window_to, columns):
+        """The suite-independent reads _test_rows filters in Python, shared
+        per window: the raw test_runs rows from the day `since` falls on,
+        and the id set of the suite runs in scope around [since, window_to].
+        A fan-out of one document per suite pays this once, not once per
+        document. None -- a read that failed -- is not cached."""
+        rows = self.stores.trends_rows("test_runs", "day >= ?", [since.strftime("%Y-%m-%d")], columns)
+        if rows is None:
+            return None
+        in_scope = self.stores.suite_run_ids(since - timedelta(days=1), window_to + timedelta(days=1))
+        if in_scope is None:
+            return None
+        return {"rows": list(rows), "in_scope": frozenset(in_scope)}
+
     def _test_rows(self, filters, since=None, columns="*"):
         """test_runs rows in the window (and the previous one), filtered.
 
@@ -991,19 +1070,30 @@ class CIObserveInsights:
         job reads the JUnit of every E2E run and files a row under the suite
         its artifact names: Staging, Production and Chart Packaging Smoke call
         the VMaaS full-install workflow, so without this their tests would
-        count as VMaaS on the test pages while the run pages leave them out."""
+        count as VMaaS on the test pages while the run rows leave them out.
+
+        The scan behind the filters is shared by every document of the same
+        window (see _scan_test_rows); the rows a document filters are its
+        own copies, because the loop below writes into each row."""
         since = since or filters.previous_from
-        where = "day >= ?"
-        args = [since.strftime("%Y-%m-%d")]
         if columns != "*" and "run_id" not in columns:
             columns = (*columns, "run_id")
-        rows = self.stores.trends_rows("test_runs", where, args, columns)
-        if rows is None:
+        key = (
+            grid_align(since, FACTS_CACHE_GRID_MINUTES),
+            grid_align(filters.window_to, FACTS_CACHE_GRID_MINUTES, up=True),
+            "*" if columns == "*" else tuple(columns),
+        )
+        shared = self._shared_entry(
+            self._scan_cache, self._scan_inflight, key,
+            lambda: self._scan_test_rows(since, filters.window_to, columns),
+            SCAN_CACHE_SECONDS, SCAN_CACHE_ENTRIES,
+        )
+        if shared is None:
             return None
-        in_scope = self.stores.suite_run_ids(since - timedelta(days=1), filters.window_to + timedelta(days=1))
+        in_scope = shared["in_scope"]
         out = []
-        for row in rows:
-            if in_scope is not None and str(row.get("run_id") or "") not in in_scope:
+        for row in (dict(row) for row in shared["rows"]):
+            if str(row.get("run_id") or "") not in in_scope:
                 continue
             suite = row.get("suite_key") or phases.suite_key(row.get("workflow")) or ""
             if suite not in filters.suites:

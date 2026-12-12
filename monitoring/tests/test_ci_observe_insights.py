@@ -329,7 +329,14 @@ def test_the_filters_are_validated(params, expected):
     filters = insights.Filters({key: [value] for key, value in params.items()}, NOW)
 
     assert (filters.days, filters.suite, filters.repo, filters.trigger) == expected
-    assert filters.notes == []
+    # The merge-queue population carries the run-vs-job conclusion note on
+    # every answer; every other valid population is note-free.
+    if filters.trigger == "merge_queue":
+        assert len(filters.notes) == 1
+        assert "merge-queue runs read cancelled" in filters.notes[0]
+        assert "count the job's own conclusion" in filters.notes[0]
+    else:
+        assert filters.notes == []
 
 
 @pytest.mark.parametrize("params", [{"suite": "netris"}, {"trigger": "nightly"}, {"repo": "../etc"}])
@@ -1352,6 +1359,82 @@ def test_concurrent_documents_of_one_window_parse_its_runs_once(stores, monkeypa
     health = {suite: answers[("health", suite)]["suites"][0] for suite in ("vmaas", "caas")}
     assert (health["vmaas"]["runs"], health["vmaas"]["failed"]) == (6, 0)
     assert (health["caas"]["runs"], health["caas"]["failed"]) == (6, 6)
+
+
+def test_concurrent_documents_of_one_window_scan_its_test_rows_once(stores, monkeypatch):
+    """The other half of the 2026-12-12 fan-out: the shared run parse left
+    every suite document paying its own multi-second test_runs scan and
+    in-scope id query, which is what pushed the seven-suite fan-out past
+    its read timeouts. The scan is suite-independent -- a document filters
+    its own population from it in Python -- so one kind's fan-out across
+    the suites pays it once, and each document still sees only its own
+    rows."""
+    vmaas = stores.run(NOW - timedelta(hours=1), suite="vmaas")
+    caas = stores.run(NOW - timedelta(hours=1, minutes=5), suite="caas",
+                      conclusion="failure", failed="Install OSAC")
+    stores.test(vmaas, "test_a", True, 30, NOW - timedelta(hours=1))
+    stores.test(caas, "test_b", False, 40, NOW - timedelta(hours=1, minutes=5), suite="caas")
+    api = stores.api()
+    reads = []
+    real = api.stores.trends_rows
+
+    def counted(table, where, args, columns):
+        reads.append((table, where))
+        time.sleep(0.05)  # long enough for every asker to arrive during the first scan
+        return real(table, where, args, columns)
+
+    monkeypatch.setattr(api.stores, "trends_rows", counted)
+    answers = {}
+
+    def ask(kind, suite):
+        answers[(kind, suite)] = get(api, kind, days="7", suite=suite)
+
+    suites = ("vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas")
+    threads = [threading.Thread(target=ask, args=("health", suite)) for suite in suites]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(reads) == 1, "one test_runs scan for the window, whatever the suite"
+    health = {suite: answers[("health", suite)]["suites"] for suite in ("vmaas", "caas")}
+    assert (health["vmaas"][0]["runs"], health["vmaas"][0]["failed"]) == (1, 0)
+    assert (health["caas"][0]["runs"], health["caas"][0]["failed"]) == (1, 1)
+    # A different kind reads with its own window bounds and columns, so it
+    # pays its own scan -- the share is per window, not a free-for-all.
+    failing = get(api, "failures", days="7", suite="caas")
+    assert len(reads) == 2
+    assert {row["test_key"] for row in failing["tests"]} == {"test_b"}
+
+
+def test_the_run_facts_shelf_spans_the_grid_step_it_was_keyed_to(stores, monkeypatch):
+    """The 2026-12-12 miss in miniature: a 60-second shelf keyed to a
+    window that ends 'now' made each new minute's first caller pay the
+    whole parse again. The key is aligned to the five-minute grid, so
+    populations asked inside one grid step share one parse, and only
+    crossing into the next step costs a new one."""
+    for suite in ("vmaas", "caas", "bmaas"):
+        stores.run(NOW - timedelta(hours=1), suite=suite)
+    moment = {"now": NOW + timedelta(minutes=1)}
+    api = insights.CIObserveInsights(stores.jobs_db, stores.trends_db, clock=lambda: moment["now"])
+    reads = []
+    real = api.stores.suite_run_rows
+
+    def counted(since, until):
+        reads.append((since, until))
+        return real(since, until)
+
+    monkeypatch.setattr(api.stores, "suite_run_rows", counted)
+
+    get(api, "health", days="7", suite="vmaas")
+    moment["now"] = NOW + timedelta(minutes=4)
+    get(api, "health", days="7", suite="caas")
+    assert len(reads) == 1, "two populations inside one grid step share the parse"
+    assert reads[0][1] == NOW.replace(minute=5), "the key is the grid boundary, not the asking time"
+
+    moment["now"] = NOW + timedelta(minutes=7)
+    get(api, "health", days="7", suite="bmaas")
+    assert len(reads) == 2, "the next grid step parses again -- its window actually differs"
+    assert reads[1][1] == NOW.replace(minute=10)
 
 
 def test_the_shared_run_facts_keep_at_most_a_few_windows(stores, monkeypatch):
