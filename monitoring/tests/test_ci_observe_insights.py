@@ -1323,6 +1323,11 @@ def test_an_old_pass_table_gains_its_pending_count(tmp_path):
         conn.execute("CREATE TABLE rollup_passes (job TEXT PRIMARY KEY, finished_at TEXT NOT NULL,"
                      " summary TEXT NOT NULL DEFAULT '')")
         conn.execute("INSERT INTO rollup_passes VALUES ('spans', '2026-11-07T10:00:00Z', '')")
+        # The migration's check-then-add runs inside record_pass's own
+        # immediate transaction (it must hold the write lock while it reads
+        # the schema), so the seed lands committed first: it is the schema
+        # being upgraded.
+        conn.commit()
         phases.record_pass(conn, "trends", NOW, "s", pending=3)
         assert sorted(conn.execute("SELECT job, pending FROM rollup_passes")) == [("spans", 0), ("trends", 3)]
 

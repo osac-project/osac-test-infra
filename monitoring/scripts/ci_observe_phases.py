@@ -664,7 +664,8 @@ ROLLUP_PASSES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rollup_passes (
     job TEXT PRIMARY KEY,
     finished_at TEXT NOT NULL,
-    summary TEXT NOT NULL DEFAULT ''
+    summary TEXT NOT NULL DEFAULT '',
+    pending INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -673,7 +674,22 @@ def record_pass(conn, job: str, now: datetime, summary: str = "", pending: int =
     """Remember that `job` ("trends", "spans", "logs") finished a pass at
     `now`, and how many runs it had to read are left for its next passes
     (`pending`: the shared GitHub budget or the pass's own bound stopped its
-    reads), which the pages say next to the pass's time."""
+    reads), which the pages say next to the pass's time.
+
+    `pending` is also a migration run here for stores older than the column
+    (fresh stores carry it from ROLLUP_PASSES_SCHEMA). Two openers can be
+    inside this function at once -- two timer fires overlap, or a deploy
+    restarts the unit next to an on-time fire, in another thread or another
+    process -- and the migration must survive that. A loose check-then-add
+    does not: both openers read the old schema, both run the ALTER TABLE,
+    and the second dies on "duplicate column name: pending", taking its
+    whole pass with it. BEGIN IMMEDIATE takes the store's write lock
+    BEFORE the schema is read, so a second opener waits for the migration
+    in flight and then finds the column already there, whatever the
+    interleaving. That also frames the contract: the connection must
+    arrive outside any transaction -- sqlite refuses a second BEGIN
+    loudly, and no caller may hold the lock this check depends on."""
+    conn.execute("BEGIN IMMEDIATE")
     with conn:
         conn.execute(ROLLUP_PASSES_SCHEMA)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(rollup_passes)")}

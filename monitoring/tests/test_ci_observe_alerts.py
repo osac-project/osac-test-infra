@@ -286,6 +286,57 @@ def test_concurrent_polls_write_one_episode(tmp_path, prom):
     assert len(rows(trends_db)) == 1
 
 
+def test_a_migration_in_flight_cannot_kill_a_concurrent_pass(tmp_path):
+    """A store older than the pending column, opened by two overlapped
+    passes, holds the whole story of the flake that failed the merge-queue
+    run of #959 (run 49021735772): record_pass checked the schema and then
+    ran its ALTER TABLE as two loose statements, so the second opener of
+    test_concurrent_polls_write_one_episode's four read the old schema,
+    waited for the first's write lock, and died on "duplicate column name:
+    pending" -- its whole pass lost. record_pass now reads the schema
+    under the write lock it takes first, so this second opener waits for a
+    migration in flight and then writes its pass, whatever the overlap."""
+    trends_db = str(tmp_path / "trends.db")
+    # A store from before the pending column: the state the migration is for.
+    with sqlite3.connect(trends_db) as conn:
+        conn.execute("CREATE TABLE rollup_passes (job TEXT PRIMARY KEY, finished_at TEXT NOT NULL,"
+                     " summary TEXT NOT NULL DEFAULT '')")
+    first = sqlite3.connect(trends_db, timeout=10)
+    # The first opener is mid-migration: it holds the store's write lock
+    # with its ALTER TABLE not yet committed, exactly where an overlapping
+    # second pass finds the store.
+    first.execute("BEGIN IMMEDIATE")
+    first.execute("ALTER TABLE rollup_passes ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+    started = threading.Event()
+    outcomes = []
+
+    def second_pass():
+        conn = sqlite3.connect(trends_db, timeout=10)
+        started.set()
+        try:
+            phases.record_pass(conn, "alerts", NOW, "1 alert(s) active")
+            outcomes.append(0)
+        except Exception as error:
+            # The thread's death belongs in the failure message, not only
+            # in a pytest warning on the side.
+            outcomes.append(error)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=second_pass)
+    thread.start()
+    assert started.wait(5), "the second pass never started"
+    thread.join(0.3)  # it is now waiting for the write lock, mid-migration
+    # The first pass's migration lands while the second one is in flight.
+    first.commit()
+    first.close()
+    thread.join(5)
+    assert outcomes == [0], f"the second pass died in the migration: {outcomes}"
+    with sqlite3.connect(trends_db) as conn:
+        assert list(conn.execute("SELECT job, finished_at, summary, pending FROM rollup_passes")) \
+            == [("alerts", iso(NOW), "1 alert(s) active", 0)]
+
+
 # -- the /api/ci-observe/alerts-history document ---------------------------------------
 
 
