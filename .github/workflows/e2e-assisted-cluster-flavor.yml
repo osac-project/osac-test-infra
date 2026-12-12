@@ -1,4 +1,8 @@
+---
 name: Build and test Assisted cluster flavor
+
+permissions:
+  contents: read
 
 on:
   workflow_dispatch:
@@ -10,9 +14,9 @@ on:
         options:
           - sno
           - mno
-        default: sno
+        default: mno
       test-suite:
-        description: VMaaS E2E suite under tests/e2e/vmaas (default vmaas/sanity)
+        description: VMaaS E2E suite under tests/e2e/vmaas
         required: true
         type: string
         default: "vmaas/sanity"
@@ -31,6 +35,21 @@ on:
         required: true
         type: string
         default: "4.22"
+      instance-type:
+        description: EC2 instance type (needs nested virtualization)
+        required: false
+        type: string
+        default: "c5n.metal"
+      aws-region:
+        description: AWS region to launch into
+        required: false
+        type: string
+        default: "us-east-1"
+      orchestrator-runner-label:
+        description: Self-hosted runner label for the orchestrator
+        required: false
+        type: string
+        default: "osac-ci-orchestrator"
 
 concurrency:
   group: e2e-ci-large
@@ -38,10 +57,75 @@ concurrency:
   queue: max
 
 jobs:
+  provision:
+    uses: ./.github/workflows/ec2-runner-provision.yml
+    with:
+      instance-type: ${{ inputs.instance-type }}
+      aws-region: ${{ inputs.aws-region }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
+      tooling-check-cmds: "dnf install -y podman; command -v podman"
+
+  stage-secrets:
+    needs: provision
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch pull secret and AAP license from Vault
+        id: vault-secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
+            secret/data/osac/e2e/aap-license license | AAP_LICENSE ;
+
+      - name: Write pull secret and AAP license to temp files
+        shell: bash
+        env:
+          PULL_SECRET: ${{ steps.vault-secrets.outputs.PULL_SECRET }}
+          AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
+        run: |
+          jq -e '(.auths | type == "object")' <(printf '%s' "${PULL_SECRET}") > /dev/null
+          printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret.json"
+          chmod 600 "$RUNNER_TEMP/pull-secret.json"
+          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
+          python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "$RUNNER_TEMP/aap-license.zip"
+          chmod 600 "$RUNNER_TEMP/aap-license.zip"
+
+      - name: Push Assisted secrets to ephemeral box
+        shell: bash
+        env:
+          SSH_USER: ${{ needs.provision.outputs.ssh-user }}
+          PUBLIC_IP: ${{ needs.provision.outputs.public-ip }}
+          KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-${{ github.run_attempt }}
+          PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret.json
+          AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license.zip
+        run: |
+          export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
+          ./scripts/ec2-runner/push-assisted-secrets.sh
+
   build-and-test:
+    needs: [provision, stage-secrets]
     uses: ./.github/workflows/e2e-assisted-flavor-run.yml
     with:
-      runner-label: osac-ci-large
+      runner-label: ${{ needs.provision.outputs.runner-label }}
       cluster-topology: ${{ inputs.cluster-topology }}
       openshift-version: ${{ inputs.openshift-version }}
       flavor-name: osac-${{ inputs.cluster-topology }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -51,3 +135,13 @@ jobs:
     secrets:
       osac-ci-app-id: ${{ secrets.OSAC_CI_APP_ID }}
       osac-ci-app-private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
+
+  teardown:
+    if: always()
+    needs: [provision, build-and-test]
+    uses: ./.github/workflows/ec2-runner-teardown.yml
+    with:
+      instance-id: ${{ needs.provision.outputs.instance-id }}
+      runner-id: ${{ needs.provision.outputs.runner-id }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
+      aws-region: ${{ needs.provision.outputs.region }}
