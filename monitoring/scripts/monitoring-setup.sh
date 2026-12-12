@@ -813,6 +813,13 @@ if [[ "${MODE}" == "update-central" ]]; then
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
        "${MONITORING_HOME}/scripts/ci_observe_logs.py"
     chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
+    # The alert episode recorder the ci-observe-alerts timer runs: every
+    # firing of the monitoring stack's Prometheus alerts, one row per
+    # episode in trends.db's alerts_history, so a window can be answered
+    # that live Prometheus (which only holds what fires now) cannot.
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+    chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
     # The daily check of the pages against GitHub (ci-observe-audit.timer).
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_audit.py" \
        "${MONITORING_HOME}/scripts/ci_observe_audit.py"
@@ -864,6 +871,10 @@ if [[ "${MODE}" == "update-central" ]]; then
        "${SYSTEMD_USER_DIR}/ci-observe-audit.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
     # Refresh the tunnel template too (OSAC-2206 added a second -L forward
     # to it) -- this was previously never refreshed by --update-central at
     # all, so a template change would silently never reach production
@@ -907,6 +918,7 @@ if [[ "${MODE}" == "update-central" ]]; then
     systemctl --user enable --now ci-observe-prs.timer
     systemctl --user enable --now ci-observe-spans.timer
     systemctl --user enable --now ci-observe-audit.timer
+    systemctl --user enable --now ci-observe-alerts.timer
     # Queue the rollup once now so this deploy starts a trends.db migration
     # and the read of any run not read yet, instead of waiting for the next
     # hourly timer. --no-block returns as soon as the unit is queued; a first
@@ -1065,6 +1077,13 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
    "${MONITORING_HOME}/scripts/ci_observe_logs.py"
 chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
 info "Installed ci_observe_logs.py"
+# The alert episode recorder (ci-observe-alerts.timer). workflow-exporter.container
+# bind-mounts it too, and the ci-observe-alerts timer runs it inside that
+# container: podman exec refuses a missing mount source the same way.
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+info "Installed ci_observe_alerts.py"
 # The ci-observe MCP server module (ci-observe-mcp.container mounts it).
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_mcp.py" \
    "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
@@ -1159,6 +1178,11 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
     info "Installed ci-observe-audit.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
+    info "Installed ci-observe-alerts.service + .timer"
 
     # Install the SSH tunnel template unit
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
@@ -1174,6 +1198,7 @@ if [[ "${MODE}" == "central" ]]; then
     systemctl --user enable ci-observe-prs.timer
     systemctl --user enable ci-observe-spans.timer
     systemctl --user enable ci-observe-audit.timer
+    systemctl --user enable ci-observe-alerts.timer
 fi
 
 ###############################################################################
@@ -1204,6 +1229,7 @@ CENTRAL_SERVICES=(
     "ci-observe-prs.timer"
     "ci-observe-spans.timer"
     "ci-observe-audit.timer"
+    "ci-observe-alerts.timer"
 )
 
 for svc in "${COMMON_SERVICES[@]}"; do

@@ -1,0 +1,31 @@
+# Minute-cadence ci-observe alert episode recorder.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-alerts.service
+#
+# Triggered by ci-observe-alerts.timer. Each pass reads the monitoring
+# Prometheus's /api/v1/alerts (the pending and firing alerts -- everything
+# Prometheus will ever say about what is firing right now) and appends one
+# row per alert episode to trends.db's alerts_history: an alert the next
+# poll still sees refreshes its episode's seen_until and state, an alert a
+# poll no longer sees is closed by silence, and a re-firing with a new
+# activeAt opens a new episode. Why a record at all: the December 9-12
+# storm's DiskAlmostFull firings on the monitoring host lived 10-20 minutes
+# each and were invisible to the later one-hour-step ALERTS investigation
+# ("no alerts fired" -- a sampling artifact). The
+# /api/ci-observe/alerts-history endpoint answers windows from this record.
+#
+# It runs inside the workflow-exporter container because that container
+# already has the `requests` dependency, the /data volume where trends.db
+# lives and the host's loopback (Network=host) to reach Prometheus on
+# 127.0.0.1:9091. A pass that could not read Prometheus writes nothing and
+# exits 1 -- a failed poll must never read as a minute without alerts, and
+# the rollup pass that says when the recorder last polled (the pages'
+# freshness) is written only on a poll Prometheus answered. Do not enable
+# it directly; the timer owns the schedule.
+
+[Unit]
+Description=ci-observe alert episode recorder
+After=workflow-exporter.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_alerts.py

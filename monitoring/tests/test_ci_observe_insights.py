@@ -56,7 +56,8 @@ STEPS = (
 )
 
 
-def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", job_name="vmaas / e2e"):
+def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", job_name="vmaas / e2e",
+             runner="box-1"):
     """One suite job: its wait for a runner, then its steps back to back."""
     started = created + timedelta(seconds=queue_s)
     moment = started
@@ -73,7 +74,7 @@ def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", j
             break
     return [{
         "name": job_name, "status": "completed", "conclusion": conclusion, "created_at": iso(created),
-        "started_at": iso(started), "completed_at": iso(moment), "runner_name": "box-1", "steps": rows,
+        "started_at": iso(started), "completed_at": iso(moment), "runner_name": runner, "steps": rows,
     }]
 
 
@@ -99,26 +100,27 @@ class Stores:
 
     def run(self, created, conclusion="success", suite="vmaas", queue_s=60, failed=None, repo="osac",
             event="schedule", workflow=None, sha="a" * 40, with_timeline=True, duration_s=None, attempt=1,
-            run_id=None, job_name="vmaas / e2e"):
+            run_id=None, job_name="vmaas / e2e", runner="box-1"):
         self.next_id += 1
         workflow = workflow or {
             "vmaas": "E2E VMaaS Full Install", "caas": "E2E CaaS Full Install", "bmaas": "E2E BMaaS Full Install",
             "it-fulfillment": "IT fulfillment (Tests)", "it-operator": "IT operator (Tests)",
             "it-bmf": "IT BMF (Tests)", "it-caas": "IT CaaS (Tests)",
         }[suite]
-        jobs = timeline(created, queue_s, failed=failed, conclusion=conclusion, job_name=job_name) if with_timeline else []
+        jobs = timeline(created, queue_s, failed=failed, conclusion=conclusion, job_name=job_name,
+                        runner=runner) if with_timeline else []
         ended = phases.parse_time(jobs[0]["completed_at"]) if jobs else created + timedelta(seconds=duration_s or 0)
         steps = [{"name": name, "duration_s": seconds} for name, seconds in STEPS]
         with sqlite3.connect(self.jobs_db) as conn:
             conn.execute(
                 "INSERT INTO jobs VALUES (?, ?, ?, ?, 'e2e', '', ?, 'completed', ?, ?, ?, ?, ?, ?, ?, '', ?, '',"
-                " 'box-1', ?)",
+                " ?, ?)",
                 (
                     self.next_id, run_id or str(self.next_id), repo, workflow, conclusion, event,
                     duration_s if duration_s is not None else int((ended - created).total_seconds()),
                     iso(created), iso(ended), attempt,
                     f"{suite} / e2e → {failed}" if failed else "", json.dumps(steps), sha,
-                    json.dumps(jobs) if with_timeline else "",
+                    runner, json.dumps(jobs) if with_timeline else "",
                 ),
             )
         return str(self.next_id)
@@ -744,7 +746,7 @@ def test_missing_stores_are_notes_never_errors(tmp_path):
 def test_every_document_says_what_it_counts_and_when(stores):
     stores.run(NOW - timedelta(hours=5))
 
-    for kind in ("health", "time", "failures", "tests", "waits"):
+    for kind in ("health", "time", "failures", "tests", "waits", "failure_hosts"):
         about = get(stores.api(), kind, days=14)["about"][0]
         assert about["population"], kind
         assert about["window"] == "2026-10-24 12:00 to 2026-11-07 12:00 UTC", kind
@@ -972,6 +974,104 @@ def test_the_waits_page_answers_when_a_phase_was_not_measured(stores):
     assert sum(insights.time_parts(row)) == 65.0
 
 
+# -- failure hosts ---------------------------------------------------------------------
+
+
+def seed_two_day_old_run(stores):
+    """A finished run two days back, so a one-day window's history notes
+    ('the stored runs start after this window'; "'vs before' is empty")
+    stay quiet and the test reads only its own notes."""
+    return stores.run(NOW - timedelta(days=2), "success", with_timeline=False)
+
+
+def test_failures_group_by_the_host_prefix_of_the_runner_name(stores):
+    """The December 9-12 build failures lived on six of fifteen hosts, and
+    finding that took a day of log forensics: this document answers it in
+    one question, at HOST level -- the runner name's part before
+    '-runner-' -- with the runner instances of one host folded into one
+    row."""
+    seed_two_day_old_run(stores)
+    for hours, (runner, conclusion, failed) in enumerate([
+        ("osac-13-runner-02", "failure", "Run E2E tests"),
+        ("osac-13-runner-01", "failure", "Install OSAC"),
+        ("osac-13-runner-02", "failure", "Build and load component images"),
+        ("osac-1-runner-01", "failure", "Run E2E tests"),
+        ("osac-2-runner-01", "success", None),
+    ], 1):
+        stores.run(NOW - timedelta(hours=hours * 2), conclusion, failed=failed, runner=runner)
+
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["osac-13", "osac-1", "osac-2"]
+    assert document["totals"] == {"hosts": 3, "runs": 5, "failed": 4, "cancelled": 0}
+    rows = {row["host"]: row for row in document["hosts"]}
+    osac13 = rows["osac-13"]
+    # Two runner instances of one host are one row: 3 failed of 3 runs.
+    assert (osac13["failed"], osac13["runs"], osac13["pass_rate"]) == (3, 3, 0.0)
+    assert osac13["share_of_failures"] == 0.75
+    # The cause columns the _health cause table carries, one per top-level
+    # cause; a failed run has exactly one.
+    assert (osac13["test"], osac13["install"], osac13["build"]) == (1, 1, 1)
+    assert osac13["area_tests"] == 1 and osac13["area_build"] == 1
+    assert (rows["osac-1"]["failed"], rows["osac-1"]["share_of_failures"], rows["osac-1"]["test"]) == (1, 0.25, 1)
+    # A host that only passed is still a row: its pass rate is the
+    # comparison that tells a broken host from a busy one.
+    assert (rows["osac-2"]["failed"], rows["osac-2"]["runs"], rows["osac-2"]["pass_rate"]) == (0, 1, 1.0)
+    assert document["notes"] == []
+
+
+def test_a_run_without_a_runner_is_grouped_under_the_empty_host_and_said(stores):
+    """Missing runner names are missing data, not zero: the run stays in
+    the window under a row that names what it is, and the notes say how
+    many."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", runner="")
+    stores.run(NOW - timedelta(hours=4), "success", runner="")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [(row["host"], row["failed"], row["runs"], row["pass_rate"]) for row in document["hosts"]] == \
+        [("", 1, 2, 0.5)]
+    assert document["notes"] == ["2 of 2 finished runs have no runner recorded;"
+                                 " they are grouped under the empty host"]
+
+
+def test_a_runner_name_without_the_marker_stays_verbatim(stores):
+    """box-1 carries no '-runner-': the row names what the data says, never
+    a guess at a host."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", runner="box-1")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["box-1"]
+    assert document["notes"] == []
+
+
+def test_a_run_on_several_hosts_counts_once_on_each_and_says_so(stores):
+    """A row can hold several comma-joined runner names (a run whose jobs
+    ran on several machines): the run counts once on every host it ran on,
+    and the notes say when the host rows can sum past the window's runs."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests",
+               runner="osac-1-runner-01, osac-13-runner-02")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert document["totals"]["runs"] == 1
+    rows = {row["host"]: row for row in document["hosts"]}
+    assert (rows["osac-1"]["failed"], rows["osac-1"]["runs"]) == (1, 1)
+    assert (rows["osac-13"]["failed"], rows["osac-13"]["runs"]) == (1, 1)
+    assert document["notes"] == [
+        "1 run(s) carried jobs on several hosts (several runner names); each counts once on every host"
+        " it ran on, so the host rows can sum to more than the window's runs"
+    ]
+
+
+def test_failure_hosts_takes_the_same_population_filters_as_failure_causes(stores):
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", suite="caas",
+               runner="osac-5-runner-01")
+    stores.run(NOW - timedelta(hours=4), "failure", failed="Run E2E tests", suite="vmaas",
+               runner="osac-6-runner-01")
+    document = get(stores.api(), "failure_hosts", suite="caas", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["osac-5"]
+    assert document["totals"] == {"hosts": 1, "runs": 1, "failed": 1, "cancelled": 0}
+
+
 # -- the seeded dataset -----------------------------------------------------------------------------
 
 
@@ -995,6 +1095,16 @@ def test_every_seeded_document_adds_up(seeded, days):
     for day in failures["daily"]:
         assert day["failed"] == sum(day[key] for key in phases.AREA_KEYS.values())
     assert failures["runs"] and failures["tests"] and failures["messages"]
+    hosts_document = get(seeded, "failure_hosts", days=days)
+    assert hosts_document["totals"]["failed"] == tile["failed"]
+    # The hosts page must hold what the failure pages counted: the seeded
+    # runs are single-job, so the per-host failures add up to the window's
+    # and every host's cause columns add up to its failures.
+    assert sum(row["failed"] for row in hosts_document["hosts"]) == tile["failed"]
+    for row in hosts_document["hosts"]:
+        assert row["failed"] == sum(row[cause] for cause in phases.CAUSE_KEYS)
+        assert row["failed"] == sum(row[key] for key in phases.AREA_KEYS.values())
+        assert row["share_of_failures"] is None or row["share_of_failures"] >= 0
     tests = get(seeded, "tests", days=days)["tests"]
     assert round(sum(row["share"] for row in tests), 2) == 1.0
     waits = get(seeded, "waits", days=days)
@@ -1252,5 +1362,3 @@ def test_the_shared_run_facts_keep_at_most_a_few_windows(stores, monkeypatch):
     for days in ("1", "7", "30"):
         get(api, "health", days=days)
     assert len(api._facts_cache) == insights.FACTS_CACHE_ENTRIES
-
-

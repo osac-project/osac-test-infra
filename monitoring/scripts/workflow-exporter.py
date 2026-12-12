@@ -42,7 +42,7 @@ from prometheus_client import (
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases
 from ci_observe_capture_view import CIObserveCaptureView
-from ci_observe_insights import CIObserveInsights
+from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
 from ci_observe_runs import CIObserveRuns
 import github_credentials
@@ -6546,6 +6546,212 @@ class WorkflowExporter:
 
     # --- ci-observe insights (end) ------------------------------------------
 
+    # --- ci-observe alert history (begin): single additive block -------------
+    #
+    # GET /api/ci-observe/alerts-history?days=<n>&end=<date|time>
+    # The record behind "did an alert fire during this window": every alert
+    # episode the recorder (ci_observe_alerts.py, run by the
+    # ci-observe-alerts timer about once a minute) observed whose lifetime
+    # overlaps the window, and the episode counts per alertname. Why a
+    # record at all: Prometheus's /api/v1/alerts answers only what is
+    # firing now, so an alert that lives twenty minutes is invisible to a
+    # coarse query step -- the December 9-12 storm's three DiskAlmostFull
+    # firings on the monitoring host (10-20 minutes each) read as "no
+    # alerts fired" to a later one-hour-step investigation. The recorder
+    # writes what it sees minute by minute into trends.db's alerts_history;
+    # this endpoint answers windows from that record.
+    #
+    # An episode row is honest about what the recorder knows: active_since
+    # is Prometheus's activeAt (when the alert became active), seen_until is
+    # the last poll that saw it alive -- NOT the resolve instant, which no
+    # poll observed; the recorder resolves an episode to within about a
+    # minute of that stamp. state is the last state observed (firing or
+    # pending).
+    #
+    # Always 200 with the full shape, like the fleet documents: a missing
+    # recorder is a loud note, never an empty success -- a window with no
+    # episode says since when the record holds episodes and when the
+    # recorder last polled, so "no alerts" stays distinguishable from "the
+    # recorder is not running".
+
+    # The recorder polls about once a minute; a last successful pass this
+    # old means the timer is not running, or every poll since was refused
+    # (the pass is recorded only on a poll Prometheus answered) -- either
+    # way the record is missing whatever fired after the last pass.
+    ALERTS_STALE_MINUTES = 5
+
+    @staticmethod
+    def _alerts_first(params, name, default=""):
+        """The first value of a query parameter, the insights windows' rule."""
+        values = params.get(name) if hasattr(params, "get") else None
+        return (values[0] if values else default) or default
+
+    @staticmethod
+    def _alerts_duration(seconds):
+        """A short human span for a row's window text: 20m, 3h05m, 1d2h."""
+        seconds = max(0, int(seconds))
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes = rest // 60
+        if days:
+            return f"{days}d{hours}h"
+        if hours:
+            return f"{hours}h{minutes:02d}m"
+        return f"{minutes}m"
+
+    @classmethod
+    def _alerts_window_text(cls, row, still_live):
+        """One episode's lifetime as a person reads it: the stamps and the
+        span, and -- because seen_until is "alive as of", not the resolve
+        instant -- the difference between an episode the last poll still
+        saw and one a poll stopped seeing."""
+        active, seen = row["active_since"], row["seen_until"]
+        span = cls._alerts_duration((ci_observe_phases.parse_time(seen)
+                                     - ci_observe_phases.parse_time(active)).total_seconds())
+        if still_live:
+            return f"firing since {active}, alive as of {seen} ({span})"
+        # seen_until is the last poll that saw the alert; it resolved
+        # within about a minute after it.
+        return f"fired {active} to {seen} ({span})"
+
+    def get_ci_observe_alerts_history_json(self, params):
+        """The /api/ci-observe/alerts-history document: one row per alert
+        episode overlapping the window (newest active_since first), the
+        episode counts per alertname, and the recorder's health in the
+        notes."""
+        now = datetime.now(timezone.utc)
+        notes = []
+        # The window: days (default 7, at most the 90 the record keeps) and
+        # the optional end, read exactly like an insights window (a UTC date
+        # or time; a value in the future is clamped to now with a note, an
+        # unreadable one leaves the window ending now with a note).
+        try:
+            days = int(self._alerts_first(params, "days", str(DEFAULT_DAYS)))
+        except (TypeError, ValueError):
+            days = DEFAULT_DAYS
+        days = max(1, min(days, INSIGHT_KEEP_DAYS))
+        end = self._alerts_first(params, "end").strip()
+        window_to = now
+        end_iso = ""
+        if end:
+            parsed = None
+            for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+                try:
+                    parsed = datetime.strptime(end, pattern).replace(tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                notes.append(f"end {end!r} is neither a date (2026-12-11) nor a UTC time"
+                             " (2026-12-11T12:00:00Z); the window ends now")
+            elif parsed > now:
+                notes.append(f"end {end!r} is in the future; the window ends now")
+            else:
+                window_to = parsed
+                end_iso = window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
+        window_from = window_to - timedelta(days=days)
+        low, high = (window_from.strftime("%Y-%m-%dT%H:%M:%SZ"), window_to.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        stores = self._insights.stores
+        # Overlap, not containment: an alert that was firing while runs of
+        # the window were failing belongs to the window even when it
+        # started before the window opened or outlived its end.
+        rows = stores.trends_rows("alerts_history", "active_since < ? AND seen_until >= ?", (high, low))
+        # The whole table's first episode: the empty-window note says since
+        # when the record holds episodes, so "no episodes in this window"
+        # never reads as "the recorder has never recorded".
+        oldest = None
+        if rows is not None:
+            every = stores.trends_rows("alerts_history", "1=1", (), columns=("active_since",)) or []
+            stamps = [row["active_since"] for row in every if row.get("active_since")]
+            if stamps:
+                oldest = min(stamps)
+
+        passes = stores.rollup_passes()
+        last_pass = passes.get("alerts") if isinstance(passes, dict) else None
+        if passes is None:
+            notes.append("the rollup pass table could not be read, so when the alert recorder last polled"
+                         " is unknown")
+        elif last_pass is None:
+            notes.append("no alert recorder pass is recorded in trends.db: the recorder (ci_observe_alerts.py,"
+                         " the ci-observe-alerts timer) has never completed a poll Prometheus answered")
+        else:
+            finished = ci_observe_phases.parse_time(last_pass)
+            if finished is not None:
+                minutes = (now - finished).total_seconds() / 60
+                if minutes > self.ALERTS_STALE_MINUTES:
+                    notes.append(f"the alert recorder's last successful poll finished at {last_pass}"
+                                 f" ({minutes:.0f} minutes ago), so the ci-observe-alerts timer is not"
+                                 f" recording: alerts after {last_pass} are missing from this record")
+
+        episodes = []
+        if rows is None:
+            notes.append("trends.db has no alerts_history table: the alert recorder has never written an"
+                         " episode, so this window cannot be answered -- deploy the recorder"
+                         " (ci_observe_alerts.py and the ci-observe-alerts systemd timer)")
+        else:
+            for row in rows:
+                try:
+                    labels = json.loads(row.get("labels_json") or "{}")
+                except ValueError:
+                    labels = {}
+                    notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that could"
+                                 " not be decoded; its labels read as empty")
+                episodes.append({
+                    "alertname": row["alertname"],
+                    "labels": labels if isinstance(labels, dict) else {},
+                    "state": row["state"],
+                    "active_since": row["active_since"],
+                    "seen_until": row["seen_until"],
+                    "window": self._alerts_window_text(row, still_live=row["seen_until"] == (last_pass or "")),
+                })
+            episodes.sort(key=lambda episode: episode["active_since"], reverse=True)
+            if not episodes:
+                if passes is None:
+                    quiet = "when the alert recorder last polled is unknown"
+                elif last_pass is None:
+                    quiet = "no alert recorder pass is recorded"
+                else:
+                    quiet = f"the alert recorder polled successfully at {last_pass}"
+                if oldest is not None:
+                    notes.append(f"no alert episode overlaps this window; the record holds episodes"
+                                 f" from {oldest} on ({quiet})")
+                else:
+                    notes.append(f"the record holds no episode yet ({quiet})")
+            counts = {}
+            for episode in episodes:
+                counts[episode["alertname"]] = counts.get(episode["alertname"], 0) + 1
+            counts = dict(sorted(counts.items()))
+
+        freshness = f", its last successful poll at {last_pass}" if last_pass else \
+            ", no successful poll recorded yet"
+        return {
+            "population": "every alert episode the recorder observed whose lifetime overlaps the window"
+                          " (a Prometheus alert: name, the labels that identify what fired, the state"
+                          " last observed, and the window it was alive in)",
+            "episodes": episodes,
+            "counts": counts if rows is not None else {},
+            "window": [{
+                "days": days,
+                "end": end_iso,
+                "window_from": low,
+                "window_to": high,
+            }],
+            "about": [{
+                "population": "every alert episode the recorder observed whose lifetime overlaps the"
+                              " window (Prometheus alerts the monitoring stack evaluates)",
+                "window": f"{window_from:%Y-%m-%d %H:%M} to {window_to:%Y-%m-%d %H:%M} UTC",
+                "missing": "; ".join(notes) or "Nothing is missing in this window.",
+                "sources": f"trends.db's alerts_history table, written by the alert recorder"
+                           f" (ci_observe_alerts.py, the ci-observe-alerts timer) from the monitoring"
+                           f" Prometheus at {FLEET_PROMETHEUS_URL}" + freshness,
+                "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }],
+            "notes": notes,
+        }
+
+    # --- ci-observe alert history (end) ---------------------------------------
+
     # --- fleet (begin): single additive block --------------------------------
     #
     # GET /api/fleet/runners, /api/fleet/hosts and /api/fleet/queue answer
@@ -7379,6 +7585,25 @@ class ExporterHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload.encode())
         # --- ci-observe pull requests: end ---------------------------------
+        # --- ci-observe alert history (begin) ------------------------------
+        # GET /api/ci-observe/alerts-history?days=<n>&end=<date|time>
+        # One row per recorded alert episode overlapping the window, plus
+        # the episode counts per alertname and, in the notes, the recorder's
+        # health. Always 200: a recorder that has never written an episode,
+        # or whose last poll is old, is a loud note -- an empty table must
+        # never read as "no alerts fired". Read-only over trends.db's
+        # alerts_history table (see the alert history block in
+        # WorkflowExporter).
+        elif parsed.path == "/api/ci-observe/alerts-history":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            data = self.exporter.get_ci_observe_alerts_history_json(params)
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+        # --- ci-observe alert history (end) --------------------------------
         # --- fleet (begin): single additive block ---------------------------
         # GET /api/fleet/runners | /api/fleet/hosts | /api/fleet/queue
         # The CI Fleet questions (runners, machines, queue), read from the

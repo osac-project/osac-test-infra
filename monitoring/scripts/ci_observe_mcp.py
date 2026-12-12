@@ -731,6 +731,20 @@ def _rows_of(*keys: str) -> Callable[[dict], list]:
     return pick
 
 
+def _hosts_with_totals(document: dict) -> list:
+    """The failure_hosts document's totals row first, then its host rows:
+    the same headline-first shape as the fleet tools' runner totals, so the
+    cut keeps the window's headline when the fleet outgrows a page. A
+    window with no host rows holds totals of nothing (no run matched the
+    population); that refuses the question -- an all-zero headline would
+    read as 'nothing failed', and the empty case is 'no runs to count'."""
+    totals = document.get("totals")
+    hosts = _rows_of("hosts")(document)
+    if not hosts:
+        return []
+    return ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + hosts
+
+
 TOOLS: list[Tool] = [
     _insight_tool(
         "suite_health",
@@ -764,6 +778,25 @@ TOOLS: list[Tool] = [
         _rows_of("causes"),
         "ci-observe-failures", "ci-observe-e28094-why-runs-fail",
         lambda pop: _population_question("Failure causes", pop),
+    ),
+    _insight_tool(
+        "failure_hosts",
+        "Which runner machines the window's failures lived on, one row per host: its failed runs, its"
+        " pass rate, one count per failure cause, and its share of the window's failures. The host is"
+        " the machine a fleet runner name points at (the part before '-runner-': osac-13-runner-02 is"
+        " host osac-13), not the runner instance, because a sick machine shows up whatever runner on"
+        " it took the job. Ask 'did the failures cluster on particular machines' when runs fail across"
+        " a suite or an area -- during the December 2026 build-failure storm the answer was six of"
+        " fifteen hosts, and finding it took a day of log forensics. Same population rules as"
+        " failure_causes. The first row totals the window, and rows with no runner recorded group"
+        " under the empty host, named in the notes. The Grafana URL opens the runner-status dashboard"
+        " of the CI Fleet folder -- the page that names the fleet's runners now; no dashboard breaks"
+        " failures out per host, so the rows are the record and the dashboard the next question: are"
+        " those hosts' runners up right now.",
+        "failure_hosts",
+        _hosts_with_totals,
+        "osac-runner-status", "ci-fleet-e28094-runner-status",
+        lambda pop: _population_question("Failure hosts", pop),
     ),
     _insight_tool(
         "failure_signatures",
@@ -1399,6 +1432,103 @@ TOOLS.extend([
                     " something different.",
         schema={"type": "object", "properties": {}, "required": []},
         handler=_ci_queue,
+    ),
+])
+
+
+# -- the alert record -----------------------------------------------------------------
+#
+# The one tool over the recorded alert episodes: "did an alert fire while
+# this was failing". Prometheus answers only what is firing now, so a
+# short-lived alert is invisible to a query an hour later; the recorder
+# (ci_observe_alerts.py, minute cadence) keeps the episodes, and this tool
+# answers windows from that record -- an episode counts when its lifetime
+# overlaps the window, even when it started before the window opened.
+
+
+def _alerts_history(config: Config, arguments: dict) -> Answer:
+    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
+    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the alert episode record")
+    params = {"days": str(days)}
+    question = f"Alert episodes overlapping the last {days} days"
+    if end:
+        params["end"] = end
+        question = f"Alert episodes overlapping the {days} days before {end}"
+    status, body = fetch_json(config, f"/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}")
+    rows: list[dict] = []
+    notes: list[str] = []
+    not_answerable = ""
+    total = 0
+    about = None
+    window = None
+    if status == 200 and isinstance(body, dict):
+        about = (body.get("about") or [None])[0]
+        window = (body.get("window") or [None])[0]
+        notes = list(body.get("notes") or [])
+        episodes = [row for row in body.get("episodes") or [] if isinstance(row, dict)]
+        counts = body.get("counts") if isinstance(body.get("counts"), dict) else {}
+        # The headline first, like the runner totals row: the per-alertname
+        # episode counts survive the cut when the window holds more
+        # episodes than a page.
+        every = ([dict(counts, episodes=len(episodes), totals=True)] if episodes else []) + episodes
+        total = len(every)
+        rows, cut = _capped(every, "rows (the episode counts per alert, then the episodes)",
+                            "the counts, then the episodes newest first")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "no alert episode overlaps this window"
+    else:
+        not_answerable = f"the exporter answered HTTP {status} for the alert history document"
+    return Answer(
+        question=question,
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}",
+        # No dashboard shows alert history. The link opens Why runs fail
+        # over the same window, the page whose failures the record explains
+        # -- the same destination the removed incidents tool chose for the
+        # same reason.
+        grafana_url=f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail?var-days={days}",
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="alerts_history",
+        description="The alert episodes whose lifetime overlaps the window, from the record a"
+                    " minute-cadence recorder keeps of every Prometheus alert the monitoring stack"
+                    " fires (the record keeps 90 days). Each row is one episode: the alert's name,"
+                    " the labels identifying what fired (the machine, the runner, the unit, the"
+                    " severity), the state last observed, and when it was alive -- active_since is"
+                    " when Prometheus saw it start, seen_until is the last poll that saw it alive"
+                    " (not the resolve instant; an episode the last poll still saw reads 'firing"
+                    " since'). Ask this when a window looks bad and you suspect the fleet --"
+                    " 'did DiskAlmostFull or a queue alert fire on those days' -- because live"
+                    " Prometheus cannot answer it: an alert that lives twenty minutes is gone from"
+                    " the live API an hour later, and answering 'no alerts fired' from a coarse"
+                    " query step is a sampling artifact this record exists to prevent. The first"
+                    " row counts the episodes per alert name. The notes say when the recorder last"
+                    " polled, so 'no episodes' never reads as 'recorder not running'. The Grafana"
+                    " link opens Why runs fail over the same window: Grafana shows the window's"
+                    " failures, the record holds the alerts.",
+        schema={
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
+                         "description": "The window length in days (the record keeps 90)."},
+                "end": {"type": "string",
+                        "description": "Optional window end, a UTC date (2026-12-11) or time"
+                                       " (2026-12-11T12:00:00Z). Without it the window ends now. An"
+                                       " episode counts when it overlaps the window, whatever its own"
+                                       " start. The window must lie inside the record's 90 days."},
+            },
+            "required": ["days"],
+        },
+        handler=_alerts_history,
     ),
 ])
 

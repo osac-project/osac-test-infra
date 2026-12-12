@@ -482,6 +482,86 @@ Fleet dashboards. A Prometheus the exporter cannot read is a 200 whose
 notes name every query that failed; the tools answer "not answerable" with
 that reason, and a field the query did not answer is null, never zero.
 
+## The alert record, and the windowed answer it exists for
+
+Prometheus only answers what is firing *now*: its `/api/v1/alerts` holds
+the pending and firing alerts and nothing else. During the December 9-12
+CI storm, DiskAlmostFull fired three times on the monitoring host for
+10-20 minute windows, and a later investigation querying the ALERTS series
+with a one-hour step concluded "no alerts fired" — a sampling artifact:
+the alerts were real, but nothing between the steps survived the query. So
+the fleet's alerts are now recorded as they happen.
+
+The recorder is `ci_observe_alerts.py`, run by the `ci-observe-alerts`
+systemd timer about once a minute inside the workflow-exporter container
+(the same arrangement the spans and logs rollups use). Each poll reads
+`/api/v1/alerts` and writes one row per alert *episode* into trends.db's
+`alerts_history`: an alert the next poll still sees refreshes its
+episode's `seen_until` and `state`; a poll that stops seeing it closes the
+episode by silence; a re-firing with a new `activeAt` opens a new one. The
+honest semantics are in the table: `active_since` is Prometheus's own
+`activeAt` — when the alert became active, not when the recorder first
+saw it — and `seen_until` is the last poll that saw it alive, *not* the
+resolve instant (a minutely recorder resolves an episode to within about a
+minute; the row says what was observed, never a guess). The fingerprint is
+the alertname plus the sorted labels that identify what fired (instance,
+job, role, name, unit, store, org, kind, owner, severity, mountpoint); the
+per-series noise (id, os, busy, status, fstype, device) is dropped. A poll
+that could not read Prometheus writes nothing, exits non-zero and records
+no pass — a failed poll must never read as a minute without alerts.
+
+The read side is the exporter's `/api/ci-observe/alerts-history?days=<n>`
+(with the `end` the other windows take), one row per episode whose
+lifetime *overlaps* the window, plus the episode counts per alertname.
+Episodes pruned after the ci-observe retention (90 days). The document is
+always 200 and always says the recorder's health: a missing table is a
+loud note ("the recorder has never written an episode"), a last poll older
+than its minute cadence allows is a stale note, and a window with no
+episode says since when the record holds episodes and when the recorder
+last polled — so "no alerts fired here" stays distinguishable from "the
+recorder is not running".
+
+The MCP tool `alerts_history` (arguments: `days`, optional `end`) answers
+the same record: the first row counts the episodes per alert name, the
+rest are the episodes newest first. No dashboard shows alert history, so
+its Grafana URL opens Why runs fail over the same window — the page whose
+failures the alerts explain: Grafana shows the window's failures, the
+record holds the alerts.
+
+## Which hosts the failures lived on
+
+The December 9-12 build failures lived on exactly six of the fifteen
+runner hosts, and finding that took a day of log forensics. It is one
+question now: the `failure_hosts` insight document
+(`/api/ci-observe/failure_hosts`, one of the `CIObserveInsights.KINDS`,
+so it takes the same Window, Suite, Started by and Repository filters as
+the other insight windows) groups a window's finished suite runs by the
+machine they ran on — the host is the part of a fleet runner name before
+the literal `-runner-` (`osac-13-runner-02` is host `osac-13`); a name
+that does not match stays verbatim, and a run with no runner recorded is
+grouped under the empty host with a note saying how many, because missing
+is shown as missing. One row per host: its failed runs, its runs, its
+pass rate (the comparison that tells a broken host from a busy one), one
+count column per failure cause — the same cause and area columns the
+health page's cause table carries — and its share of the window's
+failures, ordered by failing weight. A run whose jobs ran on several
+machines (several comma-joined runner names) counts once on every host it
+ran on, and the notes say when that makes the host rows sum past the
+window's runs.
+
+The facts the documents are built from now carry the runner name the runs
+tables already held (`suite_run_fact.runner_name`); the per-window facts
+cache is keyed by the window alone and lives inside one exporter process,
+so the writer and the reader of the new field always deploy together.
+
+The MCP tool `failure_hosts` takes the same required population as
+`failure_causes` (suite, trigger, repository, days). Its first row totals
+the window, then come the host rows, capped like every list. Its Grafana
+URL opens the runner-status dashboard of the CI Fleet folder — the page
+that names the fleet's runners right now; no dashboard breaks failures
+out per host, so the rows are the record and the dashboard is the next
+question: are those hosts' runners up?
+
 ## Acceptance checkpoints
 
 | Checkpoint | Required evidence |

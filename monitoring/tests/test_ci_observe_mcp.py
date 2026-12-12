@@ -185,20 +185,24 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
     _, answer = rpc(config, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = {tool["name"]: tool for tool in answer["result"]["tools"]}
     assert set(tools) == {
-        "suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_signatures",
-        "time_to_result", "slowest_tests", "time_phases", "waits", "test_history", "run_failed_tests",
-        "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
-        "runner_status", "runner_health", "ci_queue",
+        "suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_hosts",
+        "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits", "test_history",
+        "run_failed_tests", "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
+        "runner_status", "runner_health", "ci_queue", "alerts_history",
     }
     # Every population dimension is required with no default: the agent
     # must ask which suite, trigger, repository and window it means.
     assert tools["suite_health"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
     assert tools["suite_health"]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES)
     assert tools["suite_health"]["inputSchema"]["properties"]["trigger"]["enum"] == list(mcp.TRIGGERS)
+    # failure_hosts takes the same population as failure_causes: which
+    # suite, trigger, repository and window the question is about.
+    assert tools["failure_hosts"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
     # The fleet tools ask a snapshot question: no argument to forget means
-    # none is required.
+    # none is required. The alert record asks only for its window.
     for name in ("runner_status", "runner_health", "ci_queue"):
         assert tools[name]["inputSchema"] == {"type": "object", "properties": {}, "required": []}, name
+    assert tools["alerts_history"]["inputSchema"]["required"] == ["days"]
 
 def test_the_suite_vocabulary_covers_the_integration_suites(config):
     """The four Tests-workflow integration suites are askable, and so are
@@ -708,6 +712,190 @@ def test_a_fleet_endpoint_503_is_not_answerable(config, web):
     answer = tool_call(config, "runner_health", {})
     assert answer["rows"] == []
     assert "HTTP 503" in answer["not_answerable"]
+
+
+# -- the alert record -------------------------------------------------------------------
+
+
+def alerts_document(episodes=(), counts=None, notes=()):
+    return {
+        "episodes": [
+            {"alertname": episode, "labels": {"alertname": episode, "instance": "osac-1", "severity": "critical"},
+             "state": "firing", "active_since": f"2026-12-11T1{i}:07:33Z",
+             "seen_until": f"2026-12-11T1{i}:27:33Z", "window": f"fired 2026-12-11T1{i}:07:33Z"}
+            for i, episode in enumerate(episodes)
+        ],
+        "counts": counts if counts is not None else {name: 1 for name in episodes},
+        "window": [{"days": 7, "end": "", "window_from": "2026-12-05T00:00:00Z",
+                    "window_to": "2026-12-12T00:00:00Z"}],
+        "about": [{"population": "every alert episode", "missing": "Nothing is missing in this window."}],
+        "notes": list(notes),
+    }
+
+
+def test_alerts_history_answers_the_counts_row_first_then_the_episodes(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(("DiskAlmostFull", "DiskAlmostFull", "HighQueueDepth"),
+                            counts={"DiskAlmostFull": 2, "HighQueueDepth": 1}))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    # The headline first, like the runner totals row: the per-alertname
+    # episode counts survive the cut when the window holds more episodes
+    # than a page.
+    assert answer["rows"][0] == {"totals": True, "episodes": 3, "DiskAlmostFull": 2, "HighQueueDepth": 1}
+    assert [row["alertname"] for row in answer["rows"][1:]] == \
+        ["DiskAlmostFull", "DiskAlmostFull", "HighQueueDepth"]
+    assert answer["api_url"] == "http://exporter/api/ci-observe/alerts-history?days=7"
+    # No dashboard shows alert history: the link opens Why runs fail over
+    # the same window, the page whose failures the record explains.
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/"
+                                     "ci-observe-e28094-why-runs-fail?var-days=7")
+    assert answer["about"] == {"population": "every alert episode", "missing": "Nothing is missing in this window."}
+    assert answer["window"]["window_to"] == "2026-12-12T00:00:00Z"
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 4
+
+
+def test_alerts_history_caps_the_window_and_keeps_the_counts(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=90",
+            alerts_document(tuple(f"Alert{i}" for i in range(25))))
+    answer = tool_call(config, "alerts_history", {"days": 90})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0]["totals"] is True and answer["rows"][0]["episodes"] == 25
+    assert answer["rows_total"] == 26
+    assert any("showing 20 of 26" in note for note in answer["notes"])
+
+
+def test_a_recorder_that_never_ran_is_not_answerable(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(notes=["no alert recorder pass is recorded in trends.db: the recorder"
+                                   " (ci_observe_alerts.py, the ci-observe-alerts timer) has never"
+                                   " completed a poll Prometheus answered",
+                                   "trends.db has no alerts_history table: the alert recorder has"
+                                   " never written an episode, so this window cannot be answered"]))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert "has never completed a poll Prometheus answered" in answer["not_answerable"]
+    assert "has no alerts_history table" in answer["not_answerable"]
+
+
+def test_a_quiet_window_says_what_it_means(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(notes=["no alert episode overlaps this window; the record holds episodes"
+                                   " from 2026-11-01T00:00:00Z on (the alert recorder polled"
+                                   " successfully at 2026-12-12T11:59:00Z)"]))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == ("no alert episode overlaps this window; the record holds episodes"
+                                        " from 2026-11-01T00:00:00Z on (the alert recorder polled"
+                                        " successfully at 2026-12-12T11:59:00Z)")
+
+
+def test_alerts_history_refuses_windows_the_record_cannot_answer(config, web):
+    with pytest.raises(mcp.ToolError, match="days is required"):
+        tool_call(config, "alerts_history", {})
+    with pytest.raises(mcp.ToolError, match="days must be between 1 and 90; got 91"):
+        tool_call(config, "alerts_history", {"days": 91})
+    # 7 days ending 85 days ago reach back 92: past the record's 90 days.
+    with pytest.raises(mcp.ToolError, match="starts before the 90 days the alert episode record keeps"):
+        tool_call(config, "alerts_history", {"days": 7, "end": days_ago(85)})
+    assert web.calls == []
+
+
+def test_an_alert_window_ending_in_the_past_reaches_the_api(config, web):
+    end = days_ago(3)
+    web.add(f"http://exporter/api/ci-observe/alerts-history?days=7&end={end}T00%3A00%3A00Z",
+            alerts_document(("DiskAlmostFull",)))
+    answer = tool_call(config, "alerts_history", {"days": 7, "end": end})
+    assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
+    assert f"the 7 days before {end}T00:00:00Z" in answer["question"]
+    assert answer["not_answerable"] == ""
+
+
+def test_an_alerts_document_that_is_not_json_is_not_answerable(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7", {"message": "down"}, status=503)
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert "HTTP 503" in answer["not_answerable"]
+
+
+# -- the failure hosts -------------------------------------------------------------------
+
+
+def hosts_document(hosts=(), totals=None, notes=()):
+    return {
+        "totals": totals if totals is not None else {"hosts": len(hosts), "runs": 6, "failed": 4,
+                                                     "cancelled": 0},
+        "hosts": [
+            {"host": host, "failed": failed, "runs": runs, "pass_rate": pass_rate,
+             "share_of_failures": share, "test": 1 if failed else 0, "build": 0, "install": 0,
+             "cluster": 0, "prepare": 0, "collect": 0, "timeout": 0, "runner": 0, "blocked": 0,
+             "other": 0, "unknown": 0, "area_tests": 1 if failed else 0, "area_build": 0,
+             "area_install": 0, "area_infra": 0, "area_blocked": 0}
+            for host, failed, runs, pass_rate, share in hosts
+        ],
+        "window": [{"days": 7, "suite": "vmaas", "trigger": "all", "repo": "osac"}],
+        "about": [{"population": "suite runs grouped by host", "missing": "Nothing is missing in this window."}],
+        "notes": list(notes),
+    }
+
+
+def test_failure_hosts_answers_the_totals_row_then_the_hosts(config, web):
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document((("osac-13", 3, 3, 0.0, 0.75), ("osac-1", 1, 2, 0.5, 0.25),
+                            ("osac-2", 0, 1, 1.0, 0.0))))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    # The window's headline first, then the hosts by failing weight: the
+    # cut keeps the headline when the fleet outgrows a page.
+    assert answer["rows"][0] == {"totals": True, "hosts": 3, "runs": 6, "failed": 4, "cancelled": 0}
+    assert [row["host"] for row in answer["rows"][1:]] == ["osac-13", "osac-1", "osac-2"]
+    assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
+                                 "?days=7&suite=vmaas&trigger=pr&repo=osac")
+    # No dashboard breaks failures out per host: the link opens the runner
+    # status page of the CI Fleet folder, which names the fleet's runners
+    # now -- the next question after "which hosts".
+    assert answer["grafana_url"] == ("https://grafana/d/osac-runner-status/ci-fleet-e28094-runner-status"
+                                     "?var-days=7&var-suite=vmaas&var-trigger=pr&var-repo=osac")
+    assert answer["about"] == {"population": "suite runs grouped by host",
+                               "missing": "Nothing is missing in this window."}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 4
+
+
+def test_a_bigger_fleet_than_a_page_keeps_the_headline(config, web):
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=30&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document(tuple((f"osac-{i}", 2, 4, 0.5, 0.01) for i in range(25)),
+                           totals={"hosts": 25, "runs": 100, "failed": 50, "cancelled": 0}))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 30})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0] == {"totals": True, "hosts": 25, "runs": 100, "failed": 50, "cancelled": 0}
+    assert answer["rows_total"] == 26
+    assert any("showing 20 of 26 failure_hosts rows" in note for note in answer["notes"])
+
+
+def test_a_window_without_matching_runs_is_not_answerable(config, web):
+    """No host rows means no run matched the population: the totals are
+    zeros over nothing, and the tool must refuse the question instead of
+    answering an all-zero headline."""
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0}))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == ("the failure_hosts document holds no failure_hosts rows"
+                                        " in this window")
+
+
+def test_the_failure_hosts_notes_reach_the_answer(config, web):
+    document = hosts_document((("osac-13", 2, 2, 0.0, 1.0),))
+    document["notes"] = ["1 of 3 finished runs have no runner recorded;"
+                         " they are grouped under the empty host"]
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac", document)
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    assert answer["not_answerable"] == ""
+    assert answer["notes"] == document["notes"]
 
 
 # -- the HTTP server and the OAuth gate ----------------------------------------------

@@ -1,0 +1,21 @@
+# Systemd user timer for the ci-observe alert episode recorder.
+# Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-alerts.timer
+#
+# Runs about once a minute -- the sub-hour cadence the service-health
+# textfile timer uses, because an alert episode as short as ten minutes
+# must be sampled more than once for seen_until to resolve honestly -- and
+# away from the textfile collector's own 30-second passes (OnBootSec stagger
+# plus AccuracySec). A pass the machine was down for leaves a gap the
+# record itself shows (seen_until stops moving), so no Persistent catch-up
+# could make the record more honest than it already is.
+
+[Unit]
+Description=Run the ci-observe alert episode recorder every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

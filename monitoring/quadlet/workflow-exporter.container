@@ -77,6 +77,10 @@ Volume=%h/.monitoring-server/scripts/ci_observe_insights.py:/app/ci_observe_insi
 Volume=%h/.monitoring-server/scripts/ci_observe_spans.py:/app/ci_observe_spans.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_logs.py:/app/ci_observe_logs.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_audit.py:/app/ci_observe_audit.py:ro,Z
+# The alert episode recorder the ci-observe-alerts.timer runs inside this
+# container (podman exec), reading the same Prometheus as /api/fleet/* and
+# writing trends.db's alerts_history.
+Volume=%h/.monitoring-server/scripts/ci_observe_alerts.py:/app/ci_observe_alerts.py:ro,Z
 # Mount data directory for cache persistence across restarts
 Volume=%h/.monitoring-server/data:/data:Z
 Environment=CACHE_DIR=/data

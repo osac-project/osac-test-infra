@@ -181,6 +181,29 @@ def time_parts(row):
     return setup, row.get("wait_s"), actions, teardown
 
 
+def runner_hosts(runner_name: str) -> list[str]:
+    """The machine names a stored runner name stands for, in order, each
+    once. A fleet runner is named "<host>-runner-<number>"
+    (osac-13-runner-02), so the host is the part before the first literal
+    "-runner-" -- split on that, not on a pattern, because host names
+    contain hyphens and numbers of their own. A name that does not match
+    (the seeded "box-1", a future naming scheme) stays verbatim: the row
+    names what the data says, never a guess. A row can carry several names,
+    comma-joined, when several jobs of one run ran on several machines; the
+    run then counts once on each named host. An empty runner name answers
+    no host at all: the caller groups such runs under the empty host and
+    says so, instead of hiding them."""
+    hosts = []
+    for name in (runner_name or "").split(", "):
+        name = name.strip()
+        if not name:
+            continue
+        host = name.split("-runner-")[0] if "-runner-" in name else name
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 def test_url(test_key, days, suite="all"):
     return phases.link_to_test(test_key, days, suite)
 
@@ -660,6 +683,7 @@ def suite_run_fact(row, captures):
         "result": phases.result_key(conclusion),
         "total_s": total,
         "queue_s": timing["queue_s"],
+        "runner_name": row.get("runner_name") or "",
         "phases": timing["phases"] if timing["measured"] else None,
         "timing_source": timing["source"] if timing["measured"] else "",
         "cause": cause["cause"],
@@ -700,7 +724,9 @@ class CIObserveInsights:
     """The insights endpoints. Built once per exporter; reads the stores on
     every uncached request."""
 
-    KINDS = ("health", "time", "failures", "tests", "test", "waits")
+    # "failure_hosts" answers "which machines did the failures live on",
+    # one row per host derived from the runner names (see runner_hosts).
+    KINDS = ("health", "time", "failures", "tests", "test", "waits", "failure_hosts")
 
     def __init__(self, jobs_db, trends_db, clock=None):
         self.stores = Stores(jobs_db, trends_db)
@@ -1455,6 +1481,77 @@ class CIObserveInsights:
                 key=lambda row: (-row["flaky_shas"], -row["failed"], row["test"]),
             )[:100],
             "messages": message_rows[:50],
+            "notes": notes,
+        }
+
+    # -- failure hosts -------------------------------------------------------
+    #
+    # Why this document: the December 9-12 build failures lived on exactly
+    # six of the fifteen runner hosts, and finding that took a day of log
+    # forensics. It must be one question. The rows are HOST level -- the
+    # part of a fleet runner name before the first "-runner-" (see
+    # runner_hosts) -- not the runner instance, because a host is the
+    # thing one machine's sickness shows up on, whatever runner on it ran
+    # the job; the pass rate next to the failures says whether the host
+    # was broken or merely busy.
+
+    def _failure_hosts(self, filters, params):
+        current, previous, notes = self._facts(filters)
+        finished = self._finished(current)
+        failed = [fact for fact in finished if fact["result"] == "failed"]
+        groups = defaultdict(list)
+        unnamed = 0
+        for fact in finished:
+            hosts = runner_hosts(fact.get("runner_name") or "")
+            if not hosts:
+                # A run with no runner recorded (stored before runner names
+                # were, or never claimed a runner) is missing data, not a
+                # zero: it still belongs to the window, under a row that
+                # names what it is.
+                unnamed += 1
+                hosts = [""]
+            for host in hosts:
+                groups[host].append(fact)
+        if unnamed:
+            notes.append(f"{unnamed} of {len(finished)} finished runs have no runner recorded;"
+                         " they are grouped under the empty host")
+        multi = sum(1 for fact in finished if len(runner_hosts(fact.get("runner_name") or "")) > 1)
+        if multi:
+            notes.append(f"{multi} run(s) carried jobs on several hosts (several runner names); each"
+                         " counts once on every host it ran on, so the host rows can sum to more than"
+                         " the window's runs")
+        rows = []
+        for host, group in sorted(groups.items()):
+            rates = self._rates(group)
+            group_failed = [fact for fact in group if fact["result"] == "failed"]
+            # The cause and area columns _health's cause table carries, one
+            # count per top-level cause (a failed run has exactly one).
+            row = {
+                "host": host,
+                "failed": rates["failed"],
+                "runs": rates["runs"],
+                "pass_rate": rates["pass_rate"],
+                "share_of_failures": ratio(rates["failed"], len(failed)),
+            }
+            for cause in phases.CAUSE_KEYS:
+                row[cause] = sum(1 for fact in group_failed if fact["cause"] == cause)
+            for area, key in phases.AREA_KEYS.items():
+                row[key] = sum(1 for fact in group_failed if fact["area"] == area)
+            rows.append(row)
+        rows.sort(key=lambda row: (-row["failed"], row["host"]))
+        return {
+            "population": (
+                f"VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs in the"
+                f" last {filters.days} days, grouped by the host their runner names come from (the part"
+                f" before '-runner-'); {FLAKE_POPULATION_NOTE}; GitHub owns pass or fail"
+            ),
+            "totals": {
+                "hosts": len(rows),
+                "runs": len(finished),
+                "failed": len(failed),
+                "cancelled": sum(1 for fact in finished if fact["result"] == "cancelled"),
+            },
+            "hosts": rows,
             "notes": notes,
         }
 
