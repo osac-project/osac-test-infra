@@ -383,10 +383,42 @@ def test_the_window_overlaps_instead_of_containing(api_exporter, tmp_path):
 
 
 def test_days_defaults_to_seven_and_stops_at_the_record(tmp_path, exporter):
+    """The record's bounds are facts an unanswered question must be told,
+    never silently rewritten: a default ask is the documented seven days, a
+    garbage or out-of-bounds ask says what it got and why."""
     document = exporter.get_ci_observe_alerts_history_json({})
     assert document["window"][0]["days"] == 7
+    assert not [note for note in document["notes"] if note.startswith("days")]
+
     document = exporter.get_ci_observe_alerts_history_json({"days": ["400"]})
     assert document["window"][0]["days"] == 90
+    assert "days 400 is past the 90 the record keeps; the window is 90 days" in document["notes"]
+
+    document = exporter.get_ci_observe_alerts_history_json({"days": ["0"]})
+    assert document["window"][0]["days"] == 1
+    assert "days 0 is below 1; the window is 1 day" in document["notes"]
+
+    document = exporter.get_ci_observe_alerts_history_json({"days": ["about-a-week"]})
+    assert document["window"][0]["days"] == 7
+    assert ("days 'about-a-week' is not a whole number; the window is the default 7 days"
+            in document["notes"])
+
+
+def test_an_unreadable_rollup_stamp_is_a_note_not_a_silence(api_exporter, tmp_path):
+    """The recorder's last poll is the record's freshness. A stamp nobody
+    can read is corruption, and the record says its freshness is unknown
+    instead of quietly skipping the staleness note."""
+    trends_db = str(tmp_path / "trends.db")
+    fresh = real_now()
+    seed_episode(trends_db, "RunnerDown", {"alertname": "RunnerDown"}, "firing",
+                 iso(minutes_ago(10)), iso(fresh))
+    seed_pass(trends_db, fresh)  # record_pass makes the tables exist first
+    with sqlite3.connect(trends_db) as conn:
+        conn.execute("UPDATE rollup_passes SET finished_at = 'not-a-timestamp'")
+    document = get_document(api_exporter, days=1)
+    assert document["episodes"], "the episode itself still answers"
+    assert ("the rollup pass the recorder wrote ('not-a-timestamp') is not a timestamp"
+            " anybody can read; the record's freshness is unknown") in document["notes"]
 
 
 def test_an_open_episode_reads_firing_since(api_exporter, tmp_path):

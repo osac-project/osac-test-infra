@@ -6624,12 +6624,27 @@ class WorkflowExporter:
         # The window: days (default 7, at most the 90 the record keeps) and
         # the optional end, read exactly like an insights window (a UTC date
         # or time; a value in the future is clamped to now with a note, an
-        # unreadable one leaves the window ending now with a note).
-        try:
-            days = int(self._alerts_first(params, "days", str(DEFAULT_DAYS)))
-        except (TypeError, ValueError):
-            days = DEFAULT_DAYS
-        days = max(1, min(days, INSIGHT_KEEP_DAYS))
+        # unreadable one leaves the window ending now with a note). A days
+        # value that is not a whole number, or one past the record's bounds,
+        # is named in the notes and never silently rewritten -- a visitor who
+        # asked for the wrong window must not be answered as if they had
+        # asked for another.
+        days = DEFAULT_DAYS
+        asked_days = self._alerts_first(params, "days")
+        if asked_days:
+            try:
+                days = int(asked_days)
+            except ValueError:
+                notes.append(f"days {asked_days!r} is not a whole number; the window is the default"
+                             f" {DEFAULT_DAYS} days")
+            else:
+                if days < 1:
+                    notes.append(f"days {days} is below 1; the window is 1 day")
+                    days = 1
+                if days > INSIGHT_KEEP_DAYS:
+                    notes.append(f"days {days} is past the {INSIGHT_KEEP_DAYS} the record keeps;"
+                                 f" the window is {INSIGHT_KEEP_DAYS} days")
+                    days = INSIGHT_KEEP_DAYS
         end = self._alerts_first(params, "end").strip()
         window_to = now
         end_iso = ""
@@ -6683,6 +6698,9 @@ class WorkflowExporter:
                     notes.append(f"the alert recorder's last successful poll finished at {last_pass}"
                                  f" ({minutes:.0f} minutes ago), so the ci-observe-alerts timer is not"
                                  f" recording: alerts after {last_pass} are missing from this record")
+            else:
+                notes.append(f"the rollup pass the recorder wrote ({last_pass!r}) is not a timestamp"
+                             " anybody can read; the record's freshness is unknown")
 
         episodes = []
         if rows is None:
@@ -6834,6 +6852,20 @@ class WorkflowExporter:
         result = data.get("result") if isinstance(data, dict) else None
         if not isinstance(document, dict) or document.get("status") != "success" or not isinstance(result, list):
             raise ValueError("the answer is not a successful query result")
+        for index, sample in enumerate(result):
+            # A malformed sample is a malformed answer, and the documents
+            # take the whole answer or none of it -- a sample that silently
+            # vanishes into a builder would read as a metric nobody
+            # reported, which is how missing data masquerades as healthy.
+            if not isinstance(sample, dict) or not isinstance(sample.get("metric"), dict):
+                raise ValueError(f"sample {index} carries no label map")
+            value = sample.get("value")
+            if not isinstance(value, list) or len(value) < 2:
+                raise ValueError(f"sample {index} carries no value")
+            try:
+                float(value[1])
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"sample {index} carries a value that is not a number: {value[1]!r}") from error
         with self._fleet_cache_lock:
             self._fleet_cache[query] = (now, result)
         return result
@@ -6852,36 +6884,49 @@ class WorkflowExporter:
                 errors.append(f"{name} ({query}): {error}")
         return results, errors
 
-    def _fleet_error_notes(self, errors):
-        """One note per failed query, naming the store that was not read."""
-        return [f"Prometheus could not be read at {FLEET_PROMETHEUS_URL}: {error}" for error in errors]
+    def _fleet_error_notes(self, errors, reason=None):
+        """One note per failed or malformed query, naming what went wrong.
+        The default reason names the store that was not read; a malformed
+        answer says so in its own words instead of blaming the store."""
+        reason = reason if reason is not None else f"Prometheus could not be read at {FLEET_PROMETHEUS_URL}"
+        return [f"{reason}: {error}" for error in errors]
 
     @staticmethod
     def _fleet_labels(item):
-        """The sample's label dict, or {} for a malformed item."""
-        labels = item.get("metric") if isinstance(item, dict) else None
-        return labels if isinstance(labels, dict) else {}
+        """The sample's label map. Raises ValueError when the sample is not
+        the shape _fleet_query validates -- this helper never invents an
+        empty label map, because a sample nobody can read is a bug to name,
+        not a fact to drop."""
+        if not isinstance(item, dict) or not isinstance(item.get("metric"), dict):
+            raise ValueError(f"the sample carries no label map: {item!r}")
+        return item["metric"]
 
     @staticmethod
     def _fleet_value(item):
-        """The sample's numeric value, or None when it carries none."""
+        """The sample's numeric value. Raises ValueError when the sample
+        carries none -- missing data must not read as a silent None."""
         value = item.get("value") if isinstance(item, dict) else None
-        if isinstance(value, list) and len(value) > 1:
-            try:
-                return float(value[1])
-            except (TypeError, ValueError):
-                return None
-        return None
+        if not isinstance(value, list) or len(value) < 2:
+            raise ValueError(f"the sample carries no value: {item!r}")
+        try:
+            return float(value[1])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"the sample's value is not a number: {value[1]!r}") from error
 
-    def _fleet_scalar(self, series):
-        """The first sample's value of a single-series query (the org-wide
-        gauges), or None when the query answered no series -- a missing
-        gauge is missing, not zero."""
-        for item in series or []:
-            value = self._fleet_value(item)
-            if value is not None:
-                return value
-        return None
+    def _fleet_scalar(self, series, query):
+        """The value of a single-series gauge (the org-wide counts and rate
+        limits), or None when the query answered no series -- a missing
+        gauge is missing, not zero. More than one series breaks the
+        single-series contract these queries are pinned to; that is an
+        error to name, never a silent first pick."""
+        if not series:
+            return None
+        if len(series) > 1:
+            raise ValueError(
+                f"the single-series query {query!r} answered {len(series)} series; the pinned "
+                "answer is one, so the contract of the gauge changed and this stopped being "
+                "a scalar")
+        return self._fleet_value(series[0])
 
     @staticmethod
     def _fleet_int(value):
@@ -6916,14 +6961,17 @@ class WorkflowExporter:
         the status left, and the notes say which rows that happened to. A
         runner no series value answers for reads "unknown", also noted. A
         runner with no busy series reads as idle -- the same default the
-        dashboards' PromQL applies (`... or ... * 0`)."""
+        dashboards' PromQL applies (`... or ... * 0`). A series whose name
+        label is missing is not a runner fact to skip: the metric's one
+        identity label gone means the answer is not the shape the pinned
+        queries are documented to answer, so the caller hears it."""
         rows = {}
         named = set()
         for item in status_series or []:
             labels = self._fleet_labels(item)
             name = str(labels.get("name") or "")
             if not name:
-                continue
+                raise ValueError("a github_runner_org_status series carries no name label")
             row = rows.setdefault(
                 name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
             for column in ("os", "labels"):
@@ -6936,7 +6984,7 @@ class WorkflowExporter:
             labels = self._fleet_labels(item)
             name = str(labels.get("name") or "")
             if not name:
-                continue
+                raise ValueError("a github_runner_org_busy series carries no name label")
             row = rows.setdefault(
                 name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
             for column in ("os", "labels"):
@@ -6975,7 +7023,12 @@ class WorkflowExporter:
         if errors:
             notes = self._fleet_error_notes(errors)
         else:
-            runners, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+            try:
+                runners, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
         return {
             "runners": runners,
             "totals": totals,
@@ -7002,7 +7055,8 @@ class WorkflowExporter:
             labels = self._fleet_labels(item)
             name = str(labels.get("instance") or "")
             if not name:
-                continue
+                raise ValueError("an up series carries no instance label; a host nobody can name"
+                                 " is not a host to skip")
             hosts[name] = {
                 "host": name,
                 "role": str(labels.get("role") or ""),
@@ -7016,11 +7070,20 @@ class WorkflowExporter:
             }
 
         def by_instance(series):
+            """{instance: value}. A duplicate instance in one query breaks
+            the one-series-per-instance contract the pinned metric queries
+            carry; naming it beats a silent last pick, which would read whichever
+            series happened to answer last. An instance label that is missing
+            is the same break, not a fact to skip."""
             values = {}
             for item in series or []:
                 name = str(self._fleet_labels(item).get("instance") or "")
-                if name:
-                    values[name] = self._fleet_value(item)
+                if not name:
+                    raise ValueError("a host metric series carries no instance label")
+                if name in values:
+                    raise ValueError(f"the query answered {len(series)} series and two of them"
+                                     f" name the instance {name!r}; the pinned metrics answer one")
+                values[name] = self._fleet_value(item)
             return values
 
         cpu = by_instance(results["cpu"])
@@ -7035,15 +7098,27 @@ class WorkflowExporter:
                 labels = self._fleet_labels(item)
                 name = str(labels.get("instance") or "")
                 mountpoint = str(labels.get("mountpoint") or "")
-                if name and mountpoint:
-                    filesystems.setdefault((name, mountpoint), {})[key] = self._fleet_value(item)
+                if not name or not mountpoint:
+                    raise ValueError(f"a {key} series carries no instance or mountpoint label"
+                                     f" (instance={name!r}, mountpoint={mountpoint!r})")
+                mount = filesystems.setdefault((name, mountpoint), {})
+                if key in mount:
+                    raise ValueError(f"the {key} query named the mount {name}:{mountpoint} twice;"
+                                     " one series per mount is the contract")
+                mount[key] = self._fleet_value(item)
         services = {}
         for item in results["services"] or []:
             labels = self._fleet_labels(item)
             name = str(labels.get("instance") or "")
             unit = str(labels.get("unit") or "")
-            if name and unit:
-                services.setdefault(name, {})[unit] = self._fleet_value(item) == 1
+            if not name or not unit:
+                raise ValueError(f"a osac_service_active series carries no instance or unit label"
+                                 f" (instance={name!r}, unit={unit!r})")
+            host_services = services.setdefault(name, {})
+            if unit in host_services:
+                raise ValueError(f"the osac_service_active query named the unit {name}:{unit} twice;"
+                                 " one series per unit is the contract")
+            host_services[unit] = self._fleet_value(item) == 1
 
         now = time.time()
         for name, row in hosts.items():
@@ -7079,7 +7154,12 @@ class WorkflowExporter:
         if errors:
             notes = self._fleet_error_notes(errors)
         else:
-            hosts = self._fleet_host_rows(results)
+            try:
+                hosts = self._fleet_host_rows(results)
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
         return {
             "hosts": hosts,
             "about": [self._fleet_about(
@@ -7092,14 +7172,17 @@ class WorkflowExporter:
     # -- fleet queue --------------------------------------------------------
 
     def _fleet_by_repo(self, series):
-        """{repo: count} of a per-repo gauge, sorted by repository name."""
+        """{repo: count} of a per-repo gauge, sorted by repository name. A
+        series that carries no repo label is not a per-repo fact to skip:
+        the identity label of the pinned metric is gone, so the caller
+        hears an answer that is not the documented shape."""
         counts = {}
         for item in series or []:
             labels = self._fleet_labels(item)
             repo = str(labels.get("repo") or "")
-            value = self._fleet_value(item)
-            if repo and value is not None:
-                counts[repo] = self._fleet_int(value)
+            if not repo:
+                raise ValueError("a per-repo series carries no repo label")
+            counts[repo] = self._fleet_int(self._fleet_value(item))
         return dict(sorted(counts.items()))
 
     def get_fleet_queue_json(self):
@@ -7121,16 +7204,28 @@ class WorkflowExporter:
         if errors:
             notes = self._fleet_error_notes(errors)
         else:
-            document["queued_org"] = self._fleet_int(self._fleet_scalar(results["queued_org"]))
-            document["in_progress_org"] = self._fleet_int(self._fleet_scalar(results["in_progress_org"]))
-            document["queued_by_repo"] = self._fleet_by_repo(results["queued"])
-            document["in_progress_by_repo"] = self._fleet_by_repo(results["in_progress"])
-            document["rate_limit"]["actions_api_remaining"] = self._fleet_int(
-                self._fleet_scalar(results["actions_rate"]))
-            document["rate_limit"]["runner_api_remaining"] = self._fleet_int(
-                self._fleet_scalar(results["runner_rate"]))
-            _, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
-            document["runners"] = {"online": totals["online"], "busy": totals["busy"]}
+            try:
+                answer = {
+                    "queued_org": self._fleet_int(
+                        self._fleet_scalar(results["queued_org"], self.FLEET_QUEUE_QUERIES[0][1])),
+                    "in_progress_org": self._fleet_int(
+                        self._fleet_scalar(results["in_progress_org"], self.FLEET_QUEUE_QUERIES[1][1])),
+                    "queued_by_repo": self._fleet_by_repo(results["queued"]),
+                    "in_progress_by_repo": self._fleet_by_repo(results["in_progress"]),
+                    "rate_limit": {"actions_api_remaining": self._fleet_int(
+                        self._fleet_scalar(results["actions_rate"], self.FLEET_QUEUE_QUERIES[4][1])),
+                        "runner_api_remaining": self._fleet_int(
+                            self._fleet_scalar(results["runner_rate"], self.FLEET_QUEUE_QUERIES[5][1]))},
+                }
+                # The runner fetch the runners document makes; its notes ride
+                # along, and its scalar totals close the document.
+                _, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+                answer["runners"] = {"online": totals["online"], "busy": totals["busy"]}
+                document.update(answer)
+            except ValueError as error:
+                notes = self._fleet_error_notes(
+                    [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
+                                         "queries are documented to answer")
         document["about"] = [self._fleet_about(
             "the workflow queue org-wide and per repository, the GitHub API rate "
             "limits and the runner fleet's online/busy totals",

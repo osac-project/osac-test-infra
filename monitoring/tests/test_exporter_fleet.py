@@ -515,23 +515,19 @@ def test_a_prometheus_that_answers_junk_degrades_the_document(api, prom):
         ), junk_mode
 
 
-def test_malformed_samples_and_missing_gauges_read_as_missing_not_crashes(api, prom):
-    """A sample whose value is not a number, a series with no name or
-    instance, and an org-wide gauge that answered no series: each reads as
-    missing, never as a traceback through the handler thread."""
+def test_a_malformed_sample_degrades_the_whole_document(api, prom, wfe, monkeypatch):
+    """A sample whose value is not a number, or that carries no [ts, value]
+    list at all, is a malformed answer: the whole document refuses it, the
+    note names the query and the sample, and nothing reads as a metric that
+    silently vanished."""
+    # One exporter, several reads: the fleet cache would answer the
+    # second read with the first read's data, so this fact pins the
+    # documents, not the cache.
+    monkeypatch.setattr(wfe, "FLEET_CACHE_SECONDS", 0.0)
+    # busy answers healthy empty: the refusal under test is the malformed
+    # status sample alone, and the note count says so.
+    prom.answers["github_runner_org_busy"] = []
     prom.answers["github_runner_org_status"] = [
-        # No name label: the series is skipped.
-        series(
-            {
-                "__name__": "github_runner_org_status",
-                "instance": "central",
-                "job": "org-runner-exporter",
-                "os": "Linux",
-                "status": "online",
-            },
-            1,
-        ),
-        # A value that is not a number: the runner keeps its row, un-stated.
         series(
             {
                 "__name__": "github_runner_org_status",
@@ -545,7 +541,18 @@ def test_malformed_samples_and_missing_gauges_read_as_missing_not_crashes(api, p
             },
             "not-a-number",
         ),
-        # A sample whose value is not a [ts, "v"] list at all: same reading.
+    ]
+    status, document = get(api, "/api/fleet/runners")
+    assert status == 200
+    assert document["runners"] == [] and document["totals"] is None
+    assert len(document["notes"]) == 1
+    assert document["notes"][0].startswith(
+        f"Prometheus could not be read at {prom.url}: status (github_runner_org_status): "
+    )
+    assert "carries a value that is not a number" in document["notes"][0]
+
+    # A sample with no value list at all: same refusal, same named query.
+    prom.answers["github_runner_org_status"] = [
         {
             "metric": {
                 "__name__": "github_runner_org_status",
@@ -560,86 +567,131 @@ def test_malformed_samples_and_missing_gauges_read_as_missing_not_crashes(api, p
             "value": "not-a-sample-list",
         },
     ]
-    prom.answers["github_runner_org_busy"] = [
-        # No name label here either: the busy loop skips it the same way.
-        series(
-            {
-                "__name__": "github_runner_org_busy",
-                "busy": "true",
-                "instance": "central",
-                "job": "org-runner-exporter",
-                "os": "Linux",
-                "status": "online",
-            },
-            1,
-        )
+    status, document = get(api, "/api/fleet/runners")
+    assert status == 200
+    assert document["runners"] == [] and document["totals"] is None
+    assert "carries no value" in document["notes"][0]
+
+
+MALFORMED_REASON = ("an answer Prometheus returned was not the shape the pinned queries are"
+                    " documented to answer")
+
+
+def test_a_missing_identity_label_degrades_the_whole_document(api, prom):
+    """The pinned metrics carry one identity label each -- name for the
+    runner gauges, instance for the host metrics, repo per-repo. A series
+    without it is a contract break, not a fact to skip: the document says
+    which shape failed, and answers nothing."""
+    seed_runners(prom)
+    prom.answers["github_runner_org_status"] = [
+        series({"__name__": "github_runner_org_status", "instance": "central",
+                "job": "org-runner-exporter", "os": "Linux", "status": "online"}, 1),
     ]
     status, document = get(api, "/api/fleet/runners")
     assert status == 200
-    assert document["runners"] == [
-        {"name": "osac-9-runner-01", "os": "Linux", "labels": "osac-ci", "status": "unknown", "busy": False},
-        {"name": "osac-9-runner-02", "os": "Linux", "labels": "osac-ci", "status": "unknown", "busy": False},
+    assert document["runners"] == [] and document["totals"] is None
+    assert document["notes"] == [
+        f"{MALFORMED_REASON}: a github_runner_org_status series carries no name label"
     ]
-    assert document["totals"] == {"online": 0, "offline": 0, "busy": 0, "idle": 2}
 
+    seed_hosts(prom)
     prom.answers['up{job=~"node-exporter.*"}'] = [
-        # No instance label: skipped, not a host named "".
-        series({"__name__": "up", "job": "node-exporter", "role": "agent"}, 1)
+        series({"__name__": "up", "job": "node-exporter", "role": "agent"}, 1),
     ]
-    # The other host queries answer empty (a scrape hole), so the up loop is
-    # the only thing deciding the fleet: no rows, no errors.
-    for query in (
-        '(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100',
-        "node_memory_MemAvailable_bytes",
-        "node_memory_MemTotal_bytes",
-        "node_load1",
-        "node_boot_time_seconds",
-        'node_filesystem_avail_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}',
-        'node_filesystem_size_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}',
-        "osac_service_active",
-    ):
-        prom.answers[query] = []
     status, hosts = get(api, "/api/fleet/hosts")
     assert status == 200
     assert hosts["hosts"] == []
-    assert hosts["notes"] == []
+    assert hosts["notes"] == [
+        f"{MALFORMED_REASON}: an up series carries no instance label; a host nobody can name"
+        " is not a host to skip"
+    ]
 
-    # An org-wide gauge that answered no series, while the per-repo rows did:
-    # the org number is missing (null), never zero.
+
+def test_duplicate_series_and_multi_series_gauges_degrade_the_document(api, prom, wfe, monkeypatch):
+    """One series per instance, mount and unit is the contract the pinned
+    queries carry; the org-wide gauges are one series full stop. Duplicates
+    and splits refuse -- a silent first or last pick would read whichever
+    series happened to answer best, as if it were the whole truth."""
+    # One exporter, several reads: the fleet cache would answer the
+    # second read with the first read's data, so this fact pins the
+    # documents, not the cache.
+    monkeypatch.setattr(wfe, "FLEET_CACHE_SECONDS", 0.0)
+    seed_hosts(prom)
+    name_query = "node_load1"
+    prom.answers[name_query] = [
+        series({"__name__": "node_load1", "instance": "osac-1", "job": "node-exporter"}, 0.5),
+        series({"__name__": "node_load1", "instance": "osac-1", "job": "node-exporter-remote"}, 9.5),
+    ]
+    status, hosts = get(api, "/api/fleet/hosts")
+    assert status == 200
+    assert hosts["hosts"] == []
+    assert len(hosts["notes"]) == 1
+    assert "two of them name the instance 'osac-1'" in hosts["notes"][0]
+
+    seed_hosts(prom)
+    fs_query = 'node_filesystem_avail_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}'
+    prom.answers[fs_query] = [
+        series({"__name__": "node_filesystem_avail_bytes", "instance": "osac-1",
+                "job": "node-exporter", "mountpoint": "/", "fstype": "xfs"}, 5),
+        series({"__name__": "node_filesystem_avail_bytes", "instance": "osac-1",
+                "job": "node-exporter", "mountpoint": "/", "fstype": "xfs"}, 7),
+    ]
+    status, hosts = get(api, "/api/fleet/hosts")
+    assert status == 200
+    assert hosts["hosts"] == []
+    assert "named the mount osac-1:/ twice" in hosts["notes"][0]
+
+    seed_runners(prom)
+    seed_queue(prom)
+    prom.answers["github_actions_queued_runs_org"] = [
+        series({"__name__": "github_actions_queued_runs_org", "instance": "central",
+                "job": "workflow-exporter", "org": "osac-project"}, 1),
+        series({"__name__": "github_actions_queued_runs_org", "instance": "central",
+                "job": "workflow-exporter", "org": "another-org"}, 2),
+    ]
+    status, queue = get(api, "/api/fleet/queue")
+    assert status == 200
+    assert queue["queued_org"] is None
+    assert len(queue["notes"]) == 1
+    assert "the single-series query 'github_actions_queued_runs_org' answered 2 series" in queue["notes"][0]
+
+
+def test_empty_series_answers_read_as_null_not_zero(api, prom, wfe, monkeypatch):
+    """A query that answered no series is a complete, healthy answer: the
+    org-wide gauge reads null, never zero, while its per-repo sibling still
+    answers; a host-metric hole reads as a host with null fields; and a
+    fleet with no hosts at all is empty, not an error."""
+    # One exporter, several reads: the fleet cache would answer the
+    # second read with the first read's data, so this fact pins the
+    # documents, not the cache.
+    monkeypatch.setattr(wfe, "FLEET_CACHE_SECONDS", 0.0)
+    seed_runners(prom)
+    seed_queue(prom)
     prom.answers["github_actions_queued_runs_org"] = []
-    prom.answers["github_actions_in_progress_runs_org"] = []
-    prom.answers["github_actions_queued_runs"] = [
-        series(
-            {
-                "__name__": "github_actions_queued_runs",
-                "instance": "central",
-                "job": "workflow-exporter",
-                "org": "osac-project",
-                "repo": "osac",
-            },
-            2,
-        )
-    ]
-    prom.answers["github_actions_in_progress_runs"] = [
-        series(
-            {
-                "__name__": "github_actions_in_progress_runs",
-                "instance": "central",
-                "job": "workflow-exporter",
-                "org": "osac-project",
-                "repo": "osac",
-            },
-            4,
-        )
-    ]
     prom.answers["github_actions_api_rate_limit_remaining"] = []
     prom.answers["github_runner_api_remain_rate_limit"] = []
     status, queue = get(api, "/api/fleet/queue")
     assert status == 200
     assert queue["queued_org"] is None
-    assert queue["in_progress_org"] is None
-    assert queue["queued_by_repo"] == {"osac": 2}
     assert queue["rate_limit"] == {"actions_api_remaining": None, "runner_api_remaining": None}
+
+    seed_hosts(prom)
+    prom.answers["node_load1"] = []
+    status, hosts = get(api, "/api/fleet/hosts")
+    assert status == 200
+    host = next(row for row in hosts["hosts"] if row["host"] == "osac-1")
+    assert host["load1"] is None
+
+    for query in (
+        "github_runner_org_status",
+        "github_runner_org_busy",
+    ):
+        prom.answers[query] = []
+    status, runners = get(api, "/api/fleet/runners")
+    assert status == 200
+    assert runners["runners"] == []
+    assert runners["totals"] == {"online": 0, "offline": 0, "busy": 0, "idle": 0}
+    assert runners["notes"] == []
 
 
 # ---------------------------------------------------------------------------
