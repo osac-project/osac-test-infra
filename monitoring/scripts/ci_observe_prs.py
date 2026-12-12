@@ -134,10 +134,20 @@ DEFAULT_INDEX_DAYS = 30
 # below as bots and ends the review stage at the final approval; a version 3
 # row no machine account reviewed is promoted in place (_migrate_rows).
 # Version 5 stores how a merged pull request merged: `queue` when its last
-# enqueued-by actor was the person GitHub names as the merger, `person`
-# otherwise (a direct merge, or a merge while the queue was carrying it).
+# enqueued-by actor is the person GitHub names as the merger (GitHub's own
+# attribution for a merge the queue performed) or, without the queue's own
+# events, when the most recent passed entry completed within the queue-merge
+# slack right before merged_at; `person` for a merge without the queue or
+# around a stuck one; NULL when neither the merger nor the queue's runs can
+# say. A row recorded before keeps NULL until the backfill reads it again.
 # --refresh-old lifts the per-pass bound for a one-time catch-up.
 RECORD_VERSION = 5
+# A row promoted in place (_migrate_rows) lands one format short of the
+# current one: the promotion recomputes only what the row's own columns
+# allow, so the backfill reads a promoted row again at its bounded pace
+# for the columns the version bump alone cannot fill (merged_by,
+# merged_via) instead of mistaking it for current.
+PROMOTED_RECORD_VERSION = RECORD_VERSION - 1
 # The format that added the lifecycle columns, which a version 4 row derives
 # its review and waiting stages from.
 LIFECYCLE_RECORD_VERSION = 3
@@ -2106,13 +2116,16 @@ class CIObservePRs:
         return [run for run in runs if run.get("event") == "merge_group"]
 
     def _migrate_rows(self):
-        """Bring older rows to the current record format without GitHub where their own
-        columns allow it. Every older row gets its review and waiting stages
-        from its final approval (NULL when it has none, until it is read
-        again). A format 3 row whose events name no machine account computes
-        the same under format 4, so it becomes format 4; one a machine
-        account reviewed, or was asked to review, is read again like any
-        older row. Returns the number of rows promoted."""
+        """Bring older rows one format short of the current one without
+        GitHub, where their own columns allow it. Every older row gets its
+        review and waiting stages from its final approval (NULL when it has
+        none, until it is read again). A format 3 row whose events name no
+        machine account computes the same as the next format would, so it
+        is promoted one format short of current and read again like any
+        older row for what the bump alone cannot fill (merged_by,
+        merged_via). A row a machine account reviewed, or was asked to
+        review, is never promoted; it is read again like any older row.
+        Returns the number of rows promoted."""
         machines = sorted(MACHINE_ACCOUNTS) or [""]
         marks = ", ".join("?" * len(machines))
         with self._db() as conn:
@@ -2141,10 +2154,13 @@ class CIObservePRs:
                              OR (t.kind = 'review_requested' AND LOWER(t.detail) IN ({marks})))
                   )
                 """,
-                (RECORD_VERSION, LIFECYCLE_RECORD_VERSION, *machines, *machines),
+                (PROMOTED_RECORD_VERSION, LIFECYCLE_RECORD_VERSION, *machines, *machines),
             ).rowcount
         if promoted:
-            logger.info("Promoted %d stored pull requests to record format %d in place", promoted, RECORD_VERSION)
+            logger.info(
+                "Promoted %d stored pull requests to record format %d in place, one short of the current %d",
+                promoted, PROMOTED_RECORD_VERSION, RECORD_VERSION,
+            )
         return promoted
 
     def _is_stored(self, repo, number):
@@ -2232,23 +2248,35 @@ class CIObservePRs:
                 # enqueued the final entry GitHub merged: the last
                 # AddedToMergeQueue actor equals the merger for every queue
                 # merge observed, and a person who merged around a stuck
-                # queue leaves the queue's own enqueuer behind.
-                record["merged_via"] = "queue" if enqueued[-1]["actor"] == (record["merged_by"] or "") else "person"
+                # queue leaves the queue's own enqueuer behind. Without a
+                # name for the merger there is nothing to compare against:
+                # not measured, never guessed.
+                if not record["merged_by"]:
+                    record["merged_via"] = None
+                else:
+                    record["merged_via"] = "queue" if enqueued[-1]["actor"] == record["merged_by"] else "person"
             elif attempts:
+                # Without the queue's own events, the runs are the evidence:
+                # GitHub merges the last passing entry within seconds, so a
+                # passed entry completed inside the queue-merge slack right
+                # before merged_at is the merge itself. The most recent such
+                # entry decides; anything else is not measurable.
                 merged_at = parse_iso(record["merged_at"])
                 record["merged_via"] = next(
                     (
                         "queue"
-                        for attempt in attempts
+                        for attempt in reversed(attempts)
                         if queue_outcome(attempt) == "passed"
-                        and attempt.get("completed_at")
+                        and (completed := parse_iso(attempt.get("completed_at") or "")) is not None
                         and merged_at is not None
-                        and timedelta(0) <= merged_at - parse_iso(attempt["completed_at"]) <= QUEUE_MERGE_SLACK
+                        and timedelta(0) <= merged_at - completed <= QUEUE_MERGE_SLACK
                     ),
                     None,
                 )
-            else:
+            elif record["merged_by"]:
                 record["merged_via"] = "person"
+            else:
+                record["merged_via"] = None
         else:
             record["merged_via"] = None
         end_at = record.get("merged_at") or record.get("closed_at") or _iso(now or datetime.now(UTC))

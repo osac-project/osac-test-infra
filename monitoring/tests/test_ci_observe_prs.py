@@ -418,6 +418,61 @@ class TestParser:
         assert row["merged_by"] == "human5"
         assert row["merged_via"] == "person"
 
+    def test_merged_via_is_null_when_no_one_is_named_as_the_merger(self, service, github):
+        """The queue's own history says the pull request rode it, but neither
+        the PR payload nor the timeline names the merger: there is nothing to
+        compare the enqueuer against, so the row stays not-measured."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 107
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ]  # no merged event at all: no actor, no merger
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/107/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/107/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/107/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 107, graphql_response(fixture["graph"]))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 107)
+        assert row["merged_by"] is None
+        assert row["merged_via"] is None
+
+    @staticmethod
+    def _runs_with_passed_completed_at(github, completed_at):
+        """The merged_pr queue run set, with the passing entry's completion
+        moved: the queue survives only inside the slack around the merge."""
+        created = datetime.fromisoformat(load_fixture("merged_pr")["pr"]["created_at"].replace("Z", "+00:00"))
+        runs = json.loads(json.dumps(load_fixture("merge_group_runs")["runs"]))
+        for run in runs:
+            if run["id"] == 5002:
+                run["updated_at"] = completed_at
+        github.add(runs_window_path(created, NOW),
+                   FakeResponse(payload={"total_count": len(runs), "workflow_runs": runs}))
+
+    def test_a_passed_entry_completed_exactly_at_the_merge_is_the_queue(self, service, github):
+        self._runs_with_passed_completed_at(github, "2026-10-01T11:35:00Z")
+        run_backfill(service)
+        assert pr_row(service, 101)["merged_via"] == "queue"
+
+    def test_a_passed_entry_completed_after_the_merge_is_not_evidence(self, service, github):
+        self._runs_with_passed_completed_at(github, "2026-10-01T11:36:00Z")
+        run_backfill(service)
+        assert pr_row(service, 101)["merged_via"] is None
+
     def test_closed_pull_request_has_no_queue_history(self, service):
         run_backfill(service)
         row = pr_row(service, 102)
@@ -1958,14 +2013,17 @@ class TestMachineAccountsAndTheFinalApproval:
                          "'osac-ci-bot', '', '', 120)", (REPO,))
         assert service._migrate_rows() == 2
         versions = {row["number"]: row["record_version"] for row in rows(service, "SELECT * FROM pr_events")}
-        assert versions == {101: 3, 102: prs.RECORD_VERSION, 103: prs.RECORD_VERSION}
+        assert versions == {101: 3, 102: prs.PROMOTED_RECORD_VERSION, 103: prs.PROMOTED_RECORD_VERSION}
         for row in rows(service, "SELECT * FROM pr_events"):
             assert row["review_seconds"] == prs.seconds_between(row["first_review_at"], row["last_approval_at"])
             assert row["waiting_seconds"] == prs.ordered_seconds(row["last_approval_at"], row["queued_at"])
         assert service._migrate_rows() == 0
-        # The next pass reads #101 again and stores it in the new format.
+        # The next pass reads #101 again and stores it in the new format; the
+        # promoted rows, one format short, are read again too and gain the
+        # columns the promotion could not fill.
         run_backfill(service)
-        assert pr_row(service, 101)["record_version"] == prs.RECORD_VERSION
+        assert {pr_row(service, n)["record_version"] for n in (101, 102, 103)} == {prs.RECORD_VERSION}
+        assert {pr_row(service, n)["merged_via"] for n in (101, 102, 103)} == {"queue", None, None}
 
     def test_a_row_without_its_events_is_read_again(self, prs, service):
         run_backfill(service)
@@ -1974,6 +2032,7 @@ class TestMachineAccountsAndTheFinalApproval:
             conn.execute("DELETE FROM pr_timeline WHERE number = 103")
         assert service._migrate_rows() == 2
         assert pr_row(service, 103)["record_version"] == 3
+        assert {pr_row(service, n)["record_version"] for n in (101, 102)} == {prs.PROMOTED_RECORD_VERSION}
 
 
 class TestAboutTheseNumbers:
