@@ -88,7 +88,9 @@ on:
         type: string
         default: "[]"
       osac-cli-version:
-        description: "OSAC CLI version for the test image (e.g. 0.0.73). Defaults to latest GitHub release."
+        description: >-
+          OSAC CLI release version for the test image when no binary is
+          extracted from a Fulfillment image.
         required: false
         type: string
         default: ""
@@ -526,43 +528,6 @@ jobs:
             echo "::endgroup::"
           done
 
-      # ── CLI fallback: extract from the published fulfillment-service image ──
-      # When no component build produced an OSAC CLI binary (e.g. the
-      # default empty-components path from osac-test-infra main triggers),
-      # extract one from the latest published fulfillment-service image so
-      # the CLI always matches what is deployed.  Without this, the
-      # test-image Containerfile falls back to the latest GitHub release,
-      # which can be days behind main and may lack flags that the HEAD test
-      # code depends on (e.g. osac-project/osac#1061 renamed --cores to
-      # --vcpus, causing "unknown flag" failures — see osac#1015).
-      - name: Extract OSAC CLI from published image (fallback)
-        if: env.OSAC_CLI_BIN == ''
-        run: |
-          echo "::group::Extract OSAC CLI from published image"
-          IMAGE="ghcr.io/osac-project/fulfillment-service:latest"
-          echo "Pulling ${IMAGE}..."
-          podman pull "${IMAGE}"
-          cli_container=$(podman create "${IMAGE}")
-          podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
-          podman rm "${cli_container}" >/dev/null 2>&1 || true
-          chmod +x "$RUNNER_TEMP/osac-cli-bin"
-          echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
-          echo "Extracted OSAC CLI from ${IMAGE}"
-          echo "::endgroup::"
-
-      - name: Build test image
-        env:
-          E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
-          OSAC_VERSION: ${{ inputs.osac-cli-version }}
-        run: |
-          BUILD_ARGS="--build-arg OSAC_VERSION=${OSAC_VERSION}"
-          if [[ -n "${OSAC_CLI_BIN:-}" ]] && [[ -f "${OSAC_CLI_BIN}" ]]; then
-            cp "${OSAC_CLI_BIN}" ./osac-cli-bin
-            BUILD_ARGS="--build-arg OSAC_CLI_BIN=osac-cli-bin"
-          fi
-          podman build --no-cache ${BUILD_ARGS} -t "${E2E_IMAGE}" -f Containerfile .
-          rm -f ./osac-cli-bin
-
       - name: Install grpcurl
         uses: ./.github/actions/install-grpcurl
 
@@ -620,6 +585,62 @@ jobs:
           # OCP 4.22 catalogs don't carry older operator channels
           yq -i '.aapOperator.channel = "stable-2.6-cluster-scoped"' values/bmaas-ci/infra.yaml
           yq -i '.lvms.channel = "stable-4.22"' values/bmaas-ci/infra.yaml
+
+      # Use the installer chart and profile values, with caller overrides
+      # taking precedence as they do in Install OSAC.
+      - name: Extract OSAC CLI from published image (fallback)
+        if: env.OSAC_CLI_BIN == ''
+        shell: bash
+        env:
+          IMAGE_OVERRIDES: ${{ inputs.image-overrides }}
+        run: |
+          echo "::group::Extract OSAC CLI from published image"
+          # The NetBox profile layers its instance values over bmaas-ci.
+          PROFILE_VALUES=("${INSTALLER_DIR}/values/bmaas-ci/instance.yaml")
+          if [[ "${BMAAS_PROFILE}" == "bmaas-netbox-ci" ]]; then
+            PROFILE_VALUES+=("${INSTALLER_DIR}/values/${BMAAS_PROFILE}/instance.yaml")
+          fi
+          overrides=${IMAGE_OVERRIDES:-'{}'}
+          IMAGE=$(
+            yq eval-all -o=json '. as $file ireduce ({}; . * $file) | .service.images.service' \
+              "${INSTALLER_DIR}/charts/osac/values.yaml" "${PROFILE_VALUES[@]}" \
+              | jq -er --argjson overrides "${overrides}" '
+                "ghcr.io/osac-project/fulfillment-service" as $default_repo
+                | "service.images.service.repository" as $repo_key
+                | "service.images.service.tag" as $tag_key
+                | ($overrides | map_values(tostring)) as $overrides
+                | if type == "string" then
+                    $overrides["service.images.service"] //
+                    (if . == "\($default_repo):main" then "\($default_repo):latest" else . end)
+                  else
+                    ({($repo_key): .repository, ($tag_key): .tag} + $overrides) as $values
+                    | "\($values[$repo_key] // $default_repo):\($values[$tag_key] // "latest")"
+                  end
+                | if contains("://") or test("[[:space:][:cntrl:]]")
+                  then error("Expected a container image reference") else . end'
+          )
+          echo "Pulling ${IMAGE}..."
+          podman pull -- "${IMAGE}"
+          cli_container=$(podman create -- "${IMAGE}")
+          podman cp "${cli_container}:/usr/local/bin/osac" "$RUNNER_TEMP/osac-cli-bin"
+          podman rm "${cli_container}" >/dev/null 2>&1 || true
+          chmod +x "$RUNNER_TEMP/osac-cli-bin"
+          echo "OSAC_CLI_BIN=$RUNNER_TEMP/osac-cli-bin" >> "$GITHUB_ENV"
+          echo "Extracted OSAC CLI from ${IMAGE}"
+          echo "::endgroup::"
+
+      - name: Build test image
+        env:
+          E2E_IMAGE: "osac-e2e-tests:${{ github.run_id }}"
+          OSAC_VERSION: ${{ inputs.osac-cli-version }}
+        run: |
+          BUILD_ARGS=(--build-arg "OSAC_VERSION=${OSAC_VERSION}")
+          if [[ -n "${OSAC_CLI_BIN:-}" ]] && [[ -f "${OSAC_CLI_BIN}" ]]; then
+            cp "${OSAC_CLI_BIN}" ./osac-cli-bin
+            BUILD_ARGS=(--build-arg OSAC_CLI_BIN=osac-cli-bin)
+          fi
+          podman build --no-cache "${BUILD_ARGS[@]}" -t "${E2E_IMAGE}" -f Containerfile .
+          rm -f ./osac-cli-bin
 
       - name: Prepare infrastructure Helm charts
         uses: ./.github/actions/prepare-helm-infra
