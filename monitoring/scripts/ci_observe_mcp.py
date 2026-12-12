@@ -1247,6 +1247,161 @@ TOOLS.extend([
     ),
 ])
 
+# -- the fleet tools -----------------------------------------------------------------
+#
+# Three snapshot questions with no arguments: the runner fleet, the machines
+# it runs on, and the queue. They read the exporter's /api/fleet/* documents
+# -- the fleet data no ci-observe page holds (it lives in the central
+# Prometheus, and the CI Fleet dashboards read it through Grafana) -- point
+# their Grafana URLs at the CI Fleet dashboards, and answer "not answerable"
+# with the document's own reason when the exporter could not read Prometheus.
+
+
+def _fleet_document(config: Config, path: str, kind: str) -> tuple[dict, str]:
+    """(document, refusal): the fleet document and why it cannot be trusted
+    when it cannot. The exporter answers 200 even for a Prometheus it could
+    not read; the reason then rides the document's notes."""
+    status, body = fetch_json(config, path)
+    if status != 200 or not isinstance(body, dict):
+        return {}, f"the exporter answered HTTP {status} for the fleet {kind} document"
+    return body, ""
+
+
+def _runner_status(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/runners", "runners")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        runners = [row for row in body.get("runners") or [] if isinstance(row, dict)]
+        totals = body.get("totals")
+        # The headline first, like the test history's summary row: the cut
+        # keeps the totals when the fleet is bigger than a page.
+        every = ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + runners
+        total = len(every)
+        rows, cut = _capped(every, "runner rows", "the totals row, then the runners by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet runners document holds no runners"
+    return Answer(
+        question="GitHub self-hosted runner status",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/runners",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-status/ci-fleet-e28094-runner-status",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _runner_health(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/hosts", "hosts")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        hosts = [row for row in body.get("hosts") or [] if isinstance(row, dict)]
+        total = len(hosts)
+        rows, cut = _capped(hosts, "host rows", "the hosts by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet hosts document holds no hosts"
+    return Answer(
+        question="Runner host health",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/hosts",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-health/ci-fleet-e28094-runner-health",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _ci_queue(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/queue", "queue")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        rate_limit = body.get("rate_limit") if isinstance(body.get("rate_limit"), dict) else {}
+        runners = body.get("runners") if isinstance(body.get("runners"), dict) else {}
+        queued_by_repo = body.get("queued_by_repo") if isinstance(body.get("queued_by_repo"), dict) else {}
+        in_progress_by_repo = (body.get("in_progress_by_repo")
+                               if isinstance(body.get("in_progress_by_repo"), dict) else {})
+        headline = {
+            "queued_org": body.get("queued_org"),
+            "in_progress_org": body.get("in_progress_org"),
+            "actions_api_remaining": rate_limit.get("actions_api_remaining"),
+            "runner_api_remaining": rate_limit.get("runner_api_remaining"),
+            "runners_online": runners.get("online"),
+            "runners_busy": runners.get("busy"),
+        }
+        per_repo = [
+            {"repo": repo, "queued": queued_by_repo.get(repo), "in_progress": in_progress_by_repo.get(repo)}
+            for repo in sorted(set(queued_by_repo) | set(in_progress_by_repo))
+        ]
+        # An all-null headline means the document said why it holds no numbers
+        # (a Prometheus the exporter could not read); six nulls would read as
+        # an empty -- and healthy -- queue.
+        every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo
+        total = len(every)
+        rows, cut = _capped(every, "rows (the queue headline, then one row per repository)",
+                            "the headline, then the repositories by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet queue document holds no numbers"
+    return Answer(
+        question="The CI queue and its capacity",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/queue",
+        grafana_url=f"{config.grafana_url}/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="runner_status",
+        description="The self-hosted runner fleet right now: the online/offline/busy/idle totals, then"
+                    " one row per runner -- its name, os, org labels, online or offline, busy or idle."
+                    " Ask 'is a runner free / are runners down' here; with ci_queue it tells a busy"
+                    " fleet from a stuck queue.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_status,
+    ),
+    Tool(
+        name="runner_health",
+        description="The runner machines right now, one row per host: up state, CPU, memory, load,"
+                    " uptime, the / and /disk1 disks and the systemd services the CI depends on"
+                    " (runner agents, the libvirt daemon, haproxy, podman), keyed by their full unit"
+                    " names. Ask 'is a runner host sick' when runs fail on one machine or everything"
+                    " on one host stalls at once.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_health,
+    ),
+    Tool(
+        name="ci_queue",
+        description="The workflow queue and its capacity right now: queued and in-progress runs"
+                    " org-wide and per repository, both GitHub API rate limits, and how many runners"
+                    " are online and busy. Ask 'why is nothing running' here: a deep queue with idle"
+                    " runners, a deep queue with everything busy, and a spent rate limit each mean"
+                    " something different.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_ci_queue,
+    ),
+])
+
 TOOL_BY_NAME = {tool.name: tool for tool in TOOLS}
 
 

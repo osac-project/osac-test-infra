@@ -462,6 +462,26 @@ schedule. Cached artifact ZIPs and extracted captures older than 14 days are
 pruned after each run: the data already lives in the backend, and the sync
 window is 24 hours, so nothing a sync still matches is ever deleted.
 
+## The MCP's fleet tools
+
+Three tools answer the fleet questions an investigation needs first, and
+they take no arguments: each is one instant snapshot. `runner_status`
+returns the online/offline/busy/idle totals followed by one row per
+self-hosted runner; `runner_health` returns one row per machine the central
+Prometheus scrapes with node-exporter (up state, CPU, memory, load, uptime,
+the `/` and `/disk1` disks, and the systemd services the CI depends on,
+keyed by their full unit names); `ci_queue` returns the queued and
+in-progress runs org-wide and per repository, both GitHub API rate limits,
+and the runner online/busy totals. The exporter serves them from
+`/api/fleet/runners`, `/api/fleet/hosts` and `/api/fleet/queue`, reading
+the central Prometheus (`CI_OBSERVE_PROMETHEUS_URL`, default
+`http://127.0.0.1:9091`) with pinned instant queries cached for thirty
+seconds. None of this data is in the ci-observe stores — fleet health
+belongs to the CI Fleet folder, and the tools' Grafana URLs open the CI
+Fleet dashboards. A Prometheus the exporter cannot read is a 200 whose
+notes name every query that failed; the tools answer "not answerable" with
+that reason, and a field the query did not answer is null, never zero.
+
 ## Acceptance checkpoints
 
 | Checkpoint | Required evidence |

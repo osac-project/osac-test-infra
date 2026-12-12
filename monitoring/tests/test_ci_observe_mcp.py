@@ -188,12 +188,17 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
         "suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_signatures",
         "time_to_result", "slowest_tests", "time_phases", "waits", "test_history", "run_failed_tests",
         "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
+        "runner_status", "runner_health", "ci_queue",
     }
     # Every population dimension is required with no default: the agent
     # must ask which suite, trigger, repository and window it means.
     assert tools["suite_health"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
     assert tools["suite_health"]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES)
     assert tools["suite_health"]["inputSchema"]["properties"]["trigger"]["enum"] == list(mcp.TRIGGERS)
+    # The fleet tools ask a snapshot question: no argument to forget means
+    # none is required.
+    for name in ("runner_status", "runner_health", "ci_queue"):
+        assert tools[name]["inputSchema"] == {"type": "object", "properties": {}, "required": []}, name
 
 def test_the_suite_vocabulary_covers_the_integration_suites(config):
     """The four Tests-workflow integration suites are askable, and so are
@@ -388,6 +393,25 @@ def pr_row(number, merged_days_ago=None, opened_days_ago=40, closed_days_ago=Non
             "closed_at": moment(closed_days_ago) if closed_days_ago is not None else None}
 
 
+def test_the_pull_requests_rows_carry_how_each_merged(config, web):
+    """merged_via and merged_by survive the keep-list crop, with the kept
+    fields' not-None discipline: what the store measured arrives."""
+    rows = [{**pr_row(2, merged_days_ago=1), "merged_via": "queue", "merged_by": "osac-ci"},
+            {**pr_row(3, merged_days_ago=3), "merged_via": "person", "merged_by": "human5"},
+            {**pr_row(4, merged_days_ago=5), "queue_attempt_count": 9, "ejected_attempt_count": 9}]
+    web.add(f"http://exporter/api/ci-observe/prs?days=7&repo=osac", {"prs": rows, "about": [{}], "notes": []})
+    answer = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "merged"})
+    by_number = {row["number"]: row for row in answer["rows"]}
+    assert by_number[2]["merged_via"] == "queue"
+    assert by_number[2]["merged_by"] == "osac-ci"
+    assert by_number[3]["merged_via"] == "person"
+    assert by_number[3]["merged_by"] == "human5"
+    # A row the store has not measured yet keeps the field out entirely,
+    # rather than answering None.
+    assert "merged_via" not in by_number[4]
+    assert "merged_by" not in by_number[4]
+
+
 def test_the_pull_requests_of_a_past_window_are_its_own(config, web, monkeypatch):
     # Window: the 7 days ending 10 days ago. #1 merged after it, #2 and #3 inside, #4 before it,
     # #5 was closed inside it (the index windows a closed one by its close).
@@ -536,10 +560,11 @@ def test_the_pull_request_numbers_include_the_real_document_kpis(config, web):
     assert "lead_median_s" in answer["rows"][0]
 
 
-def test_the_incident_note_reaches_the_failure_answers(config, web):
-    """The exporter writes the one-line incident context into the health and
-    failure documents; the tools carry the documents' notes, so the answers
-    a window-overlap question lands on say what the numbers are."""
+def test_a_note_written_by_the_exporter_reaches_the_failure_answers(config, web):
+    """The exporter can write a one-line context note into any document --
+    at the time of writing, the health and failure documents say when the
+    window was checked against GitHub last; the tools carry the documents'
+    notes, so the notes answer a window question."""
     line = ("this window overlaps incident INC-2026-11-install: Install failures from defective snapshots"
             " (identified, confirmed) — Install failures doubled weekly from Nov 5.")
     web.add("http://exporter/api/ci-observe/failures?days=7&suite=vmaas&trigger=pr&repo=osac", {
@@ -556,6 +581,133 @@ def test_the_incident_note_reaches_the_failure_answers(config, web):
     assert line in signatures["notes"]
     health = tool_call(config, "suite_health", population)
     assert line in health["notes"]
+
+
+# -- the fleet tools -----------------------------------------------------------------
+
+
+def test_runner_status_answers_rows_urls_and_the_about_row(config, web):
+    web.add("http://exporter/api/fleet/runners", {
+        "runners": [{"name": "osac-1-runner-02", "os": "Linux", "labels": "osac-1,osac-ci",
+                     "status": "online", "busy": True}],
+        "totals": {"online": 3, "offline": 1, "busy": 2, "idle": 2},
+        "about": [{"population": "every self-hosted GitHub runner"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "runner_status", {})
+    # The totals row first (the headline survives the cut), then the runners.
+    assert answer["rows"] == [
+        {"totals": True, "online": 3, "offline": 1, "busy": 2, "idle": 2},
+        {"name": "osac-1-runner-02", "os": "Linux", "labels": "osac-1,osac-ci",
+         "status": "online", "busy": True},
+    ]
+    assert answer["api_url"] == "http://exporter/api/fleet/runners"
+    assert answer["grafana_url"] == "https://grafana/d/osac-runner-status/ci-fleet-e28094-runner-status"
+    assert answer["about"] == {"population": "every self-hosted GitHub runner"}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 2
+
+
+def test_runner_status_caps_a_large_fleet_and_keeps_the_headline(config, web):
+    web.add("http://exporter/api/fleet/runners", {
+        "runners": [{"name": f"osac-{i}-runner-01", "os": "Linux", "labels": "osac-ci",
+                     "status": "online", "busy": False} for i in range(172)],
+        "totals": {"online": 172, "offline": 0, "busy": 0, "idle": 172},
+        "about": [{}], "notes": [],
+    })
+    answer = tool_call(config, "runner_status", {})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0] == {"totals": True, "online": 172, "offline": 0, "busy": 0, "idle": 172}
+    assert answer["rows_total"] == 173
+    assert any("showing 20 of 173 runner rows" in note for note in answer["notes"])
+
+
+def test_runner_health_answers_host_rows_and_urls(config, web):
+    web.add("http://exporter/api/fleet/hosts", {
+        "hosts": [{"host": "osac-5", "role": "agent", "up": True, "cpu_busy_pct": 91.2,
+                   "mem_used_pct": 88.0, "load1": 14.42, "uptime_s": 3600,
+                   "disks": [{"mountpoint": "/", "used_pct": 95.5, "free_gb": 4.1}],
+                   "services": {"actions.runner.osac-project.osac-5-runner-01.service": False}}],
+        "about": [{"population": "every machine"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "runner_health", {})
+    assert answer["rows"] == [{"host": "osac-5", "role": "agent", "up": True, "cpu_busy_pct": 91.2,
+                              "mem_used_pct": 88.0, "load1": 14.42, "uptime_s": 3600,
+                              "disks": [{"mountpoint": "/", "used_pct": 95.5, "free_gb": 4.1}],
+                              "services": {"actions.runner.osac-project.osac-5-runner-01.service": False}}]
+    assert answer["api_url"] == "http://exporter/api/fleet/hosts"
+    assert answer["grafana_url"] == "https://grafana/d/osac-runner-health/ci-fleet-e28094-runner-health"
+    assert answer["about"] == {"population": "every machine"}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 1
+
+
+def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
+    web.add("http://exporter/api/fleet/queue", {
+        "queued_org": 2, "in_progress_org": 5,
+        "queued_by_repo": {"osac": 2, "osac-test-infra": 0},
+        "in_progress_by_repo": {"osac": 4, "osac-test-infra": 1},
+        "rate_limit": {"actions_api_remaining": 14714, "runner_api_remaining": 14794},
+        "runners": {"online": 3, "busy": 2},
+        "about": [{"population": "the workflow queue"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "ci_queue", {})
+    assert answer["rows"] == [
+        {"queued_org": 2, "in_progress_org": 5, "actions_api_remaining": 14714,
+         "runner_api_remaining": 14794, "runners_online": 3, "runners_busy": 2},
+        {"repo": "osac", "queued": 2, "in_progress": 4},
+        {"repo": "osac-test-infra", "queued": 0, "in_progress": 1},
+    ]
+    assert answer["api_url"] == "http://exporter/api/fleet/queue"
+    # The workflow-metrics dashboard: its panels show the queue depth, the
+    # per-repository queues and the API rate limits the document carries.
+    assert answer["grafana_url"] == "https://grafana/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics"
+    assert answer["about"] == {"population": "the workflow queue"}
+    assert answer["not_answerable"] == ""
+
+
+def test_a_prometheus_the_exporter_cannot_read_is_not_answerable(config, web):
+    """The exporter answers 200 with empty rows and the reason in its notes;
+    the fleet tools turn that into the answer's reason, never into an empty
+    success. The queue document's nulls must not read as an empty -- and
+    healthy -- queue."""
+    for path, document in (
+        ("/api/fleet/runners", {"runners": [], "totals": None,
+                                "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                          "the request failed: connection refused"],
+                                "about": [{}]}),
+        ("/api/fleet/hosts", {"hosts": [],
+                              "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                        "the request failed: connection refused"],
+                              "about": [{}]}),
+        ("/api/fleet/queue", {"queued_org": None, "in_progress_org": None,
+                              "queued_by_repo": {}, "in_progress_by_repo": {},
+                              "rate_limit": {"actions_api_remaining": None,
+                                             "runner_api_remaining": None},
+                              "runners": {"online": None, "busy": None},
+                              "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                        "the request failed: connection refused"],
+                              "about": [{}]}),
+    ):
+        web.add(f"http://exporter{path}", document)
+    runners = tool_call(config, "runner_status", {})
+    assert runners["rows"] == []
+    assert "Prometheus could not be read at http://127.0.0.1:9091" in runners["not_answerable"]
+    hosts = tool_call(config, "runner_health", {})
+    assert hosts["rows"] == []
+    assert "Prometheus could not be read" in hosts["not_answerable"]
+    queue = tool_call(config, "ci_queue", {})
+    assert queue["rows"] == []
+    assert "Prometheus could not be read" in queue["not_answerable"]
+
+
+def test_a_fleet_endpoint_503_is_not_answerable(config, web):
+    web.add("http://exporter/api/fleet/hosts", {"message": "down"}, status=503)
+    answer = tool_call(config, "runner_health", {})
+    assert answer["rows"] == []
+    assert "HTTP 503" in answer["not_answerable"]
 
 
 # -- the HTTP server and the OAuth gate ----------------------------------------------

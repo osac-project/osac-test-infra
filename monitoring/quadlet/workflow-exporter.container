@@ -46,6 +46,10 @@ Environment=CI_OBSERVE_TEMPO_URL=http://127.0.0.1:3210
 # host's loopback, reachable because of Network=host.
 Environment=CI_OBSERVE_METRICS_URL=http://127.0.0.1:9092
 Environment=CI_OBSERVE_LOKI_URL=http://127.0.0.1:3100
+# The central Prometheus (9091) the /api/fleet/* endpoints read: the
+# org-runner exporter, node_exporter and the textfile collector publish
+# the fleet metrics there, on the host's loopback like the two above.
+Environment=CI_OBSERVE_PROMETHEUS_URL=http://127.0.0.1:9091
 Environment=CAPTURE_POLL_INTERVAL=60
 # Only the two active repos -- osac-aap, osac-operator, fulfillment-service,
 # osac-installer, and bare-metal-fulfillment-operator are archived and no

@@ -171,6 +171,20 @@ GAP_CHECK_VERIFIES_PER_PASS = int(os.getenv("GAP_CHECK_VERIFIES_PER_PASS", "4"))
 # with two repos and 29 days, each day is swept about once a day.
 GAP_CHECK_ATTEMPT_SWEEPS_PER_PASS = int(os.getenv("GAP_CHECK_ATTEMPT_SWEEPS_PER_PASS", "3"))
 
+# The central Prometheus the CI Fleet dashboards read (the org-runner
+# exporter, node_exporter and the textfile collector publish the fleet
+# metrics there). Distinct from CI_OBSERVE_METRICS_URL, which is the
+# ci-observe LGTM bundle's own Prometheus and holds capture telemetry, not
+# fleet metrics. The /api/fleet/* endpoints run pinned instant queries
+# here; the exporter container shares the host's loopback (Network=host),
+# so the default reaches it.
+FLEET_PROMETHEUS_URL = os.getenv("CI_OBSERVE_PROMETHEUS_URL", "http://127.0.0.1:9091")
+# A fleet snapshot is one read, no matter how many dashboards and MCP
+# questions ask for it inside this window (three fleet endpoints share
+# their runner queries through the same cache).
+FLEET_CACHE_SECONDS = float(os.getenv("FLEET_CACHE_SECONDS", "30"))
+FLEET_HTTP_TIMEOUT_SECONDS = 10
+
 # ---------------------------------------------------------------------------
 # Prometheus metrics
 # ---------------------------------------------------------------------------
@@ -1650,6 +1664,12 @@ class WorkflowExporter:
         # failure and test pages (ci_observe_insights.py): read-only over
         # this DB and trends.db, cached per parameter set.
         self._insights = CIObserveInsights(DB_FILE, os.path.join(CACHE_DIR, "trends.db"))
+        # The fleet endpoints' instant-query results (see the fleet block
+        # below): {query text: (read at, result list)}. A read that failed
+        # is not cached -- the next request retries; the HTTP handler is
+        # threaded, so every read and write holds the lock.
+        self._fleet_cache = {}
+        self._fleet_cache_lock = threading.Lock()
         self._init_db()
 
     # -- SQLite persistence ---------------------------------------------------
@@ -6526,6 +6546,394 @@ class WorkflowExporter:
 
     # --- ci-observe insights (end) ------------------------------------------
 
+    # --- fleet (begin): single additive block --------------------------------
+    #
+    # GET /api/fleet/runners, /api/fleet/hosts and /api/fleet/queue answer
+    # the fleet questions a CI investigation asks first -- are the runners
+    # up, are the machines healthy, is the queue moving -- from the central
+    # Prometheus (FLEET_PROMETHEUS_URL), the same store the CI Fleet
+    # dashboards already query. None of this data is in this exporter's DB
+    # or its own metrics: the org-runner exporter, node_exporter and the
+    # textfile collector publish it, Prometheus scrapes it, and these
+    # endpoints post-process it. The queries are pinned instant queries as
+    # dumb as the dashboards' own; every join happens here in Python.
+    #
+    # Always 200 with the full document shape: a Prometheus that cannot be
+    # read degrades the way a down Tempo degrades the capture route (see
+    # CIObserveCaptureView._build_document's error states) -- empty rows,
+    # null numbers and notes naming every query that failed -- because a
+    # fleet question must read "cannot answer, and why", never as an empty
+    # success and never as a 500 that hides the reason. A field a query did
+    # not answer is null, never zero.
+
+    FLEET_RUNNERS_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("status", "github_runner_org_status"),
+        ("busy", "github_runner_org_busy"),
+    )
+
+    # The hosts document's pinned queries. The CPU expression is the runner
+    # health dashboard's own; the filesystem filter is the one its Disk
+    # panels use (/ and /disk1, tmpfs excluded).
+    FLEET_HOSTS_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("up", 'up{job=~"node-exporter.*"}'),
+        ("cpu", '(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100'),
+        ("mem_available", "node_memory_MemAvailable_bytes"),
+        ("mem_total", "node_memory_MemTotal_bytes"),
+        ("load1", "node_load1"),
+        ("boot", "node_boot_time_seconds"),
+        ("fs_avail", 'node_filesystem_avail_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}'),
+        ("fs_size", 'node_filesystem_size_bytes{mountpoint=~"/|/disk1",fstype!="tmpfs"}'),
+        ("services", "osac_service_active"),
+    )
+
+    FLEET_QUEUE_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("queued_org", "github_actions_queued_runs_org"),
+        ("in_progress_org", "github_actions_in_progress_runs_org"),
+        ("queued", "github_actions_queued_runs"),
+        ("in_progress", "github_actions_in_progress_runs"),
+        ("actions_rate", "github_actions_api_rate_limit_remaining"),
+        ("runner_rate", "github_runner_api_remain_rate_limit"),
+        ("status", "github_runner_org_status"),
+        ("busy", "github_runner_org_busy"),
+    )
+
+    def _fleet_query(self, query):
+        """One instant query's result list, or the cache's copy while it is
+        fresher than FLEET_CACHE_SECONDS.
+
+        Raises ValueError with the reason for every way the read can fail
+        (connection refused, a non-200 answer, an answer that is not a
+        successful query result) -- the same checks CaptureRegistry._get_json
+        makes -- so the fleet documents can name the failure instead of
+        crashing the handler thread. A failure is not cached."""
+        now = time.time()
+        with self._fleet_cache_lock:
+            cached = self._fleet_cache.get(query)
+            if cached and now - cached[0] < FLEET_CACHE_SECONDS:
+                return cached[1]
+        try:
+            response = requests.get(
+                f"{FLEET_PROMETHEUS_URL}/api/v1/query?" + urllib.parse.urlencode({"query": query}),
+                timeout=FLEET_HTTP_TIMEOUT_SECONDS,
+            )
+        except requests.exceptions.RequestException as error:
+            raise ValueError(f"the request failed: {error}") from error
+        if not response.ok:
+            raise ValueError(f"HTTP {response.status_code}: {(response.text or '')[:200]}")
+        try:
+            document = response.json()
+        except ValueError as error:
+            raise ValueError("the answer is not JSON") from error
+        data = document.get("data") if isinstance(document, dict) else None
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(document, dict) or document.get("status") != "success" or not isinstance(result, list):
+            raise ValueError("the answer is not a successful query result")
+        with self._fleet_cache_lock:
+            self._fleet_cache[query] = (now, result)
+        return result
+
+    def _fleet_queries(self, queries):
+        """({name: result list}, [error strings]) for a pinned query set. One
+        query failing does not stop the others, and every failure is named
+        with its query; the documents degrade on any error rather than mix
+        numbers read seconds apart with numbers not read at all."""
+        results, errors = {}, []
+        for name, query in queries:
+            try:
+                results[name] = self._fleet_query(query)
+            except ValueError as error:
+                results[name] = None
+                errors.append(f"{name} ({query}): {error}")
+        return results, errors
+
+    def _fleet_error_notes(self, errors):
+        """One note per failed query, naming the store that was not read."""
+        return [f"Prometheus could not be read at {FLEET_PROMETHEUS_URL}: {error}" for error in errors]
+
+    @staticmethod
+    def _fleet_labels(item):
+        """The sample's label dict, or {} for a malformed item."""
+        labels = item.get("metric") if isinstance(item, dict) else None
+        return labels if isinstance(labels, dict) else {}
+
+    @staticmethod
+    def _fleet_value(item):
+        """The sample's numeric value, or None when it carries none."""
+        value = item.get("value") if isinstance(item, dict) else None
+        if isinstance(value, list) and len(value) > 1:
+            try:
+                return float(value[1])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _fleet_scalar(self, series):
+        """The first sample's value of a single-series query (the org-wide
+        gauges), or None when the query answered no series -- a missing
+        gauge is missing, not zero."""
+        for item in series or []:
+            value = self._fleet_value(item)
+            if value is not None:
+                return value
+        return None
+
+    @staticmethod
+    def _fleet_int(value):
+        """A gauge Prometheus stores whole (counts, rate limits), or None
+        when the query answered nothing."""
+        return int(value) if value is not None else None
+
+    def _fleet_about(self, population, notes, now):
+        """The one row an answer's about panel reads (the insights
+        documents' about row, with the fleet's own source): what is
+        counted, that it is one instant snapshot, and what is missing."""
+        return {
+            "population": population,
+            "window": f"an instant snapshot at {now.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            "missing": "; ".join(notes) or "Nothing is missing.",
+            "source": f"the monitoring Prometheus at {FLEET_PROMETHEUS_URL}",
+            "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    # -- fleet runners ------------------------------------------------------
+
+    def _fleet_runner_rows(self, status_series, busy_series):
+        """([rows sorted by name], totals, [notes]) from the two runner
+        metrics. The live shapes: github_runner_org_status is one series per
+        (name, status) and github_runner_org_busy one per (name, busy,
+        status); value 1 holds the fact, and the labels (id, labels, name,
+        os, status) ride along, including the scrape's instance/job labels.
+
+        A runner the status series do not name -- the org-runner exporter
+        hiccuped between its two gauge updates -- keeps its row: the busy
+        series still prove it exists, a busy series' own status label is
+        the status left, and the notes say which rows that happened to. A
+        runner no series value answers for reads "unknown", also noted. A
+        runner with no busy series reads as idle -- the same default the
+        dashboards' PromQL applies (`... or ... * 0`)."""
+        rows = {}
+        named = set()
+        for item in status_series or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("name") or "")
+            if not name:
+                continue
+            row = rows.setdefault(
+                name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
+            for column in ("os", "labels"):
+                if labels.get(column):
+                    row[column] = str(labels[column])
+            if self._fleet_value(item) == 1:
+                row["status"] = str(labels.get("status") or "")
+                named.add(name)
+        for item in busy_series or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("name") or "")
+            if not name:
+                continue
+            row = rows.setdefault(
+                name, {"name": name, "os": "", "labels": "", "status": "", "busy": False})
+            for column in ("os", "labels"):
+                if labels.get(column):
+                    row[column] = str(labels[column])
+            if labels.get("busy") == "true" and self._fleet_value(item) == 1:
+                row["busy"] = True
+            if self._fleet_value(item) == 1 and not row["status"] and labels.get("status"):
+                row["status"] = str(labels["status"])
+        notes = []
+        for name in sorted(rows):
+            row = rows[name]
+            if name not in named and row["status"]:
+                notes.append(
+                    f"runner {name} is missing from github_runner_org_status; "
+                    "its status comes from github_runner_org_busy")
+            if not row["status"]:
+                row["status"] = "unknown"
+                notes.append(f"no series of runner {name} says a status; it reads as unknown")
+        ordered = [rows[name] for name in sorted(rows)]
+        totals = {
+            "online": sum(1 for row in ordered if row["status"] == "online"),
+            "offline": sum(1 for row in ordered if row["status"] == "offline"),
+            "busy": sum(1 for row in ordered if row["busy"]),
+            "idle": sum(1 for row in ordered if not row["busy"]),
+        }
+        return ordered, totals, notes
+
+    def get_fleet_runners_json(self):
+        """The /api/fleet/runners document: one row per self-hosted runner
+        (name, os, org labels string, online/offline status, busy) sorted by
+        name, plus the online/offline/busy/idle totals."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_RUNNERS_QUERIES)
+        runners, totals, notes = [], None, []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            runners, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+        return {
+            "runners": runners,
+            "totals": totals,
+            "about": [self._fleet_about(
+                "every self-hosted GitHub runner the org-runner exporter reports "
+                "(github_runner_org_status and github_runner_org_busy)",
+                notes, now)],
+            "notes": notes,
+        }
+
+    # -- fleet hosts --------------------------------------------------------
+
+    def _fleet_host_rows(self, results):
+        """One row per node-exporter instance, its metrics joined here in
+        Python. up{job=~"node-exporter.*"} names the fleet (the instance
+        label is the friendly host name); every other query fills a field of
+        that row, and a metric the query did not answer for a host stays
+        null -- a host with no metrics reads as missing, not as zero. Disks
+        are the / and /disk1 mounts the runner health dashboard watches;
+        services are every osac_service_active series of the instance,
+        keyed by the full systemd unit name."""
+        hosts = {}
+        for item in results["up"] or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("instance") or "")
+            if not name:
+                continue
+            hosts[name] = {
+                "host": name,
+                "role": str(labels.get("role") or ""),
+                "up": self._fleet_value(item) == 1,
+                "cpu_busy_pct": None,
+                "mem_used_pct": None,
+                "load1": None,
+                "uptime_s": None,
+                "disks": [],
+                "services": {},
+            }
+
+        def by_instance(series):
+            values = {}
+            for item in series or []:
+                name = str(self._fleet_labels(item).get("instance") or "")
+                if name:
+                    values[name] = self._fleet_value(item)
+            return values
+
+        cpu = by_instance(results["cpu"])
+        available = by_instance(results["mem_available"])
+        total = by_instance(results["mem_total"])
+        load1 = by_instance(results["load1"])
+        boot = by_instance(results["boot"])
+
+        filesystems = {}
+        for key in ("fs_avail", "fs_size"):
+            for item in results[key] or []:
+                labels = self._fleet_labels(item)
+                name = str(labels.get("instance") or "")
+                mountpoint = str(labels.get("mountpoint") or "")
+                if name and mountpoint:
+                    filesystems.setdefault((name, mountpoint), {})[key] = self._fleet_value(item)
+        services = {}
+        for item in results["services"] or []:
+            labels = self._fleet_labels(item)
+            name = str(labels.get("instance") or "")
+            unit = str(labels.get("unit") or "")
+            if name and unit:
+                services.setdefault(name, {})[unit] = self._fleet_value(item) == 1
+
+        now = time.time()
+        for name, row in hosts.items():
+            if cpu.get(name) is not None:
+                row["cpu_busy_pct"] = round(cpu[name], 1)
+            if (available.get(name) is not None and total.get(name) is not None and total[name] > 0):
+                row["mem_used_pct"] = round((1 - available[name] / total[name]) * 100, 1)
+            if load1.get(name) is not None:
+                row["load1"] = round(load1[name], 2)
+            if boot.get(name) is not None and boot[name] > 0:
+                row["uptime_s"] = max(0, int(now - boot[name]))
+            for _, mountpoint in sorted(pair for pair in filesystems if pair[0] == name):
+                entry = filesystems[(name, mountpoint)]
+                avail, size = entry.get("fs_avail"), entry.get("fs_size")
+                row["disks"].append({
+                    "mountpoint": mountpoint,
+                    "used_pct": round((1 - avail / size) * 100, 1)
+                    if avail is not None and size else None,
+                    "free_gb": round(avail / (1 << 30), 1) if avail is not None else None,
+                })
+            row["services"] = dict(sorted(services.get(name, {}).items()))
+        return [hosts[name] for name in sorted(hosts)]
+
+    def get_fleet_hosts_json(self):
+        """The /api/fleet/hosts document: one row per machine the central
+        Prometheus scrapes with node-exporter -- up state, CPU, memory,
+        load, uptime, the / and /disk1 disks and the systemd services the CI
+        depends on -- sorted by host name."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_HOSTS_QUERIES)
+        notes = []
+        hosts = []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            hosts = self._fleet_host_rows(results)
+        return {
+            "hosts": hosts,
+            "about": [self._fleet_about(
+                "every machine the central Prometheus scrapes with node-exporter "
+                "(the friendly instance label is the host name)",
+                notes, now)],
+            "notes": notes,
+        }
+
+    # -- fleet queue --------------------------------------------------------
+
+    def _fleet_by_repo(self, series):
+        """{repo: count} of a per-repo gauge, sorted by repository name."""
+        counts = {}
+        for item in series or []:
+            labels = self._fleet_labels(item)
+            repo = str(labels.get("repo") or "")
+            value = self._fleet_value(item)
+            if repo and value is not None:
+                counts[repo] = self._fleet_int(value)
+        return dict(sorted(counts.items()))
+
+    def get_fleet_queue_json(self):
+        """The /api/fleet/queue document: the workflow queue's depth
+        org-wide and per repository, both GitHub API rate limits, and the
+        runner totals -- the same runner fetch /api/fleet/runners makes,
+        through the same helper and cache."""
+        now = datetime.now(timezone.utc)
+        results, errors = self._fleet_queries(self.FLEET_QUEUE_QUERIES)
+        document = {
+            "queued_org": None,
+            "in_progress_org": None,
+            "queued_by_repo": {},
+            "in_progress_by_repo": {},
+            "rate_limit": {"actions_api_remaining": None, "runner_api_remaining": None},
+            "runners": {"online": None, "busy": None},
+        }
+        notes = []
+        if errors:
+            notes = self._fleet_error_notes(errors)
+        else:
+            document["queued_org"] = self._fleet_int(self._fleet_scalar(results["queued_org"]))
+            document["in_progress_org"] = self._fleet_int(self._fleet_scalar(results["in_progress_org"]))
+            document["queued_by_repo"] = self._fleet_by_repo(results["queued"])
+            document["in_progress_by_repo"] = self._fleet_by_repo(results["in_progress"])
+            document["rate_limit"]["actions_api_remaining"] = self._fleet_int(
+                self._fleet_scalar(results["actions_rate"]))
+            document["rate_limit"]["runner_api_remaining"] = self._fleet_int(
+                self._fleet_scalar(results["runner_rate"]))
+            _, totals, notes = self._fleet_runner_rows(results["status"], results["busy"])
+            document["runners"] = {"online": totals["online"], "busy": totals["busy"]}
+        document["about"] = [self._fleet_about(
+            "the workflow queue org-wide and per repository, the GitHub API rate "
+            "limits and the runner fleet's online/busy totals",
+            notes, now)]
+        document["notes"] = notes
+        return document
+
+    # --- fleet (end) ---------------------------------------------------------
+
 
 # ---------------------------------------------------------------------------
 # Custom HTTP handler: /metrics + /api/jobs
@@ -6971,6 +7379,41 @@ class ExporterHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload.encode())
         # --- ci-observe pull requests: end ---------------------------------
+        # --- fleet (begin): single additive block ---------------------------
+        # GET /api/fleet/runners | /api/fleet/hosts | /api/fleet/queue
+        # The CI Fleet questions (runners, machines, queue), read from the
+        # central Prometheus -- the same queries the CI Fleet dashboards
+        # make. Always 200 with the full shape: a Prometheus that cannot be
+        # read degrades the way a down Tempo degrades the capture route --
+        # empty rows, null numbers, the reason in the notes -- never a bare
+        # 500. See the fleet block in WorkflowExporter.
+        elif parsed.path == "/api/fleet/runners":
+            data = self.exporter.get_fleet_runners_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        elif parsed.path == "/api/fleet/hosts":
+            data = self.exporter.get_fleet_hosts_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        elif parsed.path == "/api/fleet/queue":
+            data = self.exporter.get_fleet_queue_json()
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+        # --- fleet (end) ------------------------------------------------------
         else:
             self.send_response(404)
             self.end_headers()
