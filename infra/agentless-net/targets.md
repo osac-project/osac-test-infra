@@ -1,7 +1,8 @@
 # Agentless-net targets
 
-`INFRA=agentless-net`. The backend has a standalone CaaS flow with its own
-workflow; it is not yet wired to the root orchestration targets.
+`INFRA=agentless-net`. The backend has its own workflow and is not yet wired
+to the root orchestration targets. It supports two deployment shapes,
+`DEPLOY_SUITE=caas` (the CaaS flow) and `DEPLOY_SUITE=bmaas` (this suite).
 
 Runs:
 
@@ -12,8 +13,28 @@ Runs:
   `.github/e2e-policy.yml`: it appears in the pull-request checkbox comment but
   is not selected automatically and does not join the required `E2E` total.
 
-What the suite runs today: it provisions an ephemeral EC2 runner, stages the
-lab secrets on it, checks that the runner and the secrets are usable, and tears
-the runner down. It does not deploy SNO, OSAC or the containerlab fabric, and
-does not create a BMI; those steps are added on top, and this file grows with
-them.
+What the suite runs today, with `DEPLOY_SUITE=bmaas`: it provisions an
+ephemeral EC2 runner, stages the lab secrets on it, and deploys the lab in this
+order -- `setup-infra`, `deploy-ocp` (SNO from the cached snapshot),
+`build-osac-images` (the four OSAC components built at this commit and loaded
+onto the node), `deploy-osac` (the `bmaas-ci` profile plus
+`values-bmaas-overlay.yaml`, so OSAC and the bare-metal fulfillment operator
+run), `deploy-fabric` (the containerlab topology, the host bridges and the
+net-node DHCP supervisor) -- then it confirms OSAC, the `bmf` deployment and
+all four fabric containers are up, and tears the runner down. Each stage is its
+own step with its own time limit, and its output is kept, so a failed run shows
+which stage stopped it and why.
+
+The lab it leaves behind is one bare-metal host:
+
+    One bare-metal host
+    +-- SNO management cluster
+    |   +-- OSAC + osac-operator + AAP + BMaaS components
+    +-- Containerlab fabric
+        +-- Cumulus leaf-1
+        +-- Cumulus leaf-2
+        +-- Linux net-node
+        +-- upstream-router
+
+It creates no virtual BMH and no BMI yet. Those steps are added on top, and
+this file grows with them.

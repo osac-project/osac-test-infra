@@ -4,17 +4,43 @@ EXTRA_VARS ?=
 ENV_INFRA := .env.infra
 SCRIPTS := scripts
 
+# DEPLOY_SUITE selects the scenario. The profile is derived from it.
+# caas (default) keeps the existing CaaS flow. bmaas installs the bmaas-ci profile.
+# The root Makefile also forwards KUBECONFIG, OSAC_VM_KUBECONFIG, OSAC_PULL_SECRET_PATH,
+# and EXTRA_VARS. This backend records KUBECONFIG and does not consume EXTRA_VARS.
+DEPLOY_SUITE ?= caas
+ifeq ($(origin OSAC_PROFILE),command line)
+$(error OSAC_PROFILE is derived from DEPLOY_SUITE; choose the deployment scenario with DEPLOY_SUITE)
+endif
+OSAC_PROFILE = $(if $(filter bmaas,$(DEPLOY_SUITE)),bmaas-ci,caas-ci)
+
 MGMT_CLONE_NAME ?= agentless-lab-mgmt
 OSAC_NAMESPACE ?= osac-e2e-ci
 OSAC_VALUES_FILE ?= values/caas-ci/values.yaml
 OSAC_PULL_SECRET_PATH ?= /root/pull-secret
+# command line and environment are explicit. The ?= default is not, or it
+# would hide the kubeconfig recorded in .mgmt-network. A child make inherits
+# that default through the environment; keep the parent's decision instead of
+# treating the inherited value as a new override.
+ifeq ($(origin OSAC_KUBECONFIG_FROM_CALLER),undefined)
+ifeq ($(origin KUBECONFIG),command line)
+OSAC_KUBECONFIG_FROM_CALLER := yes
+else ifeq ($(origin KUBECONFIG),environment)
+OSAC_KUBECONFIG_FROM_CALLER := yes
+else
+OSAC_KUBECONFIG_FROM_CALLER :=
+endif
+endif
+KUBECONFIG ?= $(HOME)/.kube/$(MGMT_CLONE_NAME).kubeconfig
 
-export MGMT_CLONE_NAME OSAC_NAMESPACE OSAC_VALUES_FILE OSAC_PULL_SECRET_PATH
+export DEPLOY_SUITE OSAC_PROFILE MGMT_CLONE_NAME OSAC_NAMESPACE OSAC_VALUES_FILE OSAC_PULL_SECRET_PATH KUBECONFIG OSAC_KUBECONFIG_FROM_CALLER
 
 # ─── Contract targets ──────────────────────────────────────────────
 #
 # Called individually from the workflow or command line.
-# Order: setup-infra → deploy-ocp → deploy-osac → deploy-fabric → setup-caas → test-e2e
+# This stage installs the BMaaS OSAC profile and fabric. Creating a virtual BMH
+# and a BareMetalInstance is the next part of the split, so this Makefile only
+# exposes the deploy targets used by the workflow here.
 
 setup-infra:
 	@echo "=== Installing prerequisites ==="
@@ -27,10 +53,10 @@ deploy-ocp:
 deploy-osac:
 	@echo "=== Installing OSAC via Helm ==="
 	$(SCRIPTS)/deploy-osac.sh
-	@printf '%s\n' \
-		'KUBECONFIG=$(HOME)/.kube/$(MGMT_CLONE_NAME).kubeconfig' \
-		'OSAC_NAMESPACE=$(OSAC_NAMESPACE)' \
-		'OSAC_PULL_SECRET_PATH=$(OSAC_PULL_SECRET_PATH)' \
+	@kc="$$(cat .effective-kubeconfig)" || { echo "ERROR: cannot read .effective-kubeconfig" >&2; exit 1; }; \
+	test -n "$$kc" || { echo "ERROR: .effective-kubeconfig is empty" >&2; exit 1; }; \
+	printf 'KUBECONFIG=%q\nOSAC_NAMESPACE=%s\nOSAC_VM_KUBECONFIG=%q\nOSAC_PULL_SECRET_PATH=%q\n' \
+		"$$kc" "$(OSAC_NAMESPACE)" "$$kc" "$(OSAC_PULL_SECRET_PATH)" \
 		> $(ENV_INFRA)
 
 deploy-fabric:

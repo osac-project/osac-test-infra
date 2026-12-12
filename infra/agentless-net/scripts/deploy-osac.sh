@@ -1,23 +1,90 @@
 #!/usr/bin/env bash
 #
-# Refresh OSAC on the snapshot cluster with agentless-net values.
-# Clones the osac mono-repo, merges caas-ci base values with the
-# agentless-net overlay, and runs refresh-after-snapshot.py.
+# Install OSAC on the snapshot cluster for the selected AgentlessNet scenario.
+# The CaaS path merges caas-ci values with the CaaS overlay. The BMaaS path
+# installs bmaas-ci with values-bmaas-overlay.yaml. The workflow passes the
+# images it builds at the selected OSAC commit into Helm.
 # Corresponds to setup-lab.sh steps 7-10.
 # Idempotent — safe to re-run.
 #
 set -euo pipefail
 
+info() { echo "==> $*"; }
+
+# A branch flag cannot select a raw commit. Fetch the requested ref and
+# detach at that commit so a SHA, branch, and tag all work. Tags are fetched
+# only for the requested tag, so a conflicting local tag cannot reject a branch.
+checkout_osac_ref() {
+    local dir="$1"
+    local repo="$2"
+    local branch="$3"
+    local requested_sha=""
+    local resolved_sha=""
+    if [[ ! -d "${dir}/.git" ]]; then
+        info "Cloning osac mono-repo (${repo})..."
+        git clone "$repo" "$dir"
+    fi
+    info "Checking out osac ${branch}"
+    git -C "$dir" remote set-url origin "$repo"
+    git -C "$dir" fetch --prune --no-tags origin
+    if [[ "$branch" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        requested_sha="${branch,,}"
+        if ! git -C "$dir" fetch --force --no-tags origin "$requested_sha"; then
+            echo "ERROR: ${repo} cannot fetch commit ${requested_sha}" >&2
+            return 1
+        fi
+        resolved_sha="$(git -C "$dir" rev-parse FETCH_HEAD)"
+        if [[ "$resolved_sha" != "$requested_sha" ]]; then
+            echo "ERROR: ${repo} resolved ${requested_sha} to unexpected commit ${resolved_sha}" >&2
+            return 1
+        fi
+        git -C "$dir" checkout --detach FETCH_HEAD
+    elif git -C "$dir" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+        git -C "$dir" checkout --detach "refs/remotes/origin/${branch}"
+    elif git -C "$dir" ls-remote --exit-code --tags origin "refs/tags/${branch}" >/dev/null; then
+        git -C "$dir" fetch --force origin "refs/tags/${branch}:refs/tags/${branch}"
+        git -C "$dir" checkout --detach "refs/tags/${branch}^{}"
+    elif git -C "$dir" fetch origin "$branch"; then
+        git -C "$dir" checkout --detach FETCH_HEAD
+    else
+        echo "ERROR: ${repo} has no branch, tag, or commit ${branch}" >&2
+        return 1
+    fi
+    installed_revision="$(git -C "$dir" rev-parse HEAD)"
+}
+
+if [[ "${1:-}" == "--checkout-only" ]]; then
+    : "${OSAC_REPO:?}"
+    : "${OSAC_BRANCH:?}"
+    : "${OSAC_DIR:?}"
+    checkout_osac_ref "$OSAC_DIR" "$OSAC_REPO" "$OSAC_BRANCH"
+    printf '%s\n' "$installed_revision"
+    exit 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
-# shellcheck source=/dev/null
-source "${INFRA_DIR}/.mgmt-network"
+# shellcheck source=use-kubeconfig.sh
+source "${SCRIPT_DIR}/use-kubeconfig.sh"
+require_cluster_tool_kubeconfig
+use_kubeconfig "${INFRA_DIR}/.mgmt-network"
+KUBECONFIG="${HOME}/.kube/${MGMT_CLONE_NAME:-agentless-lab-mgmt}.kubeconfig"
+export KUBECONFIG
+# Verify the selected kubeconfig still points at this recorded lab before installing charts or patching secrets.
+require_recorded_cluster
 
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
 OSAC_VALUES_FILE="${OSAC_VALUES_FILE:-values/caas-ci/values.yaml}"
 OSAC_REPO="${OSAC_REPO:-https://github.com/osac-project/osac.git}"
 OSAC_BRANCH="${OSAC_BRANCH:-main}"
+# A blank workflow input is exported as an empty string, which must not override the default.
+if [[ -z "$OSAC_REPO" ]]; then
+    OSAC_REPO="https://github.com/osac-project/osac.git"
+fi
+if [[ -z "$OSAC_BRANCH" ]]; then
+    OSAC_BRANCH="main"
+fi
 OSAC_DIR="/opt/osac"
 INSTALLER_DIR="${OSAC_DIR}/osac-installer"
 VALUES_OVERLAY="${INFRA_DIR}/values-overlay.yaml"
@@ -27,24 +94,18 @@ SSH_PRIVATE_KEY="${SSH_PRIVATE_KEY_PATH:-${HOME}/.ssh/id_rsa}"
 
 export KUBECONFIG
 
-info() { echo "==> $*"; }
-
 # ---------- clone osac mono-repo ----------
-
-if [ -d "$OSAC_DIR" ]; then
-    info "osac mono-repo already cloned at ${OSAC_DIR}"
-    git -C "$OSAC_DIR" fetch origin
-    git -C "$OSAC_DIR" checkout "$OSAC_BRANCH"
-    git -C "$OSAC_DIR" pull --ff-only || true
-else
-    info "Cloning osac mono-repo (${OSAC_REPO} @ ${OSAC_BRANCH})..."
-    git clone --branch "$OSAC_BRANCH" "$OSAC_REPO" "$OSAC_DIR"
-fi
+# Stamp this checkout inside checkout_osac_ref. A later rev-parse could observe a different HEAD.
+checkout_osac_ref "$OSAC_DIR" "$OSAC_REPO" "$OSAC_BRANCH"
 
 # ---------- merge values overlay ----------
+# Profile installs read values/<profile>/instance.yaml. The legacy CaaS file
+# is not part of that layout, so the merge runs only for the CaaS path.
 
 MERGED_VALUES_DIR="${INSTALLER_DIR}/values/agentless-net-ci"
 MERGED_VALUES="${MERGED_VALUES_DIR}/values.yaml"
+
+if [[ "${DEPLOY_SUITE:-}" != "bmaas" ]]; then
 mkdir -p "$MERGED_VALUES_DIR"
 
 info "Merging values overlay with ${OSAC_VALUES_FILE}..."
@@ -77,11 +138,68 @@ print(f'  Merged {sys.argv[1]} + {sys.argv[2]} -> {sys.argv[3]}')
 AAP_LICENSE="${AAP_LICENSE_PATH:-/root/aap-license.zip}"
 cp "$PULL_SECRET" "${MERGED_VALUES_DIR}/pull-secret.json"
 cp "$AAP_LICENSE" "${MERGED_VALUES_DIR}/license.zip"
+fi
 
 # ---------- step 8: install OSAC ----------
 
-if KUBECONFIG="$KUBECONFIG" oc get deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" 2>/dev/null | grep -q "1/1"; then
-    info "OSAC already running — skipping install"
+# Every install is fresh. A stamp must not skip the charts on a reused lab.
+if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
+    overlay_src="${INFRA_DIR}/values-bmaas-overlay.yaml"
+    overlay_dst="${INSTALLER_DIR}/values/bmaas-agentless-overlay.yaml"
+    overlay_sum="$(sha256sum "$overlay_src" | awk '{print $1}')"
+    info "Installing OSAC profile ${OSAC_PROFILE}..."
+    cp "$overlay_src" "$overlay_dst"
+    installed_overlay="$(sha256sum "$overlay_dst" | awk '{print $1}')"
+    if [[ "$installed_overlay" != "$overlay_sum" ]]; then
+        echo "ERROR: values overlay changed while it was copied" >&2
+        exit 1
+    fi
+    extra_helm="-f values/bmaas-agentless-overlay.yaml"
+    add_split_image() {
+        local image="$1" repo_key="$2" tag_key="$3" pull_key="$4"
+        local tag repo
+        [[ -n "$image" ]] || return 0
+        if [[ "$image" == *" "* || "$image" != *:* ]]; then
+            echo "ERROR: refusing image override ${image}" >&2
+            exit 1
+        fi
+        tag="${image##*:}"
+        repo="${image%:*}"
+        extra_helm+=" --set ${repo_key}=${repo} --set-string ${tag_key}=${tag} --set ${pull_key}=IfNotPresent"
+    }
+    add_image() {
+        local image="$1" key="$2"
+        [[ -n "$image" ]] || return 0
+        if [[ "$image" == *" "* ]]; then
+            echo "ERROR: refusing image override ${image}" >&2
+            exit 1
+        fi
+        extra_helm+=" --set-string ${key}=${image}"
+    }
+    add_split_image "${FULFILLMENT_SERVICE_IMAGE:-}" service.images.service.repository service.images.service.tag service.images.service.pullPolicy
+    add_split_image "${OSAC_OPERATOR_IMAGE:-}" operator.image.repository operator.image.tag operator.image.pullPolicy
+    add_split_image "${BMF_OPERATOR_IMAGE:-}" bmf.image.repository bmf.image.tag bmf.image.pullPolicy
+    add_image "${OSAC_AAP_IMAGE:-}" aap.bootstrap.image
+    add_image "${OSAC_AAP_IMAGE:-}" aap.configAsCode.eeImage
+    # Keep the AAP playbook project on the same resolved revision as the images.
+    # Otherwise AAP could check out default-branch playbooks with these images.
+    aap_git_uri="${OSAC_REPO%.git}"
+    extra_helm+=" --set-string aap.configAsCode.projectGitUri=${aap_git_uri}"
+    extra_helm+=" --set-string aap.configAsCode.projectGitBranch=${installed_revision}"
+    # The AAP worker runs on the SNO node, where build-osac-images.sh loaded
+    # this EE locally. Tell AAP to use that copy without trying an unreachable
+    # registry (the other three components use IfNotPresent above).
+    if [[ -n "${OSAC_AAP_IMAGE:-}" ]]; then
+        extra_helm+=" --set-string aap.configAsCode.eeImagePull=missing"
+    fi
+    (cd "$INSTALLER_DIR" && \
+        KUBECONFIG="$KUBECONFIG" \
+        make install \
+            PLATFORM=openshift \
+            PROFILE="$OSAC_PROFILE" \
+            NS="$OSAC_NAMESPACE" \
+            AAP_LICENSE_FILE="${AAP_LICENSE_FILE:-/root/aap-license.zip}" \
+            EXTRA_HELM_ARGS="$extra_helm")
 else
     info "Installing OSAC via Helm (this may take several minutes)..."
     (cd "$INSTALLER_DIR" && \
@@ -120,15 +238,27 @@ KUBECONFIG="$KUBECONFIG" oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESP
     --for=condition=Available --timeout=300s
 KUBECONFIG="$KUBECONFIG" oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
     --for=condition=Available --timeout=300s
+if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
+    mapfile -t BMF_DEPLOYS < <(KUBECONFIG="$KUBECONFIG" oc get deploy -n "$OSAC_NAMESPACE" -o name | grep bmf)
+    if [[ ${#BMF_DEPLOYS[@]} -eq 0 ]]; then
+        echo "ERROR: no bare-metal fulfillment deployment in ${OSAC_NAMESPACE}" >&2
+        exit 1
+    fi
+    KUBECONFIG="$KUBECONFIG" oc wait "${BMF_DEPLOYS[@]}" -n "$OSAC_NAMESPACE" \
+        --for=condition=Available --timeout=300s
+fi
 info "OSAC is running:"
 KUBECONFIG="$KUBECONFIG" oc get pods -n "$OSAC_NAMESPACE" --no-headers | \
     awk '{print $3}' | sort | uniq -c | sort -rn
 
 # ---------- step 10b: patch MetalLB to use fabric subnet ----------
 
-info "Patching MetalLB to use fabric subnet..."
-KUBECONFIG="$KUBECONFIG" oc patch ipaddresspool caas-address-pool -n metallb-system \
-    --type=merge -p '{"spec":{"addresses":["10.0.0.240-10.0.0.250"]}}'
-echo "  Pool: 10.0.0.240-10.0.0.250"
+if [[ "${DEPLOY_SUITE:-}" != "bmaas" ]]; then
+    info "Patching MetalLB to use fabric subnet..."
+    KUBECONFIG="$KUBECONFIG" oc patch ipaddresspool caas-address-pool -n metallb-system \
+        --type=merge -p '{"spec":{"addresses":["10.0.0.240-10.0.0.250"]}}'
+    echo "  Pool: 10.0.0.240-10.0.0.250"
+fi
 
+printf '%s\n' "$KUBECONFIG" > "${INFRA_DIR}/.effective-kubeconfig"
 info "deploy-osac complete."

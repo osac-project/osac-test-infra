@@ -1,11 +1,12 @@
-# BMaaS values for the AgentlessNet containerlab fabric.
-# The deployment workflow in the next split merges this over bmaas-ci values.
+# Values overlay for BMaaS on the AgentlessNet containerlab fabric.
+# deploy-osac.sh merges it over the bmaas-ci values through EXTRA_HELM_ARGS.
+# The CaaS overlay is values-overlay.yaml and is intentionally not used here.
 global:
   networking:
     provisioningEnabled: true
     fabricManager: agentless_net
-    # OSAC-2829 requires a provider-owned transit pool for AgentlessNet /31 links.
-    # This documented test range stays separate from the tenant and lab networks.
+    # OSAC-2829 needs a provider-owned transit pool for AgentlessNet /31 links.
+    # This range stays separate from the tenant and lab infrastructure networks.
     agentlessNet:
       transitPoolCidr: 100.64.0.0/16
 
