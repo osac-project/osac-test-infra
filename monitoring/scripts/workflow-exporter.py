@@ -6604,10 +6604,14 @@ class WorkflowExporter:
         """One episode's lifetime as a person reads it: the stamps and the
         span, and -- because seen_until is "alive as of", not the resolve
         instant -- the difference between an episode the last poll still
-        saw and one a poll stopped seeing."""
+        saw and one a poll stopped seeing. An unreadable stamp is a corrupt
+        row, and the window says so instead of raising through the handler
+        thread -- the episode itself still answers."""
         active, seen = row["active_since"], row["seen_until"]
-        span = cls._alerts_duration((ci_observe_phases.parse_time(seen)
-                                     - ci_observe_phases.parse_time(active)).total_seconds())
+        active_at, seen_at = ci_observe_phases.parse_time(active), ci_observe_phases.parse_time(seen)
+        if active_at is None or seen_at is None:
+            return f"its stamps cannot be read (active {active!r}, seen {seen!r})"
+        span = cls._alerts_duration((seen_at - active_at).total_seconds())
         if still_live:
             return f"firing since {active}, alive as of {seen} ({span})"
         # seen_until is the last poll that saw the alert; it resolved
@@ -6715,9 +6719,15 @@ class WorkflowExporter:
                     labels = {}
                     notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that could"
                                  " not be decoded; its labels read as empty")
+                if not isinstance(labels, dict):
+                    # Valid JSON that is not a label map is the same defect
+                    # wearing a different dress: named, read as empty.
+                    notes.append(f"episode {row.get('id')} of {row.get('alertname')} has labels that are"
+                                 f" not a label map ({type(labels).__name__}); its labels read as empty")
+                    labels = {}
                 episodes.append({
                     "alertname": row["alertname"],
-                    "labels": labels if isinstance(labels, dict) else {},
+                    "labels": labels,
                     "state": row["state"],
                     "active_since": row["active_since"],
                     "seen_until": row["seen_until"],

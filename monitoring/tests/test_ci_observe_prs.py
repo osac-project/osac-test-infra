@@ -473,6 +473,94 @@ class TestParser:
         run_backfill(service)
         assert pr_row(service, 101)["merged_via"] is None
 
+    def test_merged_via_person_when_the_queue_let_go_before_the_merger(self, service, github):
+        """The reviewer's blind spot: the last enqueuer is the same person
+        who merged, and the plain actor rule would say queue. But the queue
+        removed the pull request after its final entry -- an ejection, more
+        than the slack before the merge -- and a person merged what the
+        queue had let go. The removal timeline is the evidence."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 108
+        # The merger is author4, the last enqueuer: the actor rule alone
+        # cannot tell this from a queue merge.
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ] + [{"event": "merged", "created_at": "2026-10-05T16:00:00Z", "actor": {"login": "author4"}}]
+        graph = json.loads(json.dumps(fixture["graph"]))
+        # The final entry is 15:12; the queue ejected it at 15:20, and the
+        # person merged at 16:00 -- a removal the queue never undoes.
+        graph["timelineItems"]["nodes"].append({
+            "__typename": "RemovedFromMergeQueueEvent",
+            "actor": {"login": "github"},
+            "reason": "FAILED_CHECKS",
+            "createdAt": "2026-10-05T15:20:00Z",
+        })
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/108/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/108/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/108/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 108, graphql_response(graph))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 108)
+        assert row["merged_by"] == "author4"
+        assert row["merged_via"] == "person"
+
+    def test_merged_via_queue_forgets_the_merge_own_removal(self, service, github):
+        """The removal GitHub records when the queue merges -- reason
+        merged, in the slack before merged_at -- is the merge itself, not
+        evidence the queue let go: the actor rule answers queue."""
+        fixture = load_fixture("lifecycle_pr")
+        pr = dict(fixture["pr"])
+        pr["number"] = 109
+        timeline = [
+            event for event in fixture["timeline"] if event.get("event") != "merged"
+        ] + [{"event": "merged", "created_at": "2026-10-05T16:00:00Z", "actor": {"login": "author4"}}]
+        graph = json.loads(json.dumps(fixture["graph"]))
+        # The fixture's own ejection (13:50) sits before the final entry
+        # (15:12) -- a re-queue cadence, not evidence against this merge.
+        graph["timelineItems"]["nodes"].append({
+            "__typename": "RemovedFromMergeQueueEvent",
+            "actor": {"login": "github"},
+            "reason": "merged",
+            "createdAt": "2026-10-05T15:59:00Z",
+        })
+        github.add(
+            f"/repos/osac-project/{REPO}/issues/109/timeline?per_page=100", FakeResponse(payload=timeline)
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/109/reviews?per_page=100", FakeResponse(payload=fixture["reviews"])
+        )
+        github.add(
+            f"/repos/osac-project/{REPO}/pulls/109/commits?per_page=100", FakeResponse(payload=fixture["commits"])
+        )
+        github.add_graphql(REPO, 109, graphql_response(graph))
+        github.add(PULLS_PATH, FakeResponse(payload=[pr]))
+        created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        github.add(
+            runs_window_path(created, NOW),
+            FakeResponse(payload={"total_count": 0, "workflow_runs": []}),
+        )
+
+        run_backfill(service)
+
+        row = pr_row(service, 109)
+        assert row["merged_by"] == "author4"
+        assert row["merged_via"] == "queue"
+
     def test_closed_pull_request_has_no_queue_history(self, service):
         run_backfill(service)
         row = pr_row(service, 102)

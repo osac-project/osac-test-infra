@@ -364,6 +364,46 @@ def test_the_document_answers_the_window_with_counts_about_and_sources(api_expor
     assert document["window"][0]["days"] == 7 and document["window"][0]["end"] == ""
 
 
+def test_corrupt_rows_answer_degraded_never_a_crash(api_exporter, tmp_path):
+    """A corrupt row is the record's defect, not the reader's: an episode
+    whose stamps nobody can read still answers, its window says so, and a
+    labels_json that decodes to something that is not a label map is named
+    with the note its undecodable sibling gets. Neither resets the
+    connection."""
+    trends_db = str(tmp_path / "trends.db")
+    fresh = real_now()
+    seed_pass(trends_db, fresh)
+    seed_episode(trends_db, "RunnerDown", {"alertname": "RunnerDown"}, "firing",
+                 iso(minutes_ago(30)), iso(minutes_ago(10)))
+    with sqlite3.connect(trends_db) as conn:
+        # A stamp the reader cannot parse but the window's lexicographic
+        # overlap still selects -- the exact row that used to reset the
+        # connection through the window text.
+        conn.execute("UPDATE alerts_history SET active_since = '0000-00-00T00:00:00Z'"
+                     " WHERE alertname = 'RunnerDown'")
+    document = get_document(api_exporter, days=1)
+    assert len(document["episodes"]) == 1
+    row = document["episodes"][0]
+    assert row["alertname"] == "RunnerDown"
+    assert row["window"] == ("its stamps cannot be read (active '0000-00-00T00:00:00Z',"
+                             f" seen {iso(minutes_ago(10))!r})")
+    assert document["counts"] == {"RunnerDown": 1}
+
+    seed_episode(trends_db, "HighQueueDepth", {"alertname": "HighQueueDepth"}, "firing",
+                 iso(minutes_ago(9)), iso(minutes_ago(1)))
+    with sqlite3.connect(trends_db) as conn:
+        # Valid JSON that is not a label map: the sibling note, not silence.
+        conn.execute("UPDATE alerts_history SET labels_json = '[1, 2]' WHERE alertname = 'HighQueueDepth'")
+    document = get_document(api_exporter, days=1)
+    other = next(row for row in document["episodes"] if row["alertname"] == "HighQueueDepth")
+    assert other["labels"] == {}
+    assert any(
+        note.startswith("episode") and "HighQueueDepth has labels that are not a label map (list)"
+        in note
+        for note in document["notes"]
+    )
+
+
 def test_the_window_overlaps_instead_of_containing(api_exporter, tmp_path):
     """An alert firing while the window's runs were failing belongs to the
     window even when it started before the window opened or outlived its

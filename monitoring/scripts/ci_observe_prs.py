@@ -137,8 +137,10 @@ DEFAULT_INDEX_DAYS = 30
 # enqueued-by actor is the person GitHub names as the merger (GitHub's own
 # attribution for a merge the queue performed) or, without the queue's own
 # events, when the most recent passed entry completed within the queue-merge
-# slack right before merged_at; `person` for a merge without the queue or
-# around a stuck one; NULL when neither the merger nor the queue's runs can
+# slack right before merged_at; `person` for a merge without the queue, one
+# merged around a stuck queue, or one the queue had first let go (a removal
+# between the final entry and the merger, beyond the slack of the merge's
+# own removal); NULL when neither the merger nor the queue's runs can
 # say. A row recorded before keeps NULL until the backfill reads it again.
 # --refresh-old lifts the per-pass bound for a one-time catch-up.
 RECORD_VERSION = 5
@@ -2248,13 +2250,38 @@ class CIObservePRs:
                 # enqueued the final entry GitHub merged: the last
                 # AddedToMergeQueue actor equals the merger for every queue
                 # merge observed, and a person who merged around a stuck
-                # queue leaves the queue's own enqueuer behind. Without a
-                # name for the merger there is nothing to compare against:
-                # not measured, never guessed.
+                # queue leaves the queue's own enqueuer behind. The queue
+                # merges an entry that is still in it, so the stored
+                # timeline can read one more story: a removal between the
+                # final entry and the merge -- an ejection or a manual
+                # take-out, anything but the merge's own removal in the
+                # slack before merged_at -- means a person merged a pull
+                # request the queue had let go, even when that person is
+                # the last enqueuer. A person who merges while the entry is
+                # still in the queue leaves no such evidence; when the
+                # merger is the enqueuer, the record cannot tell that
+                # apart from the queue's own merge and reads it as the
+                # queue. Without a name for the merger there is nothing to
+                # compare against: not measured, never guessed.
                 if not record["merged_by"]:
                     record["merged_via"] = None
                 else:
-                    record["merged_via"] = "queue" if enqueued[-1]["actor"] == record["merged_by"] else "person"
+                    merged_at = parse_iso(record["merged_at"])
+                    final_entry_at = parse_iso(enqueued[-1].get("at") or "")
+                    let_go = [
+                        event for event in events
+                        if event.get("kind") == "dequeued"
+                        and (event.get("reason") or "") not in ("", "merged")
+                        and (removed_at := parse_iso(event.get("at") or "")) is not None
+                        and removed_at > final_entry_at
+                        and merged_at is not None
+                        and merged_at - removed_at > QUEUE_MERGE_SLACK
+                    ]
+                    if let_go:
+                        record["merged_via"] = "person"
+                    else:
+                        record["merged_via"] = (
+                            "queue" if enqueued[-1]["actor"] == record["merged_by"] else "person")
             elif attempts:
                 # Without the queue's own events, the runs are the evidence:
                 # GitHub merges the last passing entry within seconds, so a
