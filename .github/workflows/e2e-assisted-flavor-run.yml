@@ -119,6 +119,22 @@ jobs:
             https://github.com/osac-project/cluster-tool.git /tmp/cluster-tool-src
           install -m 0755 /tmp/cluster-tool-src/cluster-tool /usr/local/bin/cluster-tool
           rm -rf /tmp/cluster-tool-src
+          # v1.0.2's _setup_server hard-fails when `setsebool` is unavailable
+          # (e.g. SELinux disabled or policycoreutils-python-utils missing).
+          # Relax just that one call; keep every other setup command fatal.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          script = Path("/usr/local/bin/cluster-tool")
+          content = script.read_text()
+          old = '    env.run("setsebool -P haproxy_connect_any 1")'
+          new = '    env.run("setsebool -P haproxy_connect_any 1 || true")'
+          if content.count(old) == 1:
+              script.write_text(content.replace(old, new, 1))
+          elif content.count(new) == 1:
+              pass
+          else:
+              raise SystemExit("Could not locate the setsebool call in cluster-tool v1.0.2")
+          PYEOF
           restorecon -F /usr/local/bin/cluster-tool || true
           cluster-tool connect local --host local --data-path /var/lib/cluster-tool
           cluster-tool setup client

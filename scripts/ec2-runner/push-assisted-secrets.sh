@@ -17,7 +17,6 @@ set -euo pipefail
 RESET="\e[0m"
 BOLD="\e[1m"
 GREEN="\e[32m"
-RED="\e[31m"
 
 : "${SSH_KEY_PATH:?SSH_KEY_PATH is required}"
 : "${SSH_USER:?SSH_USER is required}"

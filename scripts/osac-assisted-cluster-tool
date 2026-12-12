@@ -7,7 +7,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 CLUSTER_TOOL=/usr/local/bin/cluster-tool
-RUNNER_USER=root
 
 fail() {
   echo "ERROR: $*" >&2
