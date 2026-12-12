@@ -133,8 +133,11 @@ DEFAULT_INDEX_DAYS = 30
 # entries as GitHub records them. Version 4 counts the machine accounts
 # below as bots and ends the review stage at the final approval; a version 3
 # row no machine account reviewed is promoted in place (_migrate_rows).
+# Version 5 stores how a merged pull request merged: `queue` when its last
+# enqueued-by actor was the person GitHub names as the merger, `person`
+# otherwise (a direct merge, or a merge while the queue was carrying it).
 # --refresh-old lifts the per-pass bound for a one-time catch-up.
-RECORD_VERSION = 4
+RECORD_VERSION = 5
 # The format that added the lifecycle columns, which a version 4 row derives
 # its review and waiting stages from.
 LIFECYCLE_RECORD_VERSION = 3
@@ -1415,6 +1418,9 @@ PR_EVENT_ADDED_COLUMNS = (
     ("queue_entries", "INTEGER"),
     ("queue_removals", "INTEGER"),
     ("removal_reasons", "TEXT"),
+    # Fifth record format: who merged and how.
+    ("merged_via", "TEXT"),
+    ("merged_by", "TEXT"),
     ("auto_merge", "INTEGER"),
     ("lifecycle", "TEXT"),
     ("lifecycle_seconds", "TEXT"),
@@ -2100,7 +2106,7 @@ class CIObservePRs:
         return [run for run in runs if run.get("event") == "merge_group"]
 
     def _migrate_rows(self):
-        """Bring older rows to record format 4 without GitHub where their own
+        """Bring older rows to the current record format without GitHub where their own
         columns allow it. Every older row gets its review and waiting stages
         from its final approval (NULL when it has none, until it is read
         again). A format 3 row whose events name no machine account computes
@@ -2211,6 +2217,40 @@ class CIObservePRs:
         then stored in the previous format, so a later pass reads it
         again."""
         events = lifecycle_events(pr, timeline, reviews, commits, graph, attempts)
+        merged_by = _login((pr.get("merged_by") or {}))
+        if not merged_by:
+            # The REST merged event names the merger too; the PR payload does
+            # not always carry it.
+            for event in timeline or []:
+                if event.get("event") == "merged":
+                    merged_by = _login(event.get("actor")) or merged_by
+        record["merged_by"] = merged_by or None
+        if record.get("merged_at"):
+            enqueued = [event for event in events if event.get("kind") == "queued" and event.get("actor")]
+            if enqueued:
+                # GitHub attributes a merge-queue merge to the person whose
+                # enqueued the final entry GitHub merged: the last
+                # AddedToMergeQueue actor equals the merger for every queue
+                # merge observed, and a person who merged around a stuck
+                # queue leaves the queue's own enqueuer behind.
+                record["merged_via"] = "queue" if enqueued[-1]["actor"] == (record["merged_by"] or "") else "person"
+            elif attempts:
+                merged_at = parse_iso(record["merged_at"])
+                record["merged_via"] = next(
+                    (
+                        "queue"
+                        for attempt in attempts
+                        if queue_outcome(attempt) == "passed"
+                        and attempt.get("completed_at")
+                        and merged_at is not None
+                        and timedelta(0) <= merged_at - parse_iso(attempt["completed_at"]) <= QUEUE_MERGE_SLACK
+                    ),
+                    None,
+                )
+            else:
+                record["merged_via"] = "person"
+        else:
+            record["merged_via"] = None
         end_at = record.get("merged_at") or record.get("closed_at") or _iso(now or datetime.now(UTC))
         columns, rows = lifecycle_columns(events, end_at, graph)
         if graph is None:

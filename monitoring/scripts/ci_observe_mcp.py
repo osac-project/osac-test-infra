@@ -972,50 +972,6 @@ def _dict_rows(value: object) -> list[dict]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _incidents(config: Config, arguments: dict) -> Answer:
-    """The recorded incidents whose window overlaps the asked window. The
-    records are git-versioned, not telemetry: the answer distinguishes a
-    window no incident overlaps from a file that could not be read."""
-    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
-    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the suite-run archive")
-    params = {"days": str(days)}
-    question = f"Incidents overlapping the last {days} days"
-    if end:
-        params["end"] = end
-        question = f"Incidents overlapping the {days} days before {end}"
-    status, body = fetch_json(config, f"/api/ci-observe/incidents?{urllib.parse.urlencode(params)}")
-    rows: list[dict] = []
-    not_answerable = ""
-    notes: list[str] = []
-    total = 0
-    if status == 200 and isinstance(body, dict):
-        every = [row for row in body.get("incidents") or [] if isinstance(row, dict)]
-        total = len(every)
-        rows, cut = _capped(every, "incidents", "oldest window first")
-        notes = list(body.get("notes") or []) + cut
-        unavailable = body.get("unavailable")
-        if isinstance(unavailable, str) and unavailable:
-            not_answerable = unavailable
-        elif not rows:
-            not_answerable = "no recorded incident overlaps this window"
-    else:
-        not_answerable = f"the exporter answered HTTP {status} for the incidents document"
-    return Answer(
-        question=question,
-        rows=rows,
-        api_url=f"{config.exporter_url}/api/ci-observe/incidents?{urllib.parse.urlencode(params)}",
-        # No page of its own: the link opens Why runs fail over the same
-        # window, the page whose numbers the incidents explain.
-        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
-                     f"?var-days={days}"),
-        about=(body.get("about") or [None])[0] if isinstance(body, dict) else None,
-        window=(body.get("window") or [None])[0] if isinstance(body, dict) else None,
-        not_answerable=not_answerable,
-        notes=notes,
-        rows_total=total,
-    )
-
-
 def _pull_request_stats(config: Config, arguments: dict) -> Answer:
     repo = _need_str(arguments, "repo", REPOS)
     days = _need_int(arguments, "days", 1, PRS_MAX_DAYS)
@@ -1120,6 +1076,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
     else:
         not_answerable = f"the exporter answered HTTP {status} for the pull request document"
     keep = ("number", "repo", "title", "author", "state", "opened_at", "merged_at", "closed_at",
+            "merged_via", "merged_by",
             "queue_attempt_count", "ejected_attempt_count", "requeued_attempt_count", "url", "detail_url")
     rows = [{key: row.get(key) for key in keep if row.get(key) is not None} for row in rows]
     return Answer(
@@ -1251,7 +1208,8 @@ TOOLS.extend([
     Tool(
         name="pull_requests",
         description="The pull requests of a window as rows, latest first: number, title, author, when"
-                    " it merged, queue attempts and ejections. The change list behind a pass-rate"
+                    " it merged, who merged it and how (merged_via: queue or person, merged_by: the GitHub"
+                    " merger), queue attempts and ejections. The change list behind a pass-rate"
                     " move: ask 'which PRs merged in this window' here, then pull_request_detail on"
                     " the suspects. end moves the window into the past (a UTC date like 2026-11-06"
                     " or time like 2026-11-06T12:00:00Z), so the merges of the week a regression"
@@ -1274,7 +1232,9 @@ TOOLS.extend([
     ),
     Tool(
         name="pull_request_detail",
-        description="One pull request: its stages, queue attempts and how each ended.",
+        description="One pull request: its stages, queue attempts and how each ended, and for a merged"
+                    " pull request who merged it and how (merged_via: queue or person, merged_by: the"
+                    " GitHub merger).",
         schema={
             "type": "object",
             "properties": {
@@ -1284,28 +1244,6 @@ TOOLS.extend([
             "required": ["number", "repo"],
         },
         handler=_pull_request_detail,
-    ),
-    Tool(
-        name="incidents",
-        description="The recorded incidents whose window overlaps the asked window: what broke,"
-                    " the root-cause chain, evidence links and follow-ups, from the git-versioned"
-                    " incidents file a person writes after a post-mortem. Ask this when a window"
-                    " looks bad, or when another answer notes it overlaps an incident. The records"
-                    " are not telemetry: a window with no incident answers 'no recorded incident"
-                    " overlaps this window', never 'nothing broke'. The Grafana link opens Why runs"
-                    " fail with the same window, the page whose numbers an incident explains.",
-        schema={
-            "type": "object",
-            "properties": {
-                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
-                         "description": "The window length in days (the archive keeps 90)."},
-                "end": {"type": "string",
-                        "description": "Optional window end, a UTC date (2026-11-01) or time"
-                                       " (2026-11-01T12:00:00Z). Without it the window ends now."},
-            },
-            "required": ["days"],
-        },
-        handler=_incidents,
     ),
 ])
 

@@ -15,15 +15,6 @@ a note in the document, never an error):
                                goes and what it waits for
     /api/ci-observe/waits      what the tests wait for in the product, by
                                resource kind and by wait, and shared fixtures
-    /api/ci-observe/incidents  the recorded incidents whose window overlaps
-                               the asked window, from the git-versioned
-                               incidents file; each record that claims to
-                               be ongoing is cross-checked with the run
-                               archive (a week without degradation in its
-                               suites says so), and the health and
-                               failures documents carry a one-line note for
-                               each incident their window overlaps that
-                               covers the suites and repositories they count
 
 Common parameters: days (7 by default, at most KEEP_DAYS), suite (all,
 vmaas, caas, bmaas, it-fulfillment, it-operator, it-bmf, it-caas), repo (all, osac, osac-test-infra), trigger (all, pr,
@@ -75,7 +66,6 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ci_observe_incidents as incidents
 import ci_observe_phases as phases
 import ci_observe_spans
 
@@ -710,13 +700,10 @@ class CIObserveInsights:
     """The insights endpoints. Built once per exporter; reads the stores on
     every uncached request."""
 
-    KINDS = ("health", "time", "failures", "tests", "test", "waits", "incidents")
+    KINDS = ("health", "time", "failures", "tests", "test", "waits")
 
-    def __init__(self, jobs_db, trends_db, clock=None, incidents_file=None):
+    def __init__(self, jobs_db, trends_db, clock=None):
         self.stores = Stores(jobs_db, trends_db)
-        # The git-versioned incident records, read where the documents that
-        # need them are built (see _incident_notes and _incidents).
-        self.incidents_file = incidents_file or incidents.incidents_file()
         self._clock = clock or (lambda: datetime.now(UTC))
         self._cache = {}
         self._inflight = {}
@@ -748,22 +735,12 @@ class CIObserveInsights:
                 event.wait(timeout=60)
                 continue
             try:
-                if kind != "incidents":
-                    # The incidents document reads the run stores only for
-                    # its staleness cross-check, which says itself when it
-                    # cannot answer: the runs' coverage and freshness are
-                    # not its concern.
-                    self._limit_to_stored_history(filters)
+                self._limit_to_stored_history(filters)
                 document = getattr(self, f"_{kind}")(filters, params)
                 document.setdefault("notes", [])
-                if kind == "incidents":
-                    sources = f"Incidents: {self.incidents_file} (git-versioned)"
-                    stale = []
-                else:
-                    sources, stale = self._freshness(now)
+                sources, stale = self._freshness(now)
                 document["notes"] = (filters.notes + document["notes"] + stale
-                                     + self._test_history_notes(kind, filters)
-                                     + self._incident_notes(kind, filters))
+                                     + self._test_history_notes(kind, filters))
                 document["window"] = [filters.window()]
                 document["generated_at"] = iso(now)
                 # The one row a page's "About these numbers" panel reads: what
@@ -837,30 +814,6 @@ class CIObserveInsights:
         if first is None or first <= start:
             return []
         return [f"test results are stored from {first}: the test numbers do not cover {start} to {first}"]
-
-    # The documents whose MCP tools answer "why did runs break": the Overview's
-    # health (suite_health) and Why runs fail (failure_causes,
-    # failure_signatures). A window that overlaps a recorded incident says so
-    # in one line, because the numbers it shows are that incident's work --
-    # without the line, a 30% install failure rate reads as a mystery every
-    # time it is asked about again. The line stays advisory: the numbers are
-    # computed from telemetry whatever it says, and it fires only for an
-    # incident that covers the suites and repositories the query counts --
-    # a CaaS incident is not a VMaaS question's story.
-    INCIDENT_KINDS = ("health", "failures")
-
-    def _incident_notes(self, kind, filters):
-        if kind not in self.INCIDENT_KINDS:
-            return []
-        records, notes, unavailable = incidents.load_incidents(self.incidents_file)
-        if unavailable:
-            return [f"{unavailable}, so no incident context is noted"]
-        return notes + [
-            incidents.note_line(record)
-            for record in records
-            if incidents.overlaps(record, filters.window_from, filters.window_to)
-            and incidents.scope_matches(record, filters.suite, filters.repo)
-        ]
 
     # -- freshness ---------------------------------------------------------
     def _freshness(self, now):
@@ -2049,91 +2002,3 @@ class CIObserveInsights:
             for index, part in enumerate(("setup", "waits", "actions", "teardown")):
                 rows[-1][f"{part}_share"] = ratio(sum(known(index)), total)
         return rows
-
-    # -- incidents -----------------------------------------------------------
-    # The staleness cross-check of the incidents document: how many days the
-    # archive must show a record's suites un-degraded before the record is
-    # asked to close. A diagnosis that outlives its incident is noise -- it
-    # explains pass rates that are no longer its work.
-    INCIDENT_GATE_DAYS = 7
-
-    def _incidents(self, filters, params):
-        """The recorded incidents whose window overlaps this window: the
-        root-cause answers behind a bad-looking pass rate. `unavailable`
-        says why the records could not be read, so an answer of no rows
-        never reads as "nothing ever broke" over a file that was not there.
-        Each served record that claims to be ongoing is cross-checked with
-        the run archive (see _stale_ongoing_notes): a diagnosis is a claim
-        about telemetry, and the archive gets to disagree."""
-        records, notes, unavailable = incidents.load_incidents(self.incidents_file)
-        served = [
-            record
-            for record in records
-            if incidents.overlaps(record, filters.window_from, filters.window_to)
-        ]
-        rows = [incidents.row(record) for record in served]
-        notes = notes + self._stale_ongoing_notes(served, filters)
-        end = f" ending {filters.end}" if filters.end else ""
-        if unavailable:
-            notes = [*notes, unavailable]
-        document = {
-            "population": (
-                f"recorded CI incidents whose window overlaps the last {filters.days} days{end},"
-                " from the git-versioned incidents file"
-            ),
-            "incidents": rows,
-            "notes": notes,
-        }
-        if unavailable:
-            document["unavailable"] = unavailable
-        return document
-
-    def _stale_ongoing_notes(self, records, filters):
-        """One note per served record that claims to be ongoing (window.to
-        open, status identified or ongoing) while the archive shows its
-        suites healthy. The last INCIDENT_GATE_DAYS days are compared with
-        the INCIDENT_GATE_DAYS before them, suite by suite, the same
-        "vs before" the health document computes: a suite at or above its
-        previous-window pass rate has not degraded, and every suite
-        un-degraded asks the record to close or re-verify. A suite the
-        archive cannot rate is missing data, never a healthy zero, so the
-        note says the archive cannot answer instead. It is advisory: the
-        record is served as it is, and it never touches a number."""
-        checked = [
-            record
-            for record in records
-            if record["_to"] is None and record["status"] in incidents.ONGOING_STATUSES
-            and record["suites"]
-        ]
-        if not checked:
-            return []
-        gate_to = filters.window_to
-        gate_from = gate_to - timedelta(days=self.INCIDENT_GATE_DAYS)
-        before_from = gate_to - timedelta(days=2 * self.INCIDENT_GATE_DAYS)
-        facts, _notes = self._window_facts(before_from, gate_to)
-        notes = []
-        for record in checked:
-            missing: list[str] = []
-            degraded = False
-            for suite in record["suites"]:
-                of_suite = [fact for fact in facts if fact["created"] and fact["suite"] == suite]
-                current = self._rates(self._finished(
-                    [fact for fact in of_suite if gate_from <= fact["created"] < gate_to]))["pass_rate"]
-                before = self._rates(self._finished(
-                    [fact for fact in of_suite if before_from <= fact["created"] < gate_from]))["pass_rate"]
-                if current is None or before is None:
-                    missing.append(suite)
-                elif current < before:
-                    degraded = True
-            if degraded:
-                continue
-            if missing:
-                notes.append(
-                    f"incident {record['id']} claims ongoing, but the archive cannot say whether its"
-                    f" suites still degrade: no pass rate for {', '.join(missing)} to compare (the last"
-                    f" {self.INCIDENT_GATE_DAYS} days against the {self.INCIDENT_GATE_DAYS} before them)")
-            else:
-                notes.append(
-                    f"record {record['id']} claims ongoing, but its suites have shown no degradation"
-                    f" since {gate_from:%Y-%m-%d} — close it or re-verify")
-        return notes
