@@ -6823,8 +6823,10 @@ class WorkflowExporter:
     FLEET_QUEUE_QUERIES: ClassVar[tuple[tuple[str, str], ...]] = (
         ("queued_org", "github_actions_queued_runs_org"),
         ("in_progress_org", "github_actions_in_progress_runs_org"),
+        ("zombie_org", "github_actions_zombie_queued_runs_org"),
         ("queued", "github_actions_queued_runs"),
         ("in_progress", "github_actions_in_progress_runs"),
+        ("zombie", "github_actions_zombie_queued_runs"),
         ("actions_rate", "github_actions_api_rate_limit_remaining"),
         ("runner_rate", "github_runner_api_remain_rate_limit"),
         ("status", "github_runner_org_status"),
@@ -7199,14 +7201,19 @@ class WorkflowExporter:
         """The /api/fleet/queue document: the workflow queue's depth
         org-wide and per repository, both GitHub API rate limits, and the
         runner totals -- the same runner fetch /api/fleet/runners makes,
-        through the same helper and cache."""
+        through the same helper and cache. The zombie counts are published
+        beside the queued ones because queued already excludes them: an
+        answer that says 0 while GitHub's own lists count 18 stuck runs
+        reads as stale or broken unless it names what it subtracted."""
         now = datetime.now(timezone.utc)
         results, errors = self._fleet_queries(self.FLEET_QUEUE_QUERIES)
         document = {
             "queued_org": None,
             "in_progress_org": None,
+            "zombie_org": None,
             "queued_by_repo": {},
             "in_progress_by_repo": {},
+            "zombie_by_repo": {},
             "rate_limit": {"actions_api_remaining": None, "runner_api_remaining": None},
             "runners": {"online": None, "busy": None},
         }
@@ -7214,18 +7221,22 @@ class WorkflowExporter:
         if errors:
             notes = self._fleet_error_notes(errors)
         else:
+            queries = dict(self.FLEET_QUEUE_QUERIES)
             try:
                 answer = {
                     "queued_org": self._fleet_int(
-                        self._fleet_scalar(results["queued_org"], self.FLEET_QUEUE_QUERIES[0][1])),
+                        self._fleet_scalar(results["queued_org"], queries["queued_org"])),
                     "in_progress_org": self._fleet_int(
-                        self._fleet_scalar(results["in_progress_org"], self.FLEET_QUEUE_QUERIES[1][1])),
+                        self._fleet_scalar(results["in_progress_org"], queries["in_progress_org"])),
+                    "zombie_org": self._fleet_int(
+                        self._fleet_scalar(results["zombie_org"], queries["zombie_org"])),
                     "queued_by_repo": self._fleet_by_repo(results["queued"]),
                     "in_progress_by_repo": self._fleet_by_repo(results["in_progress"]),
+                    "zombie_by_repo": self._fleet_by_repo(results["zombie"]),
                     "rate_limit": {"actions_api_remaining": self._fleet_int(
-                        self._fleet_scalar(results["actions_rate"], self.FLEET_QUEUE_QUERIES[4][1])),
+                        self._fleet_scalar(results["actions_rate"], queries["actions_rate"])),
                         "runner_api_remaining": self._fleet_int(
-                            self._fleet_scalar(results["runner_rate"], self.FLEET_QUEUE_QUERIES[5][1]))},
+                            self._fleet_scalar(results["runner_rate"], queries["runner_rate"]))},
                 }
                 # The runner fetch the runners document makes; its notes ride
                 # along, and its scalar totals close the document.
@@ -7237,8 +7248,10 @@ class WorkflowExporter:
                     [str(error)], reason="an answer Prometheus returned was not the shape the pinned "
                                          "queries are documented to answer")
         document["about"] = [self._fleet_about(
-            "the workflow queue org-wide and per repository, the GitHub API rate "
-            "limits and the runner fleet's online/busy totals",
+            "the workflow queue org-wide and per repository (queued already excludes the zombie runs, "
+            "published beside it: queued runs older than the zombie grace that GitHub never created "
+            "jobs for, stuck forever and still counted by GitHub's own status=queued total), the "
+            "GitHub API rate limits and the runner fleet's online/busy totals",
             notes, now)]
         document["notes"] = notes
         return document
