@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: "vmaas"
+      notify-on-failure:
+        description: "Post a Slack alert when the job fails (set by the scheduled callers)"
+        required: false
+        type: boolean
+        default: false
       storage-enabled:
         description: "Deploy the lab VAST storage endpoint and register its tiers"
         required: false
@@ -22,6 +27,29 @@ on:
         required: false
         type: string
         default: "quay.io/osac-project/osac-vast-golden:latest"
+      run-tests:
+        description: >-
+          Run the pytest suites after the deployment. false deploys and verifies
+          only -- deploy-storage plus verify-storage, which asserts the appliance,
+          the export, the isolation rules and the VIPs -- so the run proves the
+          infrastructure without the storage tests that still live on an osac
+          branch (osac#2933).
+        required: false
+        type: boolean
+        default: true
+      vast-base-ref:
+        description: "Published VAST base image (the vendor appliance disk) to pull when the box has none"
+        required: false
+        type: string
+        default: "quay.io/osac-project/osac-vast-base:5-4-1-sp3"
+      golden-build-ref:
+        description: >-
+          When set, build the golden image from the base image and publish it to
+          this ref instead of deploying a storage endpoint and running the suite.
+          The job then needs ~275 GiB: point instance-type at m5n.metal.
+        required: false
+        type: string
+        default: ""
       # Deprecated and ignored: osac main passes these until osac#2051 merges.
       # Delete both right after it does.
       suite:
@@ -204,6 +232,14 @@ jobs:
       run-key: vmaas-netris  # the merge queue runs both Netris suites in one run: their runners must not share a name
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
+      # Every lab disk shares the root volume. At gp3's baseline the VAST
+      # appliance's clustered-DB copy outlasted VAST's 10-minute wait
+      # (NO_NFS_EXPORT) and the SNO's etcd timed out under the boot-disk imports.
+      root-volume-iops: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && '16000' || '' }}
+      root-volume-throughput: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && '1000' || '' }}
+      # The storage lab needs ~275 GiB, so the default fallbacks (c5.metal has
+      # 192 GiB) cannot hold it: offer only 384 GiB types instead.
+      fallback-instance-types: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && 'm5.metal m5d.metal' || '' }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds }}
       test-infra-repository: ${{ inputs.test-infra-repository }}
@@ -216,6 +252,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    # The suite job runs on the provisioned EC2 runner, which has no Vault access; the
+    # Slack credentials the failure alert needs are fetched in that alert's own job.
     env:
       KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-vmaas-netris-${{ github.run_attempt }}
     steps:
@@ -324,15 +362,20 @@ jobs:
   e2e:
     needs: [provision, push-secrets]
     runs-on: ${{ needs.provision.outputs.runner-label }}
-    timeout-minutes: 360
+    # A golden build installs the appliance from the base image and then
+    # captures and uploads ~114 GB: budget ~8 h instead of the suite's 6 h.
+    timeout-minutes: ${{ inputs.golden-build-ref != '' && 480 || 360 }}
     permissions:
       contents: read
     env:
       ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
     outputs:
       result: >-
-        ${{ (steps.test.outcome == 'success'
-            && (inputs.storage-enabled == false || steps.storage_tests.outcome == 'success'))
+        ${{ ((inputs.golden-build-ref != '' && steps.golden.outcome == 'success')
+            || (inputs.golden-build-ref == ''
+                && (inputs.run-tests == false
+                    || (steps.test.outcome == 'success'
+                        && (inputs.storage-enabled == false || steps.storage_tests.outcome == 'success')))))
            && 'PASSED' || 'FAILED' }}
     steps:
       - name: Checkout repository
@@ -387,11 +430,21 @@ jobs:
           OSAC_BRANCH: ${{ inputs.osac-branch }}
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
           STORAGE_ENABLED: ${{ inputs.storage-enabled }}
+          INSTANCE_TYPE: ${{ inputs.instance-type }}
+          GOLDEN_BUILD: ${{ inputs.golden-build-ref != '' }}
+          VAST_GOLDEN_REF: ${{ inputs.vast-golden-ref }}
         run: |
           case "${DEPLOY_SUITE}" in
             vmaas|full) ;;
             *) echo "::error::Unsupported Netris deployment scenario: ${DEPLOY_SUITE}"; exit 1 ;;
           esac
+          # The storage endpoint adds the appliance (32 vCPU / 128 GiB) on top of
+          # the fabric (80 GiB) and the OCP SNO (64 GiB): ~275 GiB configured,
+          # ~237 GiB resident. c5n.metal has 192 GiB, so the appliance cannot fit.
+          if [ "${STORAGE_ENABLED}" = "true" ] && [ "${INSTANCE_TYPE}" = "c5n.metal" ]; then
+            echo "::error::storage-enabled needs an instance with >=384 GiB of RAM (the appliance alone is 128 GiB); c5n.metal has 192 GiB. Use m5n.metal."
+            exit 1
+          fi
           if ! command -v jq >/dev/null 2>&1; then
             sudo dnf install -y jq
           fi
@@ -399,8 +452,20 @@ jobs:
           if [ "${STORAGE_ENABLED}" = "true" ]; then
             # This suite is VMaaS-only, so it does not reserve bare-metal
             # workers (the role's headroom check covers whatever runs).
-            EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c '. + {"netris_storage_endpoint_enabled": true, "bare_metal_services": false}')
-            echo "Storage endpoint enabled (bare_metal_services=false)"
+            # The storage workload lands on the SNO all at once -- five tenants'
+            # storage jobs plus the VAST CSI controllers on the 20 vCPU default --
+            # and the fulfillment pods' liveness probes timed out under that
+            # burst, restarting them until tenants reported "no healthy upstream".
+            # The box has the cores (fabric 32 + appliance 32 of 96): give the
+            # SNO 32.
+            EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c '. + {"netris_storage_endpoint_enabled": true, "bare_metal_services": false, "ocp_server_vcpu": 32}')
+            # setup-infra pulls the published golden, so deploy-storage does not
+            # spend the download inside its own timeout. A golden build installs
+            # from the base image and publishes instead, so it gets no ref.
+            if [ "${GOLDEN_BUILD}" != "true" ]; then
+              EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c --arg ref "${VAST_GOLDEN_REF}" '. + {"lab_vast_golden_ref": $ref}')
+            fi
+            echo "Storage endpoint enabled (bare_metal_services=false, ocp_server_vcpu=32, golden ${VAST_GOLDEN_REF})"
           fi
           declare -A OVERRIDES=(
             [osac_repo]="$OSAC_REPO"
@@ -433,19 +498,39 @@ jobs:
           fi
           sudo /usr/local/bin/grpcurl --version
 
+      # A lab host has firewalld from machine-init; the ephemeral EC2 box has
+      # none at all (no `firewall-cmd`, verified in a suite run's log too). That
+      # is not cosmetic: lab_vast_storage refuses to expose the data bridge when
+      # firewalld is not active (FR5-02), and the `prerequisites` role silently
+      # skips the trusted-zone setup when firewall-cmd is missing. Install and
+      # start it *before* setup-infra, so the fabric comes up with the interfaces
+      # trusted, the way the lab does.
+      - name: Install and start the host firewall
+        shell: bash
+        run: |
+          if ! command -v firewall-cmd >/dev/null 2>&1; then
+            sudo dnf install -y firewalld
+          fi
+          sudo systemctl enable --now firewalld
+          sudo firewall-cmd --state
+
       - name: Install prerequisites and cache images
         shell: bash
-        timeout-minutes: 30
+        # 30 minutes covered the prerequisites; the published golden is pulled
+        # here now (~8 min single-flow, ~4 in parallel).
+        timeout-minutes: 45
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
           EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
         run: make setup-infra INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
 
       - name: Add osac CLI to PATH
+        if: inputs.golden-build-ref == ''
         shell: bash
         run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Resolve osac CLI source revision
+        if: inputs.golden-build-ref == ''
         id: osac-source
         shell: bash
         run: |
@@ -459,6 +544,7 @@ jobs:
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Start component image builds
+        if: inputs.golden-build-ref == ''
         shell: bash
         env:
           COMPONENTS_JSON_INPUT: ${{ inputs.components }}
@@ -475,7 +561,18 @@ jobs:
           EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
         run: make deploy-infra INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
 
+      # Storage runs lose DNS somewhere between deploy-storage and prepare-suite,
+      # and golden builds stall in the appliance install. Sample egress from every
+      # hop (host, mgmt-server, isp-server, SNO, appliance) from here to the
+      # gather, so the artifact shows when it broke and where.
+      - name: Start the egress watch
+        if: inputs.storage-enabled || inputs.golden-build-ref != ''
+        continue-on-error: true
+        shell: bash
+        run: sudo "$PWD/infra/netris/scripts/egress-watch.sh" start "$PWD/infra/netris/logs/lab/egress/watch.log" 30
+
       - name: Deploy OCP from snapshot
+        if: inputs.golden-build-ref == ''
         shell: bash
         timeout-minutes: 60
         env:
@@ -485,6 +582,7 @@ jobs:
 
       # Built in the background since "Start component image builds".
       - name: Load component images
+        if: inputs.golden-build-ref == ''
         id: components
         timeout-minutes: 45
         shell: bash
@@ -494,7 +592,7 @@ jobs:
         run: ./scripts/ec2-runner/build-components.sh load
 
       - name: Stop component image builds
-        if: ${{ failure() || cancelled() }}
+        if: ${{ (failure() || cancelled()) && inputs.golden-build-ref == '' }}
         continue-on-error: true
         shell: bash
         env:
@@ -502,6 +600,7 @@ jobs:
         run: ./scripts/ec2-runner/build-components.sh abort
 
       - name: Prepare OSAC checkout
+        if: inputs.golden-build-ref == ''
         id: prepare-osac
         timeout-minutes: 90
         shell: bash
@@ -515,11 +614,13 @@ jobs:
           make -C infra/netris prep-osac DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${MERGED}"
 
       - name: Prepare infrastructure Helm charts
+        if: inputs.golden-build-ref == ''
         uses: ./.github/actions/prepare-helm-infra
         with:
           installer-directory: /opt/osac/osac-installer
 
       - name: Deploy OSAC
+        if: inputs.golden-build-ref == ''
         timeout-minutes: 90
         shell: bash
         env:
@@ -528,9 +629,88 @@ jobs:
         run: |
           make deploy-osac INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}" OSAC_PREPARED=true
 
-      - name: Deploy the VAST storage endpoint
-        if: inputs.storage-enabled
+      # A golden build starts from the vendor base image (a full install is what
+      # re-activates the one-month license) and publishes the result, so it does
+      # not deploy a storage endpoint from the golden or run the suite.
+      - name: Pull the VAST base image
+        if: inputs.golden-build-ref != ''
         timeout-minutes: 60
+        shell: bash
+        env:
+          BASE_REF: ${{ inputs.vast-base-ref }}
+        run: |
+          if [ -f /var/lib/libvirt/images/vast/vast_5_4.qcow2 ]; then
+            echo "VAST base image already present"; exit 0
+          fi
+          sudo mkdir -p /var/lib/libvirt/images/vast
+          # 24 GB through quay's 600 s pre-signed CDN URL: pull it by range.
+          # The script also accepts the staged pull secret's "quay.io/<org>" key,
+          # which oras itself will not use for "quay.io".
+          sudo "$PWD/infra/netris/scripts/pull-vast-artifact.sh" \
+            --ref "$BASE_REF" \
+            --dest-dir /var/lib/libvirt/images/vast \
+            --registry-config /root/pull-secret \
+            --media-type application/vnd.osac.vast-base.qcow2.part \
+            --media-type application/vnd.osac.vast-base.qcow2
+          sudo chown qemu:qemu /var/lib/libvirt/images/vast/vast_5_4.qcow2
+
+      # The one-time VAST install runs a docker install inside the preparation
+      # guest, which reaches the internet through the lab's dns_server. On a lab
+      # host the corporate network routes that; here the guest (192.168.16.0/24
+      # on br-mgmt, gateway = the host) needs the host to forward and masquerade.
+      - name: Give the storage preparation guest outbound network
+        if: inputs.golden-build-ref != ''
+        shell: bash
+        run: |
+          sudo sysctl -w net.ipv4.ip_forward=1
+          echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-lab-vast-forward.conf
+          UPLINK="$(ip route show default | awk '{print $5; exit}')"
+          ZONE="$(sudo firewall-cmd --get-zone-of-interface="$UPLINK" 2>/dev/null || true)"
+          ZONE="${ZONE:-public}"
+          sudo firewall-cmd --permanent --zone="$ZONE" --add-masquerade
+          sudo firewall-cmd --permanent --zone=trusted --add-interface=br-mgmt || true
+          sudo firewall-cmd --reload
+          sudo firewall-cmd --zone="$ZONE" --query-masquerade
+          echo "forwarding 192.168.16.0/24 out $UPLINK (firewalld zone $ZONE)"
+
+      - name: Build and publish the golden image
+        id: golden
+        if: inputs.golden-build-ref != ''
+        timeout-minutes: 360
+        shell: bash
+        env:
+          REF: ${{ inputs.golden-build-ref }}
+        run: |
+          # `:latest` is what the suites pull; it moves only after verify-storage
+          # and capture-golden succeeded, because build-golden does them in order.
+          # Strip a tag only when the last path segment carries one: a registry
+          # with a port (registry.example:5000/osac/golden) would otherwise lose
+          # the port and the alias would point at another repository.
+          LAST="${REF##*/}"
+          if [[ "$LAST" == *:* ]]; then BASE="${REF%:*}"; else BASE="$REF"; fi
+          ALIAS="${BASE}:latest"
+          if [ "$ALIAS" = "$REF" ]; then ALIAS=""; fi
+          echo "publishing $REF${ALIAS:+ and $ALIAS}"
+          # push-golden publishes with oras. The `check` job's install step
+          # exports PATH only inside itself, so it is not on this step's PATH.
+          if ! command -v oras >/dev/null 2>&1; then
+            curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+              | sudo tar -xz -C /usr/local/bin oras
+          fi
+          oras version
+          # Command-line variables reach the recursive make, so DEPLOY_SUITE
+          # also lands on destroy-storage/deploy-storage/verify-storage.
+          make -C infra/netris build-golden \
+            DEPLOY_SUITE="${{ inputs.deploy-suite }}" \
+            LAB_VAST_GOLDEN_REF="$REF" \
+            LAB_VAST_GOLDEN_ALIAS="$ALIAS" \
+            LAB_VAST_REGISTRY_CONFIG=/root/pull-secret
+
+      - name: Deploy the VAST storage endpoint
+        if: inputs.storage-enabled && inputs.golden-build-ref == ''
+        # The 108 GiB golden pull alone is ~45 min on the ranged path, before the
+        # appliance boots and verify-storage runs; 60 minutes was not enough.
+        timeout-minutes: 120
         shell: bash
         env:
           VAST_GOLDEN_REF: ${{ inputs.vast-golden-ref }}
@@ -540,10 +720,13 @@ jobs:
               | sudo tar -xz -C /usr/local/bin oras
           fi
           oras version
-          make deploy-storage INFRA=netris EXTRA_VARS="{\"lab_vast_golden_ref\":\"${VAST_GOLDEN_REF}\"}"
-          make verify-storage INFRA=netris
+          # DEPLOY_SUITE matters: without it the Netris backend falls back to its
+          # `caas` default and the playbook runs with the wrong profile values.
+          make deploy-storage INFRA=netris DEPLOY_SUITE="${{ inputs.deploy-suite }}" EXTRA_VARS="{\"lab_vast_golden_ref\":\"${VAST_GOLDEN_REF}\"}"
+          make verify-storage INFRA=netris DEPLOY_SUITE="${{ inputs.deploy-suite }}"
 
       - name: Set up Netris test prerequisites
+        if: inputs.golden-build-ref == ''
         shell: bash
         # setup-vmaas can spend up to 80 minutes in sequential readiness polling.
         timeout-minutes: 120
@@ -562,6 +745,7 @@ jobs:
 
       - name: Run Netris E2E tests
         id: test
+        if: inputs.golden-build-ref == '' && inputs.run-tests
         timeout-minutes: ${{ inputs.deploy-suite == 'full' && 180 || 120 }}
         shell: bash
         env:
@@ -572,7 +756,7 @@ jobs:
       # billing results. The job result includes this step's outcome.
       - name: Run storage-over-SNAT tests
         id: storage_tests
-        if: inputs.storage-enabled
+        if: inputs.storage-enabled && inputs.golden-build-ref == '' && inputs.run-tests
         timeout-minutes: 45
         shell: bash
         run: |
@@ -584,7 +768,12 @@ jobs:
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
-        run: make gather-infra INFRA=netris
+        run: |
+          if [ -x infra/netris/scripts/egress-watch.sh ] && systemctl is-active --quiet osac-egress-watch; then
+            sudo infra/netris/scripts/egress-watch.sh stop
+            sudo infra/netris/scripts/egress-watch.sh once "$PWD/infra/netris/logs/lab/egress/watch.log" || true
+          fi
+          make gather-infra INFRA=netris
 
       - name: Gather management cluster diagnostics
         if: always()
@@ -653,3 +842,84 @@ jobs:
       test-infra-repository: ${{ inputs.test-infra-repository }}
       test-infra-ref: ${{ inputs.test-infra-ref }}
       test-infra-sha: ${{ inputs.test-infra-sha }}
+
+  notify:
+    # A run that fails before the suite (a Vault fetch, or no EC2 capacity in
+    # provision) never reaches the e2e job, so the alert cannot live there.
+    # It also cannot read the Slack credentials from push-secrets' outputs:
+    # vault-action masks every value it fetches and GitHub drops a masked value
+    # from a job output, which would leave the alert with nothing to send with.
+    # So this job authenticates to Vault itself, on the orchestrator runner.
+    needs: [authorize, provision, push-secrets, e2e, teardown]
+    if: >-
+      always()
+      && inputs.notify-on-failure
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ inputs.test-infra-repository || job.workflow_repository }}
+          ref: ${{ inputs.test-infra-sha || inputs.test-infra-ref || ((inputs.test-infra-repository == '' || inputs.test-infra-repository == job.workflow_repository) && job.workflow_sha || '') }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch Slack credentials from Vault
+        id: secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
+      # The action puts failed-step in the Slack header, which Slack caps at 150
+      # characters, so it has to stay short: the names of the jobs that did not
+      # succeed, not their five results.
+      - name: Summarize what did not succeed
+        id: failed
+        run: |
+          failed=""
+          for result in \
+            "authorize:${{ needs.authorize.result }}" \
+            "provision:${{ needs.provision.result }}" \
+            "push-secrets:${{ needs.push-secrets.result }}" \
+            "e2e:${{ needs.e2e.result }}" \
+            "teardown:${{ needs.teardown.result }}"; do
+            name="${result%%:*}"
+            [ "${result##*:}" = "success" ] || failed="${failed:+$failed, }${name}"
+          done
+          echo "jobs=${failed:-the run}" >> "$GITHUB_OUTPUT"
+          echo "Did not succeed: ${failed:-none}"
+
+      # Same bot token and channel as the other full-install suites; the webhook
+      # is the fallback when chat.postMessage is unavailable. Only the scheduled
+      # callers set notify-on-failure, so a pull-request run does not page anyone.
+      - name: Notify Slack
+        continue-on-error: true  # a Slack hiccup must not hide the run's own failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'warning' }}
+          workflow-name: "${{ inputs.golden-build-ref != '' && 'VAST golden image build' || format('E2E VMaaS Netris{0} Full Install', inputs.storage-enabled && ' VAST' || '') }}"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          failed-step: ${{ steps.failed.outputs.jobs }}

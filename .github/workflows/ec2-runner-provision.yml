@@ -26,6 +26,24 @@ on:
         required: false
         type: string
         default: "us-east-1"
+      root-volume-iops:
+        description: "gp3 IOPS for the root volume (3000-16000). Empty keeps AWS's baseline (3000)."
+        required: false
+        type: string
+        default: ""
+      root-volume-throughput:
+        description: "gp3 throughput for the root volume in MB/s (125-1000). Empty keeps AWS's baseline (125)."
+        required: false
+        type: string
+        default: ""
+      fallback-instance-types:
+        description: >-
+          Space-separated metal types tried, in order, when instance-type has no
+          capacity. Empty keeps provision.sh's default list. A caller whose lab
+          needs more memory than the default fallbacks have must pass its own.
+        required: false
+        type: string
+        default: ""
       orchestrator-runner-label:
         description: "Self-hosted runner label for the orchestrator (dedicated, not the shared osac-ci fleet, so it's never queued behind existing e2e jobs)"
         required: false
@@ -156,7 +174,15 @@ jobs:
           AWS_DEFAULT_REGION: ${{ inputs.aws-region }}
           EC2_KEY_PAIR: ${{ steps.network-config.outputs.EC2_KEY_PAIR }}
           FALLBACK_REGION_CONFIGS: ${{ steps.network-config.outputs.FALLBACK_REGION_CONFIGS }}
+          ROOT_VOLUME_IOPS: ${{ inputs.root-volume-iops }}
+          ROOT_VOLUME_THROUGHPUT: ${{ inputs.root-volume-throughput }}
+          FALLBACK_TYPES_INPUT: ${{ inputs.fallback-instance-types }}
         run: |
+          # Only a non-empty input replaces the default list: provision.sh treats
+          # an empty FALLBACK_INSTANCE_TYPES as "no fallback types".
+          if [ -n "${FALLBACK_TYPES_INPUT}" ]; then
+            export FALLBACK_INSTANCE_TYPES="${FALLBACK_TYPES_INPUT}"
+          fi
           export ORCHESTRATOR_PUBKEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator.pub"
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/provision.sh

@@ -72,9 +72,14 @@ on:
 
 concurrency:
   # PR dispatches for a new commit must cancel an older run for the same PR.
-  # Non-PR scheduled/manual runs keep independent groups.
-  group: e2e-bmaas-netris-full-install-${{ inputs.pr-repository || github.event.pull_request.head.repo.full_name || github.repository }}-${{ inputs.pr-number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ inputs.pr-number != '' || github.event_name == 'pull_request_target' }}
+  # Non-PR scheduled/manual runs keep independent groups. The label is part of
+  # the group because `pull_request_target` fires for every label: an unrelated
+  # one must not replace a test that is running or waiting to start.
+  group: e2e-bmaas-netris-full-install-${{ inputs.pr-repository || github.event.pull_request.head.repo.full_name || github.repository }}-${{ inputs.pr-number || github.event.pull_request.number || github.run_id }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || 'run' }}
+  # Only a real request for this suite cancels: `pull_request_target` fires for
+  # every label, and an unrelated one would otherwise cancel the running suite
+  # and then skip its own job.
+  cancel-in-progress: ${{ (github.event_name == 'pull_request_target' && github.event.label.name == 'e2e-bmaas-netris') || inputs.pr-number != '' }}
 
 jobs:
   e2e-bmaas-netris:
@@ -84,6 +89,8 @@ jobs:
     uses: ./.github/workflows/e2e-bmaas-netris-full-install.yml
     with:
       deploy-suite: bmaas
+      # Periodic failures page the on-call; a run asked for by hand does not.
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}

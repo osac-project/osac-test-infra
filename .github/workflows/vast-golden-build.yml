@@ -1,18 +1,35 @@
-name: VAST golden image
+name: VAST golden image build
+# The run title comes from this file when it is set, so a dispatch from a branch
+# shows the new name and the target tag before the change reaches main (the
+# Actions list otherwise renders the default branch's workflow name).
+run-name: "VAST golden image build${{ inputs.force && ' / forced' || '' }}${{ inputs.dry-run && ' / dry run' || '' }}${{ inputs.golden-ref && format(' / {0}', inputs.golden-ref) || '' }}"
 
 # The golden VAST appliance image is a snapshot, and it carries the appliance
 # license: a one-month term that starts at install. A captured golden therefore
 # stops serving ~30 days after the install it came from, so it has to be
-# rebuilt and republished periodically. `make golden-info` reports the dates and
-# fails when fewer than 14 days remain; this job rebuilds when that happens (or
-# on demand), publishing the new image as an OCI artifact.
+# rebuilt and republished periodically -- roughly once a month.
 #
-# The job must run on the lab host that holds the VAST base image and can run
-# KVM. It is not a generic fleet job: point `runner-label` at that host.
+# The rebuild runs on a throwaway EC2 metal box, like the E2E suites, because it
+# needs a whole lab: `make build-golden` destroys the storage endpoint, installs
+# the appliance from the vendor base image (that is what re-activates the
+# one-month license), verifies it, captures it and finally uploads 114 GB. The
+# box therefore has to hold the Netris fabric, the OCP SNO and the appliance at
+# the same time -- ~275 GiB configured, ~237 GiB resident -- so it is an
+# m5n.metal (96 vCPU / 384 GiB), not the c5n.metal the suites use (192 GiB).
+# Expect ~5-6 h and ~$30 per rebuild.
+#
+# The weekly run first asks the published artifact what it has left (a single
+# manifest fetch, its capture dates travel as annotations) and only provisions
+# the box when fewer than 14 days remain, so an ordinary Monday costs seconds.
+#
+# One-time per VAST build: the vendor base image is not downloadable, so publish
+# it from a host that has it (see infra/netris/vast-storage.md):
+#   oras push --registry-config <auth> quay.io/osac-project/osac-vast-base:5-4-1-sp3 \
+#     vast_5_4.qcow2:application/vnd.osac.vast-base.qcow2
 
 on:
   schedule:
-    # Weekly check; the build only runs when the license is close to expiry.
+    # Weekly check; rebuilds only when the license is close to expiry.
     - cron: "0 3 * * 1"
   workflow_dispatch:
     inputs:
@@ -21,100 +38,211 @@ on:
         required: false
         type: boolean
         default: false
+      dry-run:
+        description: "Only run the freshness check, do not provision a box"
+        required: false
+        type: boolean
+        default: false
       golden-ref:
-        description: "OCI ref to publish (defaults to the VAST_GOLDEN_REF repository variable)"
+        description: "OCI ref to publish (defaults to the VAST_GOLDEN_REF repository variable, then a dated tag)"
         required: false
         type: string
-      runner-label:
-        description: "Self-hosted lab runner label that holds the VAST base image"
+      instance-type:
+        description: "EC2 instance type for the rebuild (needs >= 384 GiB of RAM)"
         required: false
         type: string
-        default: "osac-ci"
+        default: "m5n.metal"
+      aws-region:
+        description: "AWS region to launch into"
+        required: false
+        default: "us-east-1"
 
 permissions:
   contents: read
 
 concurrency:
-  # Two builds would clash over the single libvirt domain and golden file.
+  # One rebuild at a time: they publish to the same refs.
   group: vast-golden
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ${{ inputs.runner-label || 'osac-ci' }}
-    timeout-minutes: 360
-    environment: e2e-test
+  check:
+    # The published artifact is private, so the check needs the registry
+    # credentials -- which live in Vault, on the orchestrator runner.
+    runs-on: osac-ci-orchestrator
+    timeout-minutes: 15
+    outputs:
+      due: ${{ steps.decide.outputs.due }}
+      ref: ${{ steps.decide.outputs.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Report the current golden's dates
-        id: info
-        run: |
-          set +e
-          make -C infra/netris golden-info
-          echo "rc=$?" >> "$GITHUB_OUTPUT"
-          set -e
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: vast-golden
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch the registry credentials from Vault
+        id: vault
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account user | QUAY_USER ;
+            secret/data/osac/e2e/quay-io-osac-ci-bot-account password | QUAY_PASSWORD ;
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
 
       - name: Decide whether a rebuild is due
-        id: due
+        id: decide
+        env:
+          REQUESTED: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
+          FORCE: ${{ inputs.force }}
+          U: ${{ steps.vault.outputs.QUAY_USER }}
+          P: ${{ steps.vault.outputs.QUAY_PASSWORD }}
+          MIN_DAYS: "14"
         run: |
+          set -u
+          current="${REQUESTED:-quay.io/osac-project/osac-vast-golden:latest}"
+          ref="$REQUESTED"
+          if [ -z "$ref" ]; then
+            ref="quay.io/osac-project/osac-vast-golden:5-4-1-sp3-$(date -u +%Y-%m-%d)"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+          mkdir -p "$RUNNER_TEMP/bin"
+          if ! command -v oras >/dev/null 2>&1; then
+            curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+              | tar -xz -C "$RUNNER_TEMP/bin" oras
+          fi
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$P" | oras login -u "$U" --password-stdin "${current%%/*}"
+
+          # A rebuild is due if *either* the configured ref or the `latest` alias
+          # is stale. push-golden publishes the dated tag first and `latest`
+          # second, so a failed alias push must not be mistaken for a fresh
+          # golden: the suites pull `latest`, and that is what has to be current.
           due=false
-          if [ "${{ inputs.force }}" = "true" ]; then due=true; fi
-          if [ "${{ steps.info.outputs.rc }}" != "0" ]; then due=true; fi
-          if [ ! -f /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2.meta ]; then due=true; fi
+          reason=""
+          repo_base="${current%:*}"
+          refs="$current"
+          if [ "$current" != "${repo_base}:latest" ]; then
+            refs="$refs ${repo_base}:latest"
+          fi
+
+          if [ "$FORCE" = "true" ]; then
+            due=true; reason="force requested"
+          else
+            for one in $refs; do
+              if ! oras manifest fetch "$one" > "$RUNNER_TEMP/golden.json" 2>"$RUNNER_TEMP/fetch.err"; then
+                due=true; reason="cannot read $one: $(head -c 160 "$RUNNER_TEMP/fetch.err")"
+                break
+              fi
+              expires=$(jq -r '.annotations["osac.vast.license-expires"] // empty' "$RUNNER_TEMP/golden.json")
+              captured=$(jq -r '.annotations["osac.vast.captured"] // empty' "$RUNNER_TEMP/golden.json")
+              echo "$one: captured=${captured:-unknown} license-expires=${expires:-unknown}"
+              if [ -z "$expires" ]; then
+                due=true; reason="$one has no license-expires annotation (published before the annotation existed, or not ours)"
+                break
+              fi
+              # capture-golden records "unknown" when the VMS did not report a
+              # license; an expiry that is not a date cannot prove freshness.
+              if ! left=$(python3 - "$expires" <<'PY'
+          import datetime as dt, sys
+          print((dt.date.fromisoformat(sys.argv[1]) - dt.date.today()).days)
+          PY
+              ); then
+                due=true; reason="$one has license-expires '${expires}', not a date"
+                break
+              fi
+              echo "$one: ${left} days of license left"
+              if [ "$left" -lt "$MIN_DAYS" ]; then
+                due=true; reason="$one has ${left} days left, under ${MIN_DAYS}"
+                break
+              fi
+            done
+          fi
           echo "due=$due" >> "$GITHUB_OUTPUT"
-          echo "Rebuild due: $due"
-
-      - name: Require a publish target
-        if: steps.due.outputs.due == 'true'
-        env:
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
-        run: |
-          if [ -z "$REF" ]; then
-            echo "::error::Set the VAST_GOLDEN_REF repository variable (e.g. quay.io/<org>/osac-vast-golden:5-4-1-<date>) or pass golden-ref."
-            exit 1
-          fi
-
-      - name: Install oras
-        if: steps.due.outputs.due == 'true'
-        run: |
-          if command -v oras >/dev/null; then oras version; exit 0; fi
-          curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
-            | sudo tar -xz -C /usr/local/bin oras
-          oras version
-
-      - name: Log in to the registry
-        if: steps.due.outputs.due == 'true'
-        env:
-          USER: ${{ secrets.VAST_GOLDEN_REGISTRY_USER }}
-          PASSWORD: ${{ secrets.VAST_GOLDEN_REGISTRY_PASSWORD }}
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
-        run: |
-          if [ -z "$USER" ] || [ -z "$PASSWORD" ]; then
-            echo "::error::Set VAST_GOLDEN_REGISTRY_USER and VAST_GOLDEN_REGISTRY_PASSWORD."
-            exit 1
-          fi
-          echo "$PASSWORD" | oras login "${REF%%/*}" -u "$USER" --password-stdin
-
-      - name: Rebuild and publish the golden image
-        if: steps.due.outputs.due == 'true'
-        env:
-          REF: ${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}
-        run: |
-          # Full install (re-activates the one-month license), verify, capture,
-          # then push. ~2.5 h of install plus the capture and the upload.
-          make -C infra/netris build-golden LAB_VAST_GOLDEN_REF="$REF"
-
-      - name: Summary
-        if: always()
-        run: |
+          echo "Rebuild due: $due${reason:+ ($reason)}"
           {
-            echo "### VAST golden image"
+            echo "### VAST golden image build"
             echo
-            echo "- Rebuild due: \`${{ steps.due.outputs.due }}\`"
-            echo "- Published ref: \`${{ inputs.golden-ref || vars.VAST_GOLDEN_REF }}\`"
-            echo "- Current golden:"
-            echo '```'
-            make -C infra/netris golden-info || true
-            echo '```'
+            echo "- Checked: \`$refs\`"
+            echo "- Publish to: \`$ref\`"
+            echo "- Rebuild due: \`$due\`${reason:+ — $reason}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+
+  notify:
+    # The build job delegates to the reusable suite workflow, which has its own
+    # notify job. This one covers a failure in `check` -- including the jobs
+    # before it can hand over any credentials, which is why it fetches its own.
+    needs: [check]
+    if: always() && needs.check.result == 'failure'
+    runs-on: osac-ci-orchestrator
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: vast-golden
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch the Slack credentials from Vault
+        id: secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
+      - name: Notify Slack
+        continue-on-error: true
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: "VAST golden image build (freshness check)"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          failed-step: "freshness check"
+
+  build:
+    needs: check
+    if: needs.check.outputs.due == 'true' && !inputs.dry-run
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-vmaas-netris-full-install.yml
+    with:
+      deploy-suite: vmaas
+      # storage-enabled selects the lab-with-appliance shape; golden-build-ref
+      # then replaces the suite with the rebuild + publish.
+      storage-enabled: true
+      golden-build-ref: ${{ needs.check.outputs.ref }}
+      instance-type: ${{ inputs.instance-type || 'm5n.metal' }}
+      aws-region: ${{ inputs.aws-region || 'us-east-1' }}
+      notify-on-failure: true
+      test-infra-repository: ${{ github.repository }}
+      test-infra-ref: ${{ github.ref }}
+      test-infra-sha: ${{ github.sha }}

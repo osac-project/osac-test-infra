@@ -139,6 +139,16 @@
         state: disabled
 
     # Same rules the role adds to keep un-NATed tenant traffic off the bridge.
+    - name: Remove the data-bridge isolation rules
+      ansible.builtin.shell: |
+        chain={{ lab_vast_isolation_chain }}
+        while iptables -D FORWARD -i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -j "$chain" 2>/dev/null; do :; done
+        iptables -F "$chain" 2>/dev/null || true
+        iptables -X "$chain" 2>/dev/null || true
+        while iptables -t nat -D POSTROUTING -s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} -j MASQUERADE 2>/dev/null; do :; done
+      changed_when: false
+
+    # Earlier deploys used firewalld direct rules; clear any left behind.
     - name: Remove the data-bridge isolation rules from the permanent configuration
       ansible.builtin.shell: |
         firewall-cmd --permanent --direct --get-all-rules \

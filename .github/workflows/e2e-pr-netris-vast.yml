@@ -1,14 +1,14 @@
 ---
 # The VMaaS Netris suite with the lab VAST storage endpoint, started as its own run by the decision in e2e-pr.yml.
-# The policy maps `vmaas-netris-vast` to this workflow. Its run name and deepest job id must keep that suite id so
+# The policy maps `netris-vast` to this workflow. Its run name and deepest job id must keep that suite id so
 # osac-ci can track this run and publish the result on the matching check line.
 #
 # It is the same deployment as vmaas-netris plus the storage endpoint: OSAC is
 # installed with netris_storage_endpoint_enabled=true, deploy-storage pulls the
 # published golden image (no local build), verify-storage gates on it, and
 # prepare-suite registers the vast-lab backend and its vast-nfs/vast-block tiers.
-name: E2E VMaaS Netris VAST PR suite
-run-name: "E2E suite · vmaas-netris-vast · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
+name: E2E Netris VAST PR suite
+run-name: "E2E suite · netris-vast · #${{ inputs.pr-number }} · ${{ inputs.sha }}"
 
 on:
   workflow_dispatch:
@@ -40,6 +40,13 @@ on:
         required: false
         type: string
         default: "quay.io/osac-project/osac-vast-golden:latest"
+      instance-type:
+        description: >-
+          EC2 instance type: the storage variant needs 384 GiB (m5n.metal), not
+          the 192 GiB c5n.metal of the plain suites.
+        required: false
+        type: string
+        default: "m5n.metal"
 
 permissions: {}
 
@@ -54,7 +61,7 @@ jobs:
       sha: ${{ inputs.sha }}
       pr-number: ${{ inputs.pr-number }}
 
-  vmaas-netris-vast:
+  netris-vast:
     needs: verify
     permissions:
       contents: read
@@ -64,6 +71,7 @@ jobs:
       deploy-suite: vmaas
       storage-enabled: true
       vast-golden-ref: ${{ inputs.vast-golden-ref }}
+      instance-type: ${{ inputs.instance-type }}
       test-infra-repository: ${{ inputs.repo }}
       test-infra-ref: ${{ inputs.sha }}
       test-infra-sha: ${{ inputs.sha }}
