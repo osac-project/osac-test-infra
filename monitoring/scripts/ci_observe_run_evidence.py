@@ -26,7 +26,9 @@ through the exporter at call time; every other constant lives here.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
 import math
 import os
@@ -51,6 +53,7 @@ logger = logging.getLogger(__name__)
 ORG = os.getenv("GITHUB_ORG", "osac-project")
 API_URL = os.getenv("API_URL", "https://api.github.com")
 JOBS_HISTORY_DAYS = int(os.getenv("JOBS_HISTORY_DAYS", "30"))
+GROUPED_HISTORY_VERSION = 7
 # Where an E2E run's logs artifact (with the JUnit file) is. Two eras:
 # until 2026-11-14, pull-request and merge-queue runs uploaded the artifact
 # to their own run (e2e-pr-*.yml, e2e-queue.yml passed no app key on
@@ -70,8 +73,8 @@ ON_THE_RUN = frozenset({"pr", "merge_queue", "push"})
 IN_THE_PRIVATE_REPO = frozenset({"scheduled", "manual"})
 # The artifact each suite's full-install job uploads. VMaaS's name has no
 # suite in it. A merge-queue run holds all three, each with its own capture.
-# The integration suites of the Tests workflow upload one bundle per run
-# named osac-logs-it-<suite>-<run id>.
+# The integration suites upload osac-logs-it-<suite>-<run id>; Fulfillment
+# groups append -group-<number> and PR repetitions append -repeat-<number>.
 SUITE_ARTIFACTS = {
     "vmaas": "osac-logs-full-install-{run_id}",
     "caas": "osac-logs-caas-full-install-{run_id}",
@@ -90,6 +93,10 @@ TOKEN_FIX = (
 class EvidenceError(Exception):
     """A run's JUnit evidence cannot be read. The message says what failed,
     where, and, when the fix is known, what to change."""
+
+
+class JUnitFileLimitExceeded(EvidenceError):
+    """The artifact contains more JUnit files than the reader permits."""
 
 
 class GitHubRefused(EvidenceError):
@@ -151,16 +158,17 @@ class GitHubBudget:
         self.reset_at = None
 
     def observe(self, response):
-        """Read the budget off a GitHub response; returns the response."""
-        headers = getattr(response, "headers", None) or {}
-        try:
-            self.remaining = int(headers["X-RateLimit-Remaining"])
-        except (KeyError, TypeError, ValueError):
-            pass
-        try:
-            self.reset_at = datetime.fromtimestamp(int(headers["X-RateLimit-Reset"]), timezone.utc)
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            pass
+        """Read the budget from the response and its redirects; returns the response."""
+        for answer in (*getattr(response, "history", ()), response):
+            headers = getattr(answer, "headers", None) or {}
+            try:
+                self.remaining = int(headers["X-RateLimit-Remaining"])
+            except (KeyError, TypeError, ValueError):
+                pass
+            try:
+                self.reset_at = datetime.fromtimestamp(int(headers["X-RateLimit-Reset"]), timezone.utc)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                pass
         return response
 
     def low(self):
@@ -202,7 +210,7 @@ def artifact_places(trigger, repo, run_id, org=ORG):
 
 
 def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
-    """The artifacts named in `names`, newest first per name:
+    """The artifacts named in `names`, newest per Fulfillment group or BMF inventory:
     [(name, artifact, label, private)]. An artifact lives in exactly one of
     two places, its own run or the private artifact repository (see the
     comment at ON_THE_RUN), and both are checked: the place the run's
@@ -211,6 +219,11 @@ def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
     GitHub other than a listing raises EvidenceError: a refusal from the
     private repository names the token's missing access. `get` is a
     function from a URL to a response."""
+    fulfillment = SUITE_ARTIFACTS["it-fulfillment"].format(run_id=run_id)
+    groups = re.compile(rf"{re.escape(fulfillment)}-group-[1-9][0-9]*(?:-repeat-[1-9][0-9]*)?")
+    bmf = SUITE_ARTIFACTS["it-bmf"].format(run_id=run_id)
+    inventories = re.compile(
+        rf"({re.escape(bmf)}-bmf(?:-netbox)?)-attempt-([1-9][0-9]*)(-repeat-[1-9][0-9]*)?")
     found = {}
     label, private = "", False
     for place in (None, trigger in ON_THE_RUN):
@@ -243,14 +256,76 @@ def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
                 raise GitHubRefused(f"{label} answered something that is not an artifact listing")
             for artifact in artifacts:
                 name = artifact.get("name")
-                if name in names:
-                    found.setdefault(name, []).append(artifact)
+                inventory = inventories.fullmatch(name) if bmf in names and isinstance(name, str) else None
+                if inventory:
+                    key, attempt = inventory[1] + (inventory[3] or ""), int(inventory[2])
+                elif name in names or (fulfillment in names and isinstance(name, str) and groups.fullmatch(name)):
+                    key, attempt = name, 0
+                else:
+                    continue
+                found.setdefault(key, []).append((attempt, artifact))
         if found:
             break
-    return [
-        (name, max(found[name], key=lambda a: a.get("created_at") or ""), label, private)
-        for name in names if name in found
-    ]
+    picked = []
+    for key in dict.fromkeys([*names, *found]):
+        if key in found:
+            artifact = max(found[key], key=lambda item: (item[0], item[1].get("created_at") or ""))[1]
+            picked.append((artifact["name"], artifact, label, private))
+    return picked
+
+
+def expected_reports(rows, run_id, *, suite=""):
+    """Reports belonging to each selected physical job and its current attempt."""
+    expected = {}
+    for row in ci_observe_phases.latest_suite_jobs(rows):
+        key = suite or ci_observe_phases.suite_key(row.get("workflow"))
+        if key not in SUITE_ARTIFACTS:
+            continue
+        name = SUITE_ARTIFACTS[key].format(run_id=run_id)
+        job_name = ci_observe_phases.suite_job_name(row)
+        attempt = row.get("run_attempt") or 1
+        group = re.search(r"-group-([1-9][0-9]*)$", job_name) if key == "it-fulfillment" else None
+        inventory = re.search(r"(?:^| / )(Metal3|NetBox) / it-bare-metal-fulfillment-operator$", job_name) if key == "it-bmf" else None
+        if group:
+            name += f"-group-{group[1]}"
+        elif inventory:
+            name += f"-{'bmf-netbox' if inventory[1] == 'NetBox' else 'bmf'}-attempt-{attempt}"
+        repeat = re.search(r"\(([1-9][0-9]*)/[1-9][0-9]*\)", job_name)
+        if repeat:
+            name += f"-repeat-{repeat[1]}"
+        timeline = row.get("timeline") or ci_observe_phases.load_timeline(row.get("timeline_json"))
+        expected[name] = {
+            "suite": key, "id": row.get("id"), "attempt": attempt,
+            "conclusion": row.get("conclusion") or "", "finished_at": row.get("updated_at") or "",
+            "started_at": (timeline[0].get("started_at") or "") if len(timeline) == 1 else "",
+            "failed_step": row.get("failed_step") or "",
+        }
+    return expected
+
+
+def reports_revision(expected):
+    return hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+
+
+def select_reports(found, expected):
+    """Match reports to selected attempts; an older unsuffixed upload is missing evidence."""
+    selected = []
+    for item in found:
+        name, artifact = item[:2]
+        spec = expected.get(name)
+        if spec is None:
+            continue
+        if spec["attempt"] > 1 and f"-attempt-{spec['attempt']}" not in name and spec["started_at"]:
+            uploaded = ci_observe_phases.parse_time(artifact.get("created_at"))
+            started = ci_observe_phases.parse_time(spec["started_at"])
+            if uploaded is None or (started and uploaded < started):
+                continue
+        selected.append(item)
+    return selected, sorted(set(expected) - {item[0] for item in selected})
+
+
+class ReportsMissing(EvidenceError):
+    """A selected job's report is absent; a later listing can supply it."""
 
 
 def artifact_page_url(artifact, repo, run_id, private, org=ORG):
@@ -370,16 +445,14 @@ class CIObserveRunEvidence:
 
     def _ci_observe_run_rows(self, run_id):
         """Every stored jobs row of one GitHub run: the run's own row (its
-        id is the run id) plus the pull-request-flow suite rows that belong
-        to it. A suite row's id is a job id, not the run id; its url column
-        (the job's .../actions/runs/<run id>/job/<job id> link) is the only
-        persisted trace of the parent run, so suite rows are matched on it.
-        The /job/ suffix keeps a shorter run id from prefix-matching a
-        longer one. Returns [] when the exporter has no row for the run.
+        id is the run id) plus its suite rows. Suite rows carry their parent
+        run_id and a job URL; the /job/ suffix keeps a shorter run id from
+        prefix-matching a longer one. Returns [] when the exporter has no
+        row for the run.
         """
         with self.exporter._db() as conn:
             rows = conn.execute(
-                "SELECT * FROM jobs WHERE id = :run_id OR url LIKE :job_url",
+                "SELECT * FROM jobs WHERE id = :run_id OR run_id = :run_id OR url LIKE :job_url",
                 {"run_id": run_id, "job_url": f"%/actions/runs/{run_id}/job/%"},
             ).fetchall()
         jobs = []
@@ -591,28 +664,33 @@ class CIObserveRunEvidence:
                     return None, "too_large"
                 chunks.append(chunk)
             return b"".join(chunks), None
+        except requests.exceptions.RequestException:
+            return None, "artifact download failed (network error)"
         finally:
             resp.close()
 
-    def _extract_junit_files(self, data):
+    def _extract_junit_files(self, data, max_files=None):
         """The junit.xml (plus any junit-*.xml) entries of an artifact zip,
-        capped at NATIVE_MAX_JUNIT_FILES files and
+        capped by max_files (default NATIVE_MAX_JUNIT_FILES) and
         NATIVE_MAX_JUNIT_FILE_BYTES decompressed bytes each (a zip entry
         can decompress far larger than it compresses; the read is capped,
         not the compressed size). Returns (files, reason): a list of
         (name, bytes) with reason None, or (None, reason) when the zip or
-        its entries are unusable."""
+        its entries are unusable. Excess files raise JUnitFileLimitExceeded."""
         try:
             archive = zipfile.ZipFile(io.BytesIO(data))
         except zipfile.BadZipFile:
             return None, "artifact is not a valid zip archive"
+        file_limit = CIObserveRunEvidence.NATIVE_MAX_JUNIT_FILES
+        if max_files is not None:
+            file_limit = min(file_limit, max_files)
         names = []
         for name in archive.namelist():
             base = name.rsplit("/", 1)[-1]
             if base == "junit.xml" or (base.startswith("junit-") and base.endswith(".xml")):
                 names.append(name)
-                if len(names) >= CIObserveRunEvidence.NATIVE_MAX_JUNIT_FILES:
-                    break
+                if len(names) > file_limit:
+                    raise JUnitFileLimitExceeded(f"artifact exceeds the bound of {file_limit} JUnit files")
         if not names:
             return None, "artifact has no junit.xml"
         files = []
@@ -941,6 +1019,8 @@ class CIObserveRunEvidence:
                 f"run {run_id} is not in the exporter's job history (never polled, or older than "
                 f"{JOBS_HISTORY_DAYS} days), so its repository and trigger are unknown"
             )
+        if any(row.get("id") == run_id and not row.get("conclusion") for row in rows):
+            raise EvidenceError(f"run {run_id} is still in progress; its reports are incomplete")
         repo = next((row.get("repo") for row in rows if row.get("repo")), "")
         trigger = self.run_trigger(rows, run_id)
         # The capture's own rows: its suite's in a run that holds several
@@ -957,7 +1037,10 @@ class CIObserveRunEvidence:
                 "cannot be told apart from the later attempt's"
             )
         name = SUITE_ARTIFACTS[suite].format(run_id=run_id)
+        own = ci_observe_phases.latest_suite_jobs(own)
+        expected = expected_reports(own, run_id, suite=suite)
         found = find_artifacts(self.exporter._get, trigger, repo, run_id, [name])
+        found, missing = select_reports(found, expected)
         if not found:
             expected, other = artifact_places(trigger, repo, run_id)
             reason = f"no {name} artifact in {expected} or in {other}"
@@ -965,37 +1048,67 @@ class CIObserveRunEvidence:
                 reason += ("; the suite's stored steps include no upload step, so no artifact was ever"
                            " uploaded (the job log says why it never ran)")
             raise EvidenceError(reason)
-        _, artifact, place, private = found[0]
-        artifact_url = artifact_page_url(artifact, repo, run_id, private)
-        if artifact.get("expired"):
-            raise ArtifactGone(
-                f"{name} in {place} expired on {artifact.get('expires_at') or 'an unknown date'} "
-                "(GitHub keeps artifacts 30 days)"
-            )
-        size = artifact.get("size_in_bytes") or 0
-        # Read through the exporter (not this class's own value): the tests
-        # monkeypatch the bound on WorkflowExporter.
-        if size > self.exporter.NATIVE_MAX_DOWNLOAD_BYTES:
-            raise EvidenceError(
-                f"{name} in {place} is {size} bytes, over the {self.exporter.NATIVE_MAX_DOWNLOAD_BYTES}-byte "
-                "download bound"
-            )
-        data, reason = self._download_artifact(artifact.get("archive_download_url", ""))
-        if data is None and reason == "too_large":
-            raise EvidenceError(f"downloading {name} from {place} stopped: it is over the download bound")
-        if data is None:
-            raise GitHubRefused(f"downloading {name} from {place} failed: {reason}")
-        files, reason = self._extract_junit_files(data)
-        if files is None:
-            raise EvidenceError(f"{name} from {place}: {reason}")
-        fields, reason = self._parse_junit_files(files, artifact_url)
-        if fields is None:
-            raise EvidenceError(f"{name} from {place}: {reason}")
+        fields = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0,
+                  "time_s": 0, "failed_tests": [], "notes": []}
+        reported_failures = {}
+        file_count = 0
+        for name, artifact, place, private in found:
+            if file_count >= self.NATIVE_MAX_JUNIT_FILES:
+                raise JUnitFileLimitExceeded(f"lookup exceeds the bound of {self.NATIVE_MAX_JUNIT_FILES} JUnit files")
+            artifact_url = artifact_page_url(artifact, repo, run_id, private)
+            if artifact.get("expired"):
+                raise ArtifactGone(
+                    f"{name} in {place} expired on {artifact.get('expires_at') or 'an unknown date'} "
+                    "(GitHub keeps artifacts 30 days)"
+                )
+            size = artifact.get("size_in_bytes") or 0
+            # Read through the exporter (not this class's own value): the tests
+            # monkeypatch the bound on WorkflowExporter.
+            if size > self.exporter.NATIVE_MAX_DOWNLOAD_BYTES:
+                raise EvidenceError(
+                    f"{name} in {place} is {size} bytes, over the {self.exporter.NATIVE_MAX_DOWNLOAD_BYTES}-byte "
+                    "download bound"
+                )
+            data, reason = self._download_artifact(artifact.get("archive_download_url", ""))
+            if data is None and reason == "too_large":
+                raise EvidenceError(f"downloading {name} from {place} stopped: it is over the download bound")
+            if data is None:
+                raise GitHubRefused(f"downloading {name} from {place} failed: {reason}")
+            files, reason = self._extract_junit_files(data, self.NATIVE_MAX_JUNIT_FILES - file_count)
+            if files is None:
+                raise EvidenceError(f"{name} from {place}: {reason}")
+            file_count += len(files)
+            parsed, reason = self._parse_junit_files(files, artifact_url)
+            if parsed is None:
+                raise EvidenceError(f"{name} from {place}: {reason}")
+            reported_failures[name] = bool(parsed["failed_tests"])
+            for key in fields:
+                fields[key] += parsed[key]
+        missing_test_notes = [f"{name}: no matching artifact was found; the suite's reports are incomplete" for name in missing]
+        for name, row in expected.items():
+            if suite not in ("it-fulfillment", "it-bmf"):
+                continue
+            failed_steps = [
+                step for job, step in ci_observe_phases.failed_steps(row.get("failed_step"))
+                if ci_observe_phases.step_phase(step, job) == "test"
+            ]
+            if name not in missing and failed_steps and not reported_failures.get(name):
+                reason = "JUnit lists no failed test"
+                missing_test_notes.append(
+                    f"{name}: the test step failed ({', '.join(failed_steps)}), but {reason}. "
+                    "The job log has the cause")
+        fields["notes"].extend(missing_test_notes)
+        fields["time_s"] = round(fields["time_s"], 3)
+        name = ", ".join(item[0] for item in found)
+        if len(found) > 1:
+            artifact_url = f"https://github.com/{ORG}/{repo}/actions/runs/{run_id}"
         failed_test_steps = [
             step for row in own for job, step in ci_observe_phases.failed_steps(row.get("failed_step"))
             if ci_observe_phases.step_phase(step, job) == "test"
         ]
         if failed_test_steps and not fields["failed_tests"]:
+            if missing_test_notes:
+                raise EvidenceError("; ".join(missing_test_notes))
             raise EvidenceError(
                 f"the test step failed ({failed_test_steps[0]}), but the junit.xml of {name} lists no failed "
                 "test: pytest stopped before it reported one (a collection or internal error, an interrupt, "
@@ -1042,6 +1155,9 @@ class CIObserveRunEvidence:
         own = own or [row for row in rows if row.get("id") == run_id]
         if not own or run_attempt != max(row.get("run_attempt") or 1 for row in own):
             return None
+        own = ci_observe_phases.latest_suite_jobs(own)
+        reports = expected_reports(rows, run_id) or expected_reports(own, run_id, suite=suite)
+        revision = reports_revision(reports)
         ended = max((ci_observe_phases.parse_time(row.get("updated_at")) for row in own
                      if ci_observe_phases.parse_time(row.get("updated_at"))), default=None)
         try:
@@ -1054,7 +1170,11 @@ class CIObserveRunEvidence:
             tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if not {"run_fetches", "test_runs"} <= tables:
                 return None
-            fetch = conn.execute("SELECT state, checked_at FROM run_fetches WHERE run_id = ?", (run_id,)).fetchone()
+            fetch_columns = {row["name"] for row in conn.execute("PRAGMA table_info(run_fetches)")}
+            provenance = ", ".join(column if column in fetch_columns else f"'' AS {column}"
+                                   for column in ("evidence_revision", "evidence_at"))
+            fetch = conn.execute(f"SELECT state, version, checked_at, {provenance} FROM run_fetches WHERE run_id = ?",
+                                 (run_id,)).fetchone()
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_runs)")}
             suite_column = "suite_key" if "suite_key" in columns else "''"
             message_column = "message" if "message" in columns else "''"
@@ -1066,8 +1186,17 @@ class CIObserveRunEvidence:
             return None
         finally:
             conn.close()
-        checked = ci_observe_phases.parse_time(fetch["checked_at"]) if fetch else None
-        if fetch is None or fetch["state"] != "parsed" or checked is None or (ended and checked < ended):
+        if fetch is None or fetch["state"] not in ("parsed", "no_data"):
+            return None
+        if fetch["state"] == "no_data" and not fetch["evidence_revision"]:
+            return None
+        if suite in ("it-fulfillment", "it-bmf") and (fetch["version"] or 0) < GROUPED_HISTORY_VERSION:
+            return None
+        if (suite in ("it-fulfillment", "it-bmf") or fetch["evidence_revision"]) and fetch["evidence_revision"] != revision:
+            return None
+        evidence_at = fetch["evidence_at"] or fetch["checked_at"]
+        checked = ci_observe_phases.parse_time(evidence_at)
+        if checked is None or (ended and checked < ended):
             return None
         named = [case for case in cases if case["suite_key"] == suite]
         run_suites = {ci_observe_phases.suite_key(row.get("workflow")) for row in rows} - {""}
@@ -1108,7 +1237,7 @@ class CIObserveRunEvidence:
             "source": "test_history",
             "notes": [
                 f"GitHub could not serve the JUnit file ({error}); these are the test history's rows, read"
-                f" from the same file at {fetch['checked_at']}",
+                f" from the same file at {evidence_at}",
                 "the test history keeps pass or fail per test: an error counts as a failure, skipped tests"
                 " are not kept, and a message is its first line",
             ],

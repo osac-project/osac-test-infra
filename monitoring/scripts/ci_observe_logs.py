@@ -118,7 +118,9 @@ from ci_observe_run_evidence import (
     GitHubRateLimited,
     GitHubRefused,
     artifact_places,
+    expected_reports,
     find_artifacts,
+    select_reports,
     rate_limit_refusal,
 )
 
@@ -332,30 +334,28 @@ def stored_attempt(row):
 
 
 def runs_in_window(days, now, failures_only):
-    """The in-scope suite runs inside the window, newest first: [{run_id,
-    repo, trigger, workflow, suite, conclusion, failed_step, attempt,
-    created_at, finished_at, outcome}], one per (run, suite) at its latest
-    attempt. A merge-queue run appears once per suite (it holds three
-    bundles); every other run once for its own suite. A re-run leaves a
-    suite row per attempt behind; only the latest attempt's is the run's
-    result, and its bundle is the newest of that name. The trigger is the
-    taxonomy word (pr, merge_queue, scheduled, manual) the artifact places
-    route on, not the raw stored text ("merge queue (PR #2180)"): the
-    stored text names the run, the taxonomy names where its artifact
-    lives."""
+    """The in-scope suite runs, newest first, combined per (run, suite).
+    Each group/repetition contributes its latest attempt. Artifact reads
+    wait for the parent workflow to finish, and any failed group makes
+    the combined outcome failed. The trigger is the taxonomy word (pr,
+    merge_queue, scheduled, manual) the artifact places route on; the
+    stored trigger text names the run."""
     conn = sqlite3.connect(f"file:{EXPORTER_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     conclusion = "AND conclusion IN ('success', 'failure')"
     try:
         rows = conn.execute(
-            "SELECT run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
-            f" run_attempt FROM jobs WHERE category = 'e2e' {conclusion}"
-            " AND updated_at >= ? ORDER BY updated_at DESC", (since,)).fetchall()
+            "SELECT id, run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
+            f" run_attempt, timeline_json FROM jobs WHERE category = 'e2e' {conclusion}"
+            " AND run_id IN (SELECT run_id FROM jobs WHERE updated_at >= ?)"
+            " AND NOT EXISTS (SELECT 1 FROM jobs parent"
+            " WHERE parent.id = jobs.run_id AND COALESCE(parent.conclusion, '') = '')"
+            " ORDER BY updated_at DESC", (since,)).fetchall()
     finally:
         conn.close()
-    latest = {}
-    for row in rows:
+    picked = []
+    for row in phases.combine_suite_jobs([dict(row) for row in rows]):
         suite = phases.suite_key(row["workflow"])
         if not suite:
             continue
@@ -368,16 +368,10 @@ def runs_in_window(days, now, failures_only):
             "attempt": str(row["run_attempt"] or 1),
             "created_at": phases.parse_time(row["created_at"]) or finished,
             "finished_at": finished,
+            "reports": expected_reports(row["_jobs"], row["run_id"]),
         }
-        key = (run["run_id"], suite)
-        held = latest.get(key)
-        if held is None or (int(run["attempt"]), run["finished_at"]) > (int(held["attempt"]), held["finished_at"]):
-            latest[key] = run
-    # --failures-only keeps the failed results after the latest attempt is
-    # picked: filtering in the SQL would make a run whose re-run passed
-    # look like its attempt-1 failure, and its newest bundle would be
-    # recorded under that old attempt.
-    picked = sorted(latest.values(), key=lambda run: run["finished_at"], reverse=True)
+        picked.append(run)
+    picked.sort(key=lambda run: run["finished_at"], reverse=True)
     if failures_only:
         return [run for run in picked if run["conclusion"] == "failure"]
     return picked
@@ -388,19 +382,20 @@ def github_headers():
     return {"Authorization": f"Bearer {github_credentials.token(TOKEN)}", "Accept": "application/vnd.github+json"}
 
 
-def list_bundle(run, headers, budget=None):
-    """The run's own-suite bundle: {suite, artifact, label, private}, or
-    None when neither place has it. GitHub refusing raises (a spent budget
+def list_bundles(run, headers, budget=None):
+    """The run's own-suite bundles: [{suite, artifact, label, private}].
+    Empty when neither place has them. GitHub refusing raises (a spent budget
     as GitHubRateLimited). `budget` reads what is left off every answer."""
     name = SUITE_ARTIFACTS[run["suite"]].format(run_id=run["run_id"])
     observe = budget.observe if budget is not None else (lambda response: response)
     found = find_artifacts(
         lambda url: observe(requests.get(url, headers=headers, timeout=60)),
         run["trigger"], run["repo"], run["run_id"], [name], org=ORG, api_url=API_URL)
-    for artifact_name, artifact, label, private in found:
-        if artifact_name == name:
-            return {"suite": run["suite"], "artifact": artifact, "label": label, "private": private}
-    return None
+    found, missing = select_reports(found, run["reports"])
+    if missing:
+        return []
+    return [{"suite": run["suite"], "artifact": artifact, "label": label, "private": private}
+            for _, artifact, label, private in found]
 
 
 def download_bundle(artifact, headers, budget=None):
@@ -638,8 +633,8 @@ def main(argv=None):
             break
         looked_up += 1
         try:
-            bundle = list_bundle(run, github_headers(), budget)
-            if bundle is None:
+            bundles = list_bundles(run, github_headers(), budget)
+            if not bundles:
                 expected, other = artifact_places(run["trigger"], run["repo"], run["run_id"], ORG)
                 reason = (f"no {SUITE_ARTIFACTS[run['suite']].format(run_id=run['run_id'])} artifact"
                           f" in {expected} or in {other}")
@@ -657,7 +652,21 @@ def main(argv=None):
                 logger.info("  %s run %s (%s, %s): %s", run["repo"], run["run_id"], run["suite"],
                             run["outcome"], reason)
                 continue
-            archive, reason = download_bundle(bundle["artifact"], github_headers(), budget)
+            streams, signatures, counts = {}, {}, NO_COUNTS.copy()
+            for bundle in bundles:
+                if budget.low():
+                    raise GitHubRateLimited(budget.describe())
+                archive, reason = download_bundle(bundle["artifact"], github_headers(), budget)
+                if archive is None:
+                    break
+                with archive:
+                    part_streams, part_signatures, part_counts = read_bundle(archive, run, now)
+                for labels, lines in part_streams.items():
+                    streams.setdefault(labels, []).extend(lines)
+                for key, count in part_signatures.items():
+                    signatures[key] = signatures.get(key, 0) + count
+                for key, count in part_counts.items():
+                    counts[key] += count
             if archive is None:
                 if not args.dry_run:
                     record_run(state, run, "unavailable", reason, NO_COUNTS, now)
@@ -666,7 +675,6 @@ def main(argv=None):
                 logger.info("  %s run %s (%s, %s): %s", run["repo"], run["run_id"], run["suite"],
                             run["outcome"], reason)
                 continue
-            streams, signatures, counts = read_bundle(archive, run, now)
             if not args.dry_run and streams and not args.resign:
                 try:
                     push_streams(streams, session)

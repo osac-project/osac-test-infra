@@ -614,14 +614,8 @@ def suite_run_fact(row, captures):
         return None
     conclusion = (row.get("conclusion") or "").lower()
     timeline = phases.load_timeline(row.get("timeline_json"))
-    # The re-run unit the row belongs to (see latest_attempt_facts): a
-    # GitHub re-run stores a new row under a new job id whose NAME is the
-    # same, so the name tells one execution's attempts from two
-    # executions. A leg row's timeline is exactly its own job -- distinct
-    # campaign repetitions of one suite are different job names in one
-    # run -- while a flow suite row with several jobs (netris) and a row
-    # stored before timelines keep the workflow name, which a re-run pair
-    # shares too.
+    # Job names join retries of one execution. Grouped rows carry their
+    # logical repetition's identity; multi-job suites use the workflow.
     unit = workflow
     if len(timeline) == 1 and (timeline[0].get("name") or "").strip():
         unit = timeline[0]["name"]
@@ -644,6 +638,10 @@ def suite_run_fact(row, captures):
                 step_seconds.append((step["name"], float(step["duration_s"])))
     duration = row.get("duration_s")
     total = timing["total_s"] if timing["total_s"] is not None else (float(duration) if duration else None)
+    runner = total
+    if len(row.get("_jobs") or []) > 1:
+        durations = [phases.seconds_between(job.get("created_at"), job.get("completed_at")) for job in timeline]
+        runner = sum(durations) if durations and all(value is not None for value in durations) else None
     cause = phases.failure_cause(conclusion, row.get("failed_step"), timeline)
     run_id = str(row.get("run_id") or row.get("id") or "")
     attempt = str(row.get("run_attempt") or 1)
@@ -682,6 +680,7 @@ def suite_run_fact(row, captures):
         "conclusion": conclusion,
         "result": phases.result_key(conclusion),
         "total_s": total,
+        "runner_s": runner,
         "queue_s": timing["queue_s"],
         "runner_name": row.get("runner_name") or "",
         "phases": timing["phases"] if timing["measured"] else None,
@@ -696,26 +695,8 @@ def suite_run_fact(row, captures):
         "details_url": details,
         "pr_url": f"{PR_PAGE}?var-pr_number={pr}&var-pr_repo={quote(repo, safe='')}" if pr else "",
         "_steps": step_seconds,
-        "_unit": unit,
+        "_unit": row.get("_unit") or unit,
     }
-
-
-def latest_attempt_facts(facts):
-    """One fact per re-run unit, its last attempt. A GitHub re-run stores a
-    new row (a new job id) under the same run and job name, and the
-    superseded attempt's row stays stored; counting every fact would count
-    both attempts of one execution, against _rates' rule that pass rate
-    counts each run's last attempt. Distinct campaign repetitions of one
-    suite are different job names in one run, so they stay separate; a
-    re-run leg shares its name with the attempt it supersedes and collapses
-    to the newest attempt."""
-    latest = {}
-    for fact in facts:
-        key = (fact["run_id"], fact.get("_unit") or fact["workflow"])
-        kept = latest.get(key)
-        if kept is None or (fact["attempt"] or 1) > (kept["attempt"] or 1):
-            latest[key] = fact
-    return list(latest.values())
 
 
 # -- the documents ---------------------------------------------------------------
@@ -924,8 +905,8 @@ class CIObserveInsights:
             try:
                 rows, notes = self.stores.suite_run_rows(start, end)
                 captures = self.stores.captures()
-                facts = latest_attempt_facts(
-                    [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None])
+                rows = phases.combine_suite_jobs(rows, repetitions=True)
+                facts = [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None]
                 value = (facts, notes)
                 with self._lock:
                     self._facts_cache[key] = (time.monotonic() + FACTS_CACHE_SECONDS, value)
@@ -1050,9 +1031,9 @@ class CIObserveInsights:
             notes.append("no per-test rollup is stored yet, so flaky and failing test counts are not measured")
         # Runner hours sum only the runs that have a duration: a run with
         # none is excluded (missing, never zero) and the tile says how many.
-        durations = [fact["total_s"] for fact in finished if fact["total_s"] is not None]
-        unmeasured = sum(1 for fact in finished if fact["total_s"] is None)
-        failed_durations = [fact["total_s"] for fact in failed if fact["total_s"] is not None]
+        durations = [fact["runner_s"] for fact in finished if fact["runner_s"] is not None]
+        unmeasured = sum(1 for fact in finished if fact["runner_s"] is None)
+        failed_durations = [fact["runner_s"] for fact in failed if fact["runner_s"] is not None]
         if unmeasured:
             notes.append(f"{unmeasured} run(s) have no duration and are not in the runner hours")
         runner_seconds = sum(durations)
@@ -1271,7 +1252,7 @@ class CIObserveInsights:
             })
         # Hours sum only runs with a duration; a run without one is
         # excluded (missing, never zero) and the totals say so.
-        known = [fact["total_s"] for fact in finished if fact["total_s"] is not None]
+        known = [fact["runner_s"] for fact in finished if fact["runner_s"] is not None]
         unmeasured = len(finished) - len(known)
         if unmeasured:
             notes.append(f"{unmeasured} run(s) have no duration and are not in the hours")
@@ -1280,11 +1261,11 @@ class CIObserveInsights:
             "runs": len(finished),
             "passing_runs": len(passed),
             "runner_hours": round(total_seconds / 3600, 1),
-            "failed_hours": round(sum(f["total_s"] for f in finished
-                                      if f["result"] == "failed" and f["total_s"] is not None) / 3600, 1),
+            "failed_hours": round(sum(f["runner_s"] for f in finished
+                                      if f["result"] == "failed" and f["runner_s"] is not None) / 3600, 1),
             "cancelled_hours": round(
-                sum(f["total_s"] for f in finished
-                    if f["result"] == "cancelled" and f["total_s"] is not None) / 3600, 1),
+                sum(f["runner_s"] for f in finished
+                    if f["result"] == "cancelled" and f["runner_s"] is not None) / 3600, 1),
             "mean_result_s": total_mean,
             "median_result_s": percentile([fact["total_s"] for fact in passed], 0.5),
             "p90_result_s": percentile([fact["total_s"] for fact in passed], 0.9),
@@ -1572,19 +1553,15 @@ class CIObserveInsights:
         of the window's runs it covers."""
         units = {}
         facts = {}
-        for fact in finished:
-            if fact["result"] not in ("passed", "failed"):
-                continue
-            unit = (str(fact["run_id"]), fact["suite"])
-            # A re-run leaves a suite row per attempt behind; the unit's
-            # result and attempt are the latest one's, or the older
-            # attempt's signatures would count under the newer result.
-            held = facts.get(unit)
-            if held is None or (fact["attempt"] or 1, fact["created_at"] or "") > \
-                    (held["attempt"] or 1, held["created_at"] or ""):
-                facts[unit] = fact
-        for unit, fact in facts.items():
-            units[unit] = (fact["result"], str(fact["attempt"] or 1))
+        groups = defaultdict(list)
+        for fact in phases.latest_suite_jobs(finished):
+            if fact["result"] in ("passed", "failed"):
+                groups[(str(fact["run_id"]), fact["suite"])].append(fact)
+        for unit, members in groups.items():
+            fact = max(members, key=lambda member: member["attempt"] or 1)
+            facts[unit] = fact
+            conclusion = phases.combined_conclusion(member["conclusion"] for member in members)
+            units[unit] = (phases.result_key(conclusion), str(fact["attempt"] or 1))
         try:
             indexed, stored = self.stores.artifact_signatures(units)
         except StoreReadError as error:

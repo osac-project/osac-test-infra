@@ -280,7 +280,7 @@ def world(tmp_path, monkeypatch):
     with sqlite3.connect(jobs) as conn:
         conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, run_id TEXT, repo TEXT, workflow TEXT, event TEXT,"
                      " trigger TEXT, failed_step TEXT, conclusion TEXT, created_at TEXT, updated_at TEXT,"
-                     " run_attempt INTEGER, category TEXT)")
+                     " run_attempt INTEGER, category TEXT, timeline_json TEXT)")
     monkeypatch.setattr(logs, "EXPORTER_DB", str(jobs))
     monkeypatch.setattr(logs, "TRENDS_DB", str(tmp_path / "trends.db"))
     monkeypatch.setattr(logs, "TOKEN", "ghp_the_token")
@@ -294,7 +294,7 @@ def world(tmp_path, monkeypatch):
         def run(job_id, run_id, conclusion, attempt=1, ended_hours_ago=1, workflow="E2E VMaaS Full Install"):
             ended = NOW - timedelta(hours=ended_hours_ago)
             with sqlite3.connect(jobs) as conn:
-                conn.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?, 'e2e')",
+                conn.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?, 'e2e', '[]')",
                              (job_id, run_id, "osac", workflow, "schedule", "scheduled",
                               "e2e → Install OSAC" if conclusion == "failure" else "", conclusion,
                               iso(ended - timedelta(hours=1)), iso(ended), attempt))
@@ -324,7 +324,7 @@ def world(tmp_path, monkeypatch):
     world.remaining = None
     world.spent_from = None
 
-    def list_bundle(run, headers, budget=None):
+    def list_bundles(run, headers, budget=None):
         if world.spent_from is not None and len(world.looked_up) >= world.spent_from:
             raise logs.GitHubRateLimited("osac-project/osac-ci-artifacts answered HTTP 403 to the artifact"
                                          " listing: the token's GitHub API rate limit is spent")
@@ -334,9 +334,10 @@ def world(tmp_path, monkeypatch):
             budget.observe(type("Answer", (), {"headers": {"X-RateLimit-Remaining": str(world.remaining)}})())
             world.remaining -= 1
         found = world.bundles.get(run["run_id"])
-        return None if found is None else {"suite": run["suite"], "artifact": found, "label": "", "private": True}
+        return [] if found is None else [
+            {"suite": run["suite"], "artifact": found, "label": "", "private": True}]
 
-    monkeypatch.setattr(logs, "list_bundle", list_bundle)
+    monkeypatch.setattr(logs, "list_bundles", list_bundles)
     monkeypatch.setattr(logs, "download_bundle", lambda artifact, headers, budget=None: (bundle(artifact), ""))
     monkeypatch.setattr(logs.requests, "Session", lambda: world.session)
     fixed = type("FixedDatetime", (datetime,), {"now": staticmethod(lambda tz=None: NOW)})
@@ -554,15 +555,15 @@ def test_each_listing_and_download_asks_for_the_token_again(world, monkeypatch):
     monkeypatch.setattr(logs.github_credentials, "token", lambda fallback=None: next(issued))
     sent = []
 
-    def list_bundle(run, headers, budget=None):
+    def list_bundles(run, headers, budget=None):
         sent.append(headers["Authorization"])
-        return {"suite": run["suite"], "artifact": {"aap-jobs/install.log": INSTALL_LOG}, "label": "", "private": True}
+        return [{"suite": run["suite"], "artifact": {"aap-jobs/install.log": INSTALL_LOG}, "label": "", "private": True}]
 
     def download_bundle(artifact, headers, budget=None):
         sent.append(headers["Authorization"])
         return bundle(artifact), ""
 
-    monkeypatch.setattr(logs, "list_bundle", list_bundle)
+    monkeypatch.setattr(logs, "list_bundles", list_bundles)
     monkeypatch.setattr(logs, "download_bundle", download_bundle)
     world.run(1, "501", "failure")
     world.run(2, "502", "success")
