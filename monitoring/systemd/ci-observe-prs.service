@@ -1,12 +1,16 @@
-# Hourly ci-observe pull-request backfill.
+# The ci-observe pull-request backfill.
 # Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-prs.service
 #
 # Runs inside the workflow-exporter container because that container has the
 # GitHub token, the `requests` dependency and the /data volume where prs.db
-# lives. --mode auto runs an incremental pass every hour and a full pass with
-# the prune once a day, so a stored pull request is not refetched every hour
-# and the file still covers the retention window: 90 days, as long as the
-# run archive the Overview and the Pull requests page compare against.
+# lives. --mode auto runs an incremental pass every ten minutes and a full
+# pass with the prune once a day, so a stored pull request is not refetched
+# every few minutes and the file still covers the retention window: 90
+# days, as long as the run archive the Overview and the Pull requests page
+# compare against. Every pass also refetches a bounded, per-repository
+# slice of the stale-format rows (LEGACY_SLICE_PER_REPO in
+# ci_observe_prs.py), so a record-format bump backfills within hours
+# instead of waiting for the daily full pass.
 #
 # The pass covers exactly osac and osac-test-infra (PRS_REPOS in
 # ci_observe_prs.py): the two repositories the Pull requests page shows.
