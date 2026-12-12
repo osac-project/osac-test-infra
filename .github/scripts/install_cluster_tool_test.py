@@ -17,6 +17,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 HELPER = REPO / "scripts/osac-install-cluster-tool"
 WORKFLOW = REPO / ".github/workflows/fleet-cluster-tool-install.yml"
+CI_LARGE_CALLER = REPO / ".github/workflows/e2e-vmaas-ci-large-caller.yml"
 
 GOOD_V1 = "#!/usr/bin/env python3\nprint('cluster-tool one')\n"
 GOOD_V2 = "#!/usr/bin/env python3\nprint('cluster-tool two')\n"
@@ -192,6 +193,26 @@ class HelperTest(unittest.TestCase):
 
 
 class WiringTest(unittest.TestCase):
+    def test_ci_large_gate_requires_successful_cluster_tool_resolution(self) -> None:
+        # Regression guard for the fail-open e2e gate: the e2e job may never
+        # boot on an unverified cluster-tool. A skipped check/update is fine
+        # (version=none or runner already current); a missing resolve result
+        # never is.
+        caller = yaml.safe_load(CI_LARGE_CALLER.read_text())
+        job = caller["jobs"]["osac-ci-large"]
+        for needed in (
+            "resolve-osac-source",
+            "resolve-cluster-tool",
+            "check-cluster-tool",
+            "update-cluster-tool",
+        ):
+            self.assertIn(needed, job["needs"])
+        cond = job["if"]
+        self.assertIn("resolve-osac-source.result == 'success'", cond)
+        self.assertIn("resolve-cluster-tool.result == 'success'", cond)
+        self.assertIn("check-cluster-tool.result", cond)
+        self.assertIn("update-cluster-tool.result", cond)
+
     def test_sudoers_allows_exactly_the_helper_with_one_version_argument(self) -> None:
         text = (REPO / "scripts/machine-init.sh").read_text()
         self.assertIn(
@@ -214,14 +235,23 @@ class WiringTest(unittest.TestCase):
     def test_workflow_is_on_demand_only_with_a_required_tag(self) -> None:
         wf = self.workflow()
         triggers = wf.get("on") or wf.get(True)
-        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        self.assertEqual(list(triggers), ["workflow_dispatch", "workflow_call"])
         self.assertTrue(triggers["workflow_dispatch"]["inputs"]["tag"]["required"])
+        self.assertTrue(triggers["workflow_call"]["inputs"]["tag"]["required"])
+        self.assertTrue(triggers["workflow_call"]["inputs"]["hosts"]["required"])
         self.assertEqual(wf["permissions"], {})
 
-    def test_workflow_runs_only_from_main_and_targets_osac_1_to_15_only(self) -> None:
+    def test_workflow_runs_only_from_main_and_targets_osac_1_to_15_and_ci_large(self) -> None:
         text = WORKFLOW.read_text()
-        self.assertIn("github.ref == 'refs/heads/main'", text)
+        # Main-only is enforced by the failing "Refuse to run outside main"
+        # step (a silent job-level skip let called runs no-op in green).
+        self.assertIn("refs/heads/main", text)
+        self.assertIn("Refuse to run outside main", text)
+        self.assertLess(text.index("Refuse to run outside main"), text.index("actions/checkout"))
+        self.assertNotIn("continue-on-error", text)
+        # The fleet selector; explicit called runs may also name osac-ci-large.
         self.assertIn("^osac-[0-9]+$", text)
+        self.assertIn("osac-ci-large", text)
         self.assertNotRegex(text, r"\$\{\{[^}]*secrets\.")
         self.assertNotIn("secrets: inherit", text)
 

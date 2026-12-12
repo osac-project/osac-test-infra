@@ -35,9 +35,17 @@ on:
         description: "Self-hosted runner label. Defaults to osac-ci-large, which should only be assigned to a host sized for three MNO VMs."
         required: false
         default: "osac-ci-large"
+      cluster-tool-version:
+        description: "cluster-tool version to install on the runner before the run: 'latest' (default) for the newest release tag, an explicit tag like v1.0.4, or 'none' to skip the refresh. Scheduled runs always get 'latest'."
+        required: false
+        default: "latest"
 
 concurrency:
-  group: e2e-ci-large
+  # Host-scoped exclusion shared with the fleet installs (jobs and workflow
+  # runs share a concurrency group): version validation, the refresh decision
+  # and the E2E use of the tool are serialized with any install targeting the
+  # same host, so a pinned run cannot pick up a replacement version mid-flight.
+  group: fleet-cluster-tool-install-${{ inputs.runner-label || 'osac-ci-large' }}
   cancel-in-progress: false
   queue: max
 
@@ -67,9 +75,107 @@ jobs:
           echo "Resolved ${OSAC_REPO}@${sha} from ${OSAC_REF}"
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
+  resolve-cluster-tool:
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve the cluster-tool tag to install
+        id: tag
+        env:
+          REQUESTED: ${{ inputs.cluster-tool-version || 'latest' }}
+          RUNNER_LABEL: ${{ inputs.runner-label || 'osac-ci-large' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RUNNER_LABEL}" =~ ^(osac-([1-9]|1[0-5])|osac-ci-large)$ ]]; then
+            echo "::error::runner-label must be a single host: one of osac-1..osac-15 or osac-ci-large (got '${RUNNER_LABEL}')" >&2
+            exit 1
+          fi
+          req="$(tr -d '[:space:]' <<<"${REQUESTED}")"
+          if [[ "${req}" == "none" ]]; then
+            echo "cluster-tool refresh disabled by cluster-tool-version=none"
+            echo "tag=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ "${req}" == "latest" ]]; then
+            tag="$(git ls-remote --tags https://github.com/osac-project/cluster-tool.git \
+              | sed -nE 's#.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' \
+              | sort -V | tail -1)"
+            if [[ -z "${tag}" ]]; then
+              echo "::error::could not resolve the latest cluster-tool tag" >&2
+              exit 1
+            fi
+          else
+            if [[ ! "${req}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::cluster-tool-version must be 'latest', 'none', or a vX.Y.Z tag (got '${req}')" >&2
+              exit 1
+            fi
+            tag="${req}"
+          fi
+          if ! git ls-remote --exit-code --tags \
+              https://github.com/osac-project/cluster-tool.git "refs/tags/${tag}" >/dev/null; then
+            echo "::error::${tag} is not a tag of osac-project/cluster-tool" >&2
+            exit 1
+          fi
+          echo "Resolved cluster-tool ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+  check-cluster-tool:
+    name: Check installed cluster-tool on the runner
+    needs: resolve-cluster-tool
+    if: ${{ needs.resolve-cluster-tool.outputs.tag != '' }}
+    runs-on: ${{ inputs.runner-label || 'osac-ci-large' }}
+    permissions: {}
+    timeout-minutes: 10
+    outputs:
+      refresh: ${{ steps.check.outputs.refresh }}
+    steps:
+      - name: Compare the installed cluster-tool with the resolved tag
+        id: check
+        env:
+          TAG: ${{ needs.resolve-cluster-tool.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version_file=/usr/local/share/cluster-tool/VERSION
+          current=""
+          if [[ -r "${version_file}" ]]; then
+            current="$(cut -d' ' -f1 "${version_file}" | head -1)"
+            # Only trust a well-formed tag; anything else means "unknown".
+            [[ "${current}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || current=""
+          fi
+          echo "runner has cluster-tool ${current:-unknown}; resolved tag is ${TAG}"
+          if [[ "${current}" == "${TAG}" ]]; then
+            echo "cluster-tool ${TAG} is already installed; skipping the update job"
+            echo "Runner ${RUNNER_NAME:-unknown} already at cluster-tool ${TAG}; update skipped" >> "${GITHUB_STEP_SUMMARY}"
+            echo "refresh=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "runner is at ${current:-unknown}; the update job will install ${TAG}"
+            echo "refresh=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  update-cluster-tool:
+    name: Update cluster-tool on the runner
+    needs: [resolve-cluster-tool, check-cluster-tool]
+    if: ${{ needs.resolve-cluster-tool.outputs.tag != '' && needs.check-cluster-tool.outputs.refresh == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/fleet-cluster-tool-install.yml
+    with:
+      tag: ${{ needs.resolve-cluster-tool.outputs.tag }}
+      hosts: ${{ inputs.runner-label || 'osac-ci-large' }}
+      caller: e2e-vmaas-ci-large-caller
+
   osac-ci-large:
     name: E2E VMaaS 3-Node Full Install
-    needs: resolve-osac-source
+    needs: [resolve-osac-source, resolve-cluster-tool, check-cluster-tool, update-cluster-tool]
+    # resolve-cluster-tool must have succeeded (even the 'none' path exits
+    # 0 there); check/update are skipped only when cluster-tool-version=none
+    # or the runner is already current, and a skipped need must not skip the
+    # e2e job -- but a failed/cancelled check, update or resolve blocks it
+    # (a stale runner must never boot the cluster silently).
+    if: ${{ always() && needs.resolve-osac-source.result == 'success' && needs.resolve-cluster-tool.result == 'success' && (needs.check-cluster-tool.result == 'success' || needs.check-cluster-tool.result == 'skipped') && (needs.update-cluster-tool.result == 'success' || needs.update-cluster-tool.result == 'skipped') }}
     permissions:
       contents: read
       id-token: write

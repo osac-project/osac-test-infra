@@ -1127,7 +1127,14 @@ class TestFullInstallCallerSecrets:
         """These are not suite rows (see the suite filter), so they do not
         inherit the suite callers' wiring. They must ask for capture."""
         document = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / name).read_text())
-        job = next(job for job in document["jobs"].values() if "uses" in job)
+        # Select the full-install call by its uses value: called workflows
+        # add reusable helper jobs (e.g. update-cluster-tool) before the
+        # full-install call, so the first job with `uses` is not it.
+        job = next(
+            job
+            for job in document["jobs"].values()
+            if isinstance(job.get("uses"), str) and job["uses"].endswith("full-install.yml")
+        )
         assert job["with"]["ci-observe"] is True
 
 
