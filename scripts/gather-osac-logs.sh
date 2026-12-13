@@ -58,6 +58,8 @@ if [[ ! -f "${KUBECONFIG:-}" ]]; then
     exit 1
 fi
 
+infra_only=false
+[[ "${2:-}" != "--osac-infra-only" ]] || infra_only=true
 capture_timeout=(timeout)
 capture_with_timeout() {
     local label="$1" duration="$2" rc
@@ -69,6 +71,32 @@ capture_with_timeout() {
     }
 }
 
+capture_namespace_log() {
+    local label="$1" file="$2" deadline="$3" pending_dir="$4"
+    shift 4
+    if [[ "$infra_only" == false ]]; then
+        capture_with_timeout "$label" 60s "$@" > "$file" 2>&1 || true
+        return
+    fi
+
+    # The whole optional phase shares one deadline. Only a completed request
+    # can move its log out of the scratch directory.
+    local remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || return 0
+    local pending_file="$pending_dir/${file##*/}"
+    if capture_with_timeout "$label" "${remaining}s" "$@" > "$pending_file" 2>/dev/null; then
+        mv -- "$pending_file" "$file"
+    fi
+}
+
+wait_for_namespace_logs() {
+    local pid status=0
+    for pid in "$@"; do
+        wait "$pid" || status=1
+    done
+    return "$status"
+}
+
 collect_namespace_logs() {
     local ns="$1"
     local dir="$2"
@@ -78,49 +106,226 @@ collect_namespace_logs() {
         echo "Namespace $ns already has categorized pod diagnostics; skipping duplicate capture"
         return 0
     fi
-    mkdir -p "${dir}"
-    capture_with_timeout "pods ${ns}" 30s oc get pods -n "${ns}" -o wide > "${dir}/pods.txt" 2>&1 || true
-    capture_with_timeout "events ${ns}" 30s oc get events -n "${ns}" --sort-by=.lastTimestamp \
-        > "${dir}/events.txt" 2>&1 || true
-    capture_with_timeout "pod descriptions ${ns}" 30s oc describe pods -n "${ns}" \
-        > "${dir}/pods-describe.txt" 2>&1 || true
-    capture_with_timeout "deployments ${ns}" 30s oc get deployments -n "${ns}" -o wide \
-        > "${dir}/deployments.txt" 2>&1 || true
-    capture_with_timeout "jobs ${ns}" 30s oc get jobs -n "${ns}" -o wide > "${dir}/jobs.txt" 2>&1 || true
-    capture_with_timeout "statefulsets ${ns}" 30s oc get statefulsets -n "${ns}" -o wide \
-        > "${dir}/statefulsets.txt" 2>&1 || true
-    local pods_json pod container kind log_prefix pending=0
-    pods_json=$(capture_with_timeout "pod discovery ${ns}" 30s oc get pods -n "${ns}" -o json \
-        2> "${dir}/pod-discovery-errors.txt") || true
+    local status_timeout=30s pending_dir="" log_deadline=0
+    [[ "$infra_only" == false ]] || status_timeout=5s
+    mkdir -p "${dir}" || return 1
+    capture_with_timeout "pods ${ns}" "$status_timeout" oc get pods -n "${ns}" -o wide \
+        > "${dir}/pods.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    capture_with_timeout "events ${ns}" "$status_timeout" oc get events -n "${ns}" --sort-by=.lastTimestamp \
+        > "${dir}/events.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    capture_with_timeout "pod descriptions ${ns}" "$status_timeout" oc describe pods -n "${ns}" \
+        > "${dir}/pods-describe.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    capture_with_timeout "deployments ${ns}" "$status_timeout" oc get deployments -n "${ns}" -o wide \
+        > "${dir}/deployments.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    capture_with_timeout "jobs ${ns}" "$status_timeout" oc get jobs -n "${ns}" -o wide \
+        > "${dir}/jobs.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    capture_with_timeout "statefulsets ${ns}" "$status_timeout" oc get statefulsets -n "${ns}" -o wide \
+        > "${dir}/statefulsets.txt" 2>&1 || [[ "$infra_only" == false ]] || return 1
+    local pods_json containers pod container kind log_prefix
+    local -a pids=()
+    pods_json=$(capture_with_timeout "pod discovery ${ns}" "$status_timeout" oc get pods -n "${ns}" -o json \
+        2> "${dir}/pod-discovery-errors.txt") || [[ "$infra_only" == false ]] || return 1
+    if [[ "$infra_only" == true ]]; then
+        # A valid empty pod list is enough for status-only diagnostics.
+        jq -es '
+            def named: .name | type == "string" and length > 0;
+            def containers: type == "array" and all(.[]; named);
+            length == 1 and (.[0].items |
+                type == "array" and all(.[];
+                    (.metadata | named) and
+                    (.spec.containers | containers and length > 0) and
+                    (.spec.initContainers | . == null or containers)))
+        ' <<< "${pods_json}" >/dev/null || return 1
+    fi
+    containers=$(jq -r '.items[]? | .metadata.name as $pod |
+        (.spec.containers[]? | [$pod, .name, "container"]),
+        (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
+        <<< "${pods_json}" 2>> "${dir}/pod-discovery-errors.txt") || [[ "$infra_only" == false ]] || return 1
+    if [[ "$infra_only" == true ]]; then
+        # Leave time for pattern redaction before the wrapper's hard 90s limit.
+        pending_dir="${dir}/.pending"
+        mkdir "$pending_dir" || return 1
+        log_deadline=$((SECONDS + 25))
+    fi
     while IFS=$'\t' read -r pod container kind; do
+        [[ -n "$pod" ]] || continue
+        [[ "$infra_only" == false ]] || (( SECONDS < log_deadline )) || break
         # Kubernetes names exclude underscores, keeping each filename component distinct.
         log_prefix="${dir}/pod-${pod}__${kind}__${container}"
         (
-            capture_with_timeout "pod logs ${ns}/${pod}/${container} current" 60s \
-                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" \
-                > "${log_prefix}__current.log" 2>&1 || true
-            capture_with_timeout "pod logs ${ns}/${pod}/${container} previous" 60s \
-                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" --previous \
-                > "${log_prefix}__previous.log" 2>&1 || true
+            capture_namespace_log "pod logs ${ns}/${pod}/${container} current" \
+                "${log_prefix}__current.log" "$log_deadline" "$pending_dir" \
+                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" || exit 1
+            capture_namespace_log "pod logs ${ns}/${pod}/${container} previous" \
+                "${log_prefix}__previous.log" "$log_deadline" "$pending_dir" \
+                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" --previous
         ) &
-        pending=$((pending + 1))
-        if (( pending == 4 )); then
-            wait
-            pending=0
+        pids+=("$!")
+        if (( ${#pids[@]} == 4 )); then
+            wait_for_namespace_logs "${pids[@]}" || return 1
+            pids=()
         fi
-    done < <(jq -r '.items[]? | .metadata.name as $pod |
-        (.spec.containers[]? | [$pod, .name, "container"]),
-        (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
-        <<< "${pods_json}" 2>> "${dir}/pod-discovery-errors.txt")
-    wait
+    done <<< "$containers"
+    wait_for_namespace_logs "${pids[@]}" || return 1
+    [[ "$infra_only" == false ]] || rm -rf -- "$pending_dir"
+}
+
+# Fulfillment: break-glass credentials base64-encoded inside SQL DEBUG
+# parameters (e.g. tenants.data). The plaintext JSON redaction never sees
+# these. The JWT pass only matches three-segment eyJ.a.b tokens, and the
+# large-blob sweep only kicks in at 500+ chars.
+#
+# Decode-based (not a base64-substring of the key name): embedding
+# "break_glass_credentials" at an arbitrary byte offset does not guarantee
+# a stable base64 substring, so we decode each quoted candidate and look
+# for the key in the plaintext. Without this, the failure-summary grep
+# (-C3 around "error") reprints those SQL lines into the GitHub Actions
+# job log (OSAC-1684).
+redact_break_glass_b64() {
+    # Paths as args: rewrite files in place. No args: stdin -> stdout.
+    python3 /dev/fd/3 "$@" 3<<'PY'
+import base64
+import re
+import sys
+from pathlib import Path
+
+B64_RE = re.compile(rb'"([A-Za-z0-9+/_-]{32,}={0,2})"')
+NEEDLE = b"break_glass_credentials"
+PLACEHOLDER = b'"REDACTED_BREAK_GLASS_B64"'
+
+
+def try_decode(raw):
+    s = raw.rstrip(b"=")
+    pad = b"=" * (-len(s) % 4)
+    candidate = s + pad
+    for dec in (
+        lambda v: base64.b64decode(v, validate=True),
+        lambda v: base64.b64decode(v, altchars=b"-_", validate=True),
+    ):
+        try:
+            return dec(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def scrub(data):
+    def repl(match):
+        decoded = try_decode(match.group(1))
+        if decoded is not None and NEEDLE in decoded:
+            return PLACEHOLDER
+        return match.group(0)
+
+    return B64_RE.sub(repl, data)
+
+
+paths = sys.argv[1:]
+if not paths:
+    sys.stdout.buffer.write(scrub(sys.stdin.buffer.read()))
+else:
+    errors = []
+    for path in paths:
+        p = Path(path)
+        try:
+            original = p.read_bytes()
+        except OSError as exc:
+            print(f"ERROR: cannot read {p}: {exc}", file=sys.stderr)
+            errors.append(str(p))
+            continue
+        updated = scrub(original)
+        if updated != original:
+            try:
+                p.write_bytes(updated)
+            except OSError as exc:
+                print(f"ERROR: cannot write {p}: {exc}", file=sys.stderr)
+                errors.append(str(p))
+    if errors:
+        sys.exit(1)
+PY
+}
+
+redact_artifact_patterns() {
+    local -a b64_files
+
+    # AAP RESOURCE_SERVER SECRET_KEY in YAML, logs, and escaped JSON annotations
+    find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) -print0 \
+        | xargs -0 -r sed -i -E \
+            -e 's/(SECRET_KEY[":\\]+\s*["\\]*)[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
+            -e 's/(SECRET_KEY[^A-Za-z0-9]*value[^A-Za-z0-9]*)[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
+            -e 's/("value":\s*")[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
+        || [[ "$infra_only" == false ]] || return 1
+
+    # JWT tokens in pod descriptions, logs, and AAP job stdout
+    find "${ARTIFACT_DIR}" \( -name "pods-describe.txt" -o -name "*.log" -o -name "*.txt" \) -print0 \
+        | xargs -0 -r sed -i -E 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/REDACTED_JWT/g' || [[ "$infra_only" == false ]] || return 1
+
+    # Router access logs record the request path, query string included. A
+    # credential passed as a query parameter is not in the JSON shapes below, so
+    # keep the parameter name and drop its value.
+    find "${ARTIFACT_DIR}" -name "router-access.log" -print0 \
+        | xargs -0 -r sed -i -E 's/([?&](access_token|id_token|refresh_token|token|code|password|passwd|secret|client_secret|api_?key|auth|authorization|signature|sig|x-amz-signature)=)[^&[:space:]"]+/\1REDACTED/gI' || [[ "$infra_only" == false ]] || return 1
+
+    # Base64-encoded database passwords and API tokens (operator logs, AAP job stdout)
+    # [^"]+ (not [A-Za-z0-9+/=]) so passwords with punctuation (@/%/#) are covered too.
+    # find -exec succeeds on zero matches (unlike xargs); fail closed on sed errors.
+    # bmc_password: defense in depth on top of the jq redaction at collection.
+    find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) \
+        -exec sed -i -E \
+            -e 's/"password":\s*"[^"]+"/"password": "REDACTED"/g' \
+            -e 's/"bmc_password":\s*"[^"]+"/"bmc_password": "REDACTED"/g' \
+            -e 's/"token":\s*"[^"]+"/"token": "REDACTED"/g' \
+            {} + || {
+        echo "ERROR: password/token redaction failed" >&2
+        return 1
+    }
+
+    # Fulfillment: break-glass credentials in controller and grpc-server logs
+    # (plaintext JSON form). Broader than pod-fulfillment-* so describe/event
+    # dumps that copy the same payload are covered too.
+    find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) \
+        -exec sed -i -E 's/"break_glass_credentials"\s*:\s*\{[^}]+\}/"break_glass_credentials":{"password":"REDACTED","username":"REDACTED"}/g' {} + || {
+        echo "ERROR: break-glass plaintext redaction failed" >&2
+        return 1
+    }
+
+    if ! command -v python3 &>/dev/null; then
+        echo "ERROR: python3 is required to redact base64-encoded break-glass credentials" >&2
+        return 1
+    fi
+    readarray -d '' b64_files < <(find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) -print0)
+    wait "$!" || [[ "$infra_only" == false ]] || return 1
+    if [[ ${#b64_files[@]} -gt 0 ]]; then
+        redact_break_glass_b64 "${b64_files[@]}" || return 1
+    fi
+
+    # Broad sweep: .dockerconfigjson base64 blobs
+    find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.json" -o -name "*.jsonl" \) -print0 \
+        | xargs -0 -r sed -i -E 's/(\.dockerconfigjson:\s*)[A-Za-z0-9+/=]{50,}/\1REDACTED/g' || [[ "$infra_only" == false ]] || return 1
+
+    # Broad sweep: curl -u "admin:password" patterns
+    find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" \) -print0 \
+        | xargs -0 -r sed -i -E 's/-u "admin:[^"]*"/-u "admin:REDACTED"/g' || [[ "$infra_only" == false ]] || return 1
+
+    # Env var passwords in pod descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
+    # Skips K8s-masked values that start with '<set to'
+    find "${ARTIFACT_DIR}" -name "pods-describe.txt" -print0 \
+        | xargs -0 -r sed -i -E 's/(_PASSWORD[A-Z_]*:\s+)([^< \t]\S*)/\1REDACTED/g' || [[ "$infra_only" == false ]] || return 1
+
+    # Large base64 blobs in log files (may contain kubeconfigs, certs, serialized secrets)
+    find "${ARTIFACT_DIR}" -type f -name "*.log" -print0 \
+        | xargs -0 -r sed -i -E 's/"[A-Za-z0-9+/]{500,}[A-Za-z0-9+/=]*"/"REDACTED_BLOB"/g' || [[ "$infra_only" == false ]] || return 1
+
+    # Clean up empty files from failed log captures
+    find "${ARTIFACT_DIR}" -type f -empty -delete || [[ "$infra_only" == false ]] || return 1
 }
 
 # Called only with a separate private tree. Exit before the ordinary
 # collectors and the failure summary can read these files.
-if [[ "${2:-}" == "--osac-infra-only" ]]; then
-    capture_timeout=(timeout --foreground)
-    collect_namespace_logs osac-infra "$MGMT_CLUSTER_DIR/namespaces/osac-infra" 1000
-    exit
+if [[ "$infra_only" == true ]]; then
+    capture_timeout=(timeout --foreground --kill-after=1s)
+    collect_namespace_logs osac-infra "$MGMT_CLUSTER_DIR/namespaces/osac-infra" 1000 || exit 1
+    redact_artifact_patterns || exit 1
+    exit 0
 fi
 
 mkdir -p "$ARTIFACT_DIR" "$MGMT_CLUSTER_DIR"
@@ -948,149 +1153,7 @@ fi
 
 echo "Redacting sensitive data..."
 
-# AAP RESOURCE_SERVER SECRET_KEY in YAML, logs, and escaped JSON annotations
-find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) -print0 \
-    | xargs -0 sed -i -E \
-        -e 's/(SECRET_KEY[":\\]+\s*["\\]*)[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
-        -e 's/(SECRET_KEY[^A-Za-z0-9]*value[^A-Za-z0-9]*)[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
-        -e 's/("value":\s*")[A-Za-z0-9_-]{40,}/\1REDACTED/g' \
-    || true
-
-# JWT tokens in pod descriptions, logs, and AAP job stdout
-find "${ARTIFACT_DIR}" \( -name "pods-describe.txt" -o -name "*.log" -o -name "*.txt" \) -print0 \
-    | xargs -0 sed -i -E 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/REDACTED_JWT/g' || true
-
-# Router access logs record the request path, query string included. A
-# credential passed as a query parameter is not in the JSON shapes below, so
-# keep the parameter name and drop its value.
-find "${ARTIFACT_DIR}" -name "router-access.log" -print0 \
-    | xargs -0 -r sed -i -E 's/([?&](access_token|id_token|refresh_token|token|code|password|passwd|secret|client_secret|api_?key|auth|authorization|signature|sig|x-amz-signature)=)[^&[:space:]"]+/\1REDACTED/gI' || true
-
-# Base64-encoded database passwords and API tokens (operator logs, AAP job stdout)
-# [^"]+ (not [A-Za-z0-9+/=]) so passwords with punctuation (@/%/#) are covered too.
-# find -exec succeeds on zero matches (unlike xargs); fail closed on sed errors.
-# bmc_password: defense in depth on top of the jq redaction at collection.
-find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) \
-    -exec sed -i -E \
-        -e 's/"password":\s*"[^"]+"/"password": "REDACTED"/g' \
-        -e 's/"bmc_password":\s*"[^"]+"/"bmc_password": "REDACTED"/g' \
-        -e 's/"token":\s*"[^"]+"/"token": "REDACTED"/g' \
-        {} + || {
-    echo "ERROR: password/token redaction failed" >&2
-    exit 1
-}
-
-# Fulfillment: break-glass credentials in controller and grpc-server logs
-# (plaintext JSON form). Broader than pod-fulfillment-* so describe/event
-# dumps that copy the same payload are covered too.
-find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) \
-    -exec sed -i -E 's/"break_glass_credentials"\s*:\s*\{[^}]+\}/"break_glass_credentials":{"password":"REDACTED","username":"REDACTED"}/g' {} + || {
-    echo "ERROR: break-glass plaintext redaction failed" >&2
-    exit 1
-}
-
-# Fulfillment: break-glass credentials base64-encoded inside SQL DEBUG
-# parameters (e.g. tenants.data). The plaintext JSON redaction above never
-# sees these; the JWT redaction only matches three-segment eyJ.a.b tokens;
-# and the large-blob sweep below only kicks in at 500+ chars.
-#
-# Decode-based (not a base64-substring of the key name): embedding
-# "break_glass_credentials" at an arbitrary byte offset does not guarantee
-# a stable base64 substring, so we decode each quoted candidate and look
-# for the key in the plaintext. Without this, the failure-summary grep
-# (-C3 around "error") reprints those SQL lines into the GitHub Actions
-# job log (OSAC-1684).
-redact_break_glass_b64() {
-    # Paths as args: rewrite files in place. No args: stdin -> stdout.
-    python3 /dev/fd/3 "$@" 3<<'PY'
-import base64
-import re
-import sys
-from pathlib import Path
-
-B64_RE = re.compile(rb'"([A-Za-z0-9+/_-]{32,}={0,2})"')
-NEEDLE = b"break_glass_credentials"
-PLACEHOLDER = b'"REDACTED_BREAK_GLASS_B64"'
-
-
-def try_decode(raw):
-    s = raw.rstrip(b"=")
-    pad = b"=" * (-len(s) % 4)
-    candidate = s + pad
-    for dec in (
-        lambda v: base64.b64decode(v, validate=True),
-        lambda v: base64.b64decode(v, altchars=b"-_", validate=True),
-    ):
-        try:
-            return dec(candidate)
-        except Exception:
-            continue
-    return None
-
-
-def scrub(data):
-    def repl(match):
-        decoded = try_decode(match.group(1))
-        if decoded is not None and NEEDLE in decoded:
-            return PLACEHOLDER
-        return match.group(0)
-
-    return B64_RE.sub(repl, data)
-
-
-paths = sys.argv[1:]
-if not paths:
-    sys.stdout.buffer.write(scrub(sys.stdin.buffer.read()))
-else:
-    errors = []
-    for path in paths:
-        p = Path(path)
-        try:
-            original = p.read_bytes()
-        except OSError as exc:
-            print(f"ERROR: cannot read {p}: {exc}", file=sys.stderr)
-            errors.append(str(p))
-            continue
-        updated = scrub(original)
-        if updated != original:
-            try:
-                p.write_bytes(updated)
-            except OSError as exc:
-                print(f"ERROR: cannot write {p}: {exc}", file=sys.stderr)
-                errors.append(str(p))
-    if errors:
-        sys.exit(1)
-PY
-}
-
-if ! command -v python3 &>/dev/null; then
-    echo "ERROR: python3 is required to redact base64-encoded break-glass credentials" >&2
-    exit 1
-fi
-readarray -d '' b64_files < <(find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" -o -name "*.json" -o -name "*.jsonl" \) -print0)
-if [[ ${#b64_files[@]} -gt 0 ]]; then
-    redact_break_glass_b64 "${b64_files[@]}" || exit 1
-fi
-
-# Broad sweep: .dockerconfigjson base64 blobs
-find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.json" -o -name "*.jsonl" \) -print0 \
-    | xargs -0 sed -i -E 's/(\.dockerconfigjson:\s*)[A-Za-z0-9+/=]{50,}/\1REDACTED/g' || true
-
-# Broad sweep: curl -u "admin:password" patterns
-find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" \) -print0 \
-    | xargs -0 sed -i -E 's/-u "admin:[^"]*"/-u "admin:REDACTED"/g' || true
-
-# Env var passwords in pod descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
-# Skips K8s-masked values that start with '<set to'
-find "${ARTIFACT_DIR}" -name "pods-describe.txt" -print0 \
-    | xargs -0 sed -i -E 's/(_PASSWORD[A-Z_]*:\s+)([^< \t]\S*)/\1REDACTED/g' || true
-
-# Large base64 blobs in log files (may contain kubeconfigs, certs, serialized secrets)
-find "${ARTIFACT_DIR}" -type f -name "*.log" -print0 \
-    | xargs -0 sed -i -E 's/"[A-Za-z0-9+/]{500,}[A-Za-z0-9+/=]*"/"REDACTED_BLOB"/g' || true
-
-# Clean up empty files from failed log captures
-find "${ARTIFACT_DIR}" -type f -empty -delete || true
+redact_artifact_patterns || exit 1
 
 # ── Failure Summary ─────────────────────────────────────────────────
 # Built only after redaction above. Written to the artifact for offline

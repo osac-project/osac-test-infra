@@ -1124,7 +1124,7 @@ jobs:
           timeout-seconds: "120"
 
       - name: Collect private infrastructure diagnostics
-        if: always() && !cancelled()
+        if: failure() && !cancelled()
         continue-on-error: true
         timeout-minutes: 5
         uses: ./.github/actions/collect-private-infra
