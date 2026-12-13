@@ -1596,17 +1596,6 @@ jobs:
           junit-path: ${{ runner.temp }}/test-output/junit.xml
           timeout-seconds: "120"
 
-      - name: Collect private infrastructure diagnostics
-        if: always() && !cancelled()
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: ./.github/actions/collect-private-infra
-        with:
-          namespace: ${{ inputs.namespace }}
-          kubeconfig-path: ${{ runner.temp }}/kubeconfig
-          app-id: ${{ secrets.osac-ci-app-id }}
-          app-key: ${{ secrets.osac-ci-app-private-key }}
-
       - name: Teardown
         if: always()
         env:

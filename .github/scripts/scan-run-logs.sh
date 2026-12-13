@@ -606,7 +606,7 @@ while IFS= read -r art_json; do
     run_gitleaks "${art_dir}" "${art_report}" >/dev/null 2>&1
     # Keep findings and purge behavior, but never include private namespace
     # filenames or values in the scanner's public report, logs or outputs.
-    jq '[.[] | {RuleID: "private-artifact-finding", File: "withheld", StartLine: 0}]' \
+    jq '[.[] | {RuleID, File: "withheld", StartLine}]' \
       "${art_report}" > "${art_report}.masked"
     mv -- "${art_report}.masked" "${art_report}"
   else

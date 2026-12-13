@@ -16,14 +16,6 @@ inputs:
     description: "App key already configured for private artifacts"
     required: false
     default: ""
-  known-secret-files:
-    description: "Known-secret files required by this caller's ordinary release gate"
-    required: false
-    default: ""
-  require-known-secret-files:
-    description: "Require the caller's known-secret files"
-    required: false
-    default: "false"
 runs:
   using: composite
   steps:
@@ -58,8 +50,6 @@ runs:
         private-source-dir: ${{ runner.temp }}/osac-infra-private/artifacts
         private-dispatch-token: ${{ steps.token.outputs.token }}
         k8s-secrets-file: ${{ runner.temp }}/osac-infra-private/k8s-secrets.json
-        known-secret-files: ${{ inputs.known-secret-files }}
-        require-known-secret-files: ${{ inputs.require-known-secret-files }}
 
     - name: Clean up private collection
       if: always()
