@@ -117,6 +117,7 @@ def artifact_payload(api_url: str, *, run_id=RUN_ID, art_id=42, expired=False, s
         "id": art_id,
         "name": f"osac-logs-full-install-{run_id}",
         "size_in_bytes": size,
+        "created_at": recent_iso(0),
         "expired": expired,
         "expires_at": "2026-11-08T10:00:00Z",
         "archive_download_url": f"{api_url}/repos/osac-project/osac/actions/artifacts/{art_id}/zip",
@@ -482,12 +483,8 @@ class TestArtifactFetch:
     def test_a_missing_artifact_is_a_reason(self, trends, github):
         nothing_anywhere(github)
 
-        cases, reason = fetched(trends)
-
-        assert cases is None
-        assert reason == (f"no osac-logs-[<suite>-]full-install-{RUN_ID} (E2E) or"
-                          f" osac-logs-it-<suite>-{RUN_ID} (integration) artifact in "
-                          f"run {RUN_ID} of osac-project/osac or in osac-project/osac-ci-artifacts")
+        with pytest.raises(trends.ReportsMissing, match=f"missing reports: osac-logs-full-install-{RUN_ID}"):
+            fetched(trends)
 
     def test_a_push_run_keeps_its_integration_bundle_on_the_run(self, trends, github, wfe):
         """The Tests workflow's integration runs are push (and pull-request)
@@ -610,12 +607,8 @@ class TestArtifactFetch:
     def test_a_run_with_no_private_artifact_is_a_reason(self, trends, github):
         nothing_anywhere(github)
 
-        cases, reason = fetched(trends, "scheduled")
-
-        assert cases is None
-        assert reason == (f"no osac-logs-[<suite>-]full-install-{RUN_ID} (E2E) or"
-                          f" osac-logs-it-<suite>-{RUN_ID} (integration) artifact in "
-                          f"osac-project/osac-ci-artifacts or in run {RUN_ID} of osac-project/osac")
+        with pytest.raises(trends.ReportsMissing, match=f"missing reports: osac-logs-full-install-{RUN_ID}"):
+            fetched(trends, "scheduled")
 
     def test_a_trigger_without_an_artifact_place_is_a_reason(self, trends, github):
         cases, reason = fetched(trends, "other")
@@ -631,7 +624,8 @@ class TestArtifactFetch:
         github.add(f"/repos/other-org/runs-here/actions/runs/{RUN_ID}/artifacts?per_page=100",
                    FakeResponse(payload={"total_count": 0, "artifacts": []}))
 
-        fetched(trends, "scheduled", "runs-here", org="other-org", api_url="https://api.github.com")
+        with pytest.raises(trends.ReportsMissing):
+            fetched(trends, "scheduled", "runs-here", org="other-org", api_url="https://api.github.com")
 
         assert github.calls and all(
             call.startswith("/repos/other-org/osac-ci-artifacts/") or call.startswith("/repos/other-org/runs-here/")

@@ -386,7 +386,8 @@ class TestHourlyPass:
         assert github.count(LIST_PATH) == 0
         coverage = query(wired, "SELECT * FROM rollup_days")[0]
         assert (coverage["runs_listed"], coverage["runs_parsed"]) == (1, 0)
-        exporter._upsert_job(run_row(conclusion="failure", status="failure", run_attempt=2))
+        exporter._upsert_job(run_row(conclusion="failure", status="failure", run_attempt=2,
+                                     timeline_json=json.dumps([{"started_at": recent_iso(2)}])))
         assert wired.main(["--days", "7"]) == 0
         assert github.count(LIST_PATH) == 1
         coverage = query(wired, "SELECT * FROM rollup_days")[0]
@@ -415,7 +416,7 @@ class TestHourlyPass:
         no_artifacts_anywhere(github)
         assert wired.main(["--days", "7"]) == 0
         assert len(query(wired, "SELECT * FROM test_runs")) == 3
-        assert query(wired, "SELECT state FROM run_fetches") == [{"state": "parsed"}]
+        assert query(wired, "SELECT state FROM run_fetches") == [{"state": "no_data"}]
         assert wired.main(["--days", "7"]) == 0
         assert github.count(LIST_PATH) == 2, "the legacy run is not asked about again"
 

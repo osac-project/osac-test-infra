@@ -235,7 +235,8 @@ def _seed_root_causes(seeded, now):
     try:
         conn.executescript(ROOT_CAUSE_DDL)
         conn.executemany(
-            "INSERT OR REPLACE INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            "INSERT OR REPLACE INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+            " phase, step, classes, flags, evidence, computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         conn.commit()
     finally:
         conn.close()

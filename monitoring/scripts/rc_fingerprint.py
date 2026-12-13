@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS run_root_causes (
   run_id TEXT NOT NULL, suite TEXT NOT NULL, attempt TEXT NOT NULL,
   rc_tier INTEGER NOT NULL, rc_scheme INTEGER NOT NULL, rc_id TEXT NOT NULL,
   phase TEXT, step TEXT, classes TEXT, flags TEXT, evidence TEXT,
-  computed_at TEXT NOT NULL,
+  computed_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (run_id, suite, attempt, rc_tier));
 """
 
@@ -122,15 +122,17 @@ CREATE TABLE IF NOT EXISTS rc_aliases (
 
 
 def ensure_tables(conn) -> None:
-    """Create the two fingerprint tables when the store does not have
-    them yet. Idempotent, and meant to run on every open: the tables are
-    new, an old trends.db comes without them, and a reader that finds
-    none reads no rows and says so in a note -- a missing table is
-    missing data, not an error. The DDL commits here, so arrive outside
+    """Create and migrate the fingerprint tables under one write lock.
+    Idempotent on every open; the revision identifies the selected jobs
+    whose evidence produced a row. The DDL commits here, so arrive outside
     anyone's half-written transaction."""
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(RUN_ROOT_CAUSES_SCHEMA)
         conn.execute(RC_ALIASES_SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(run_root_causes)")}
+        if "revision" not in columns:
+            conn.execute("ALTER TABLE run_root_causes ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
 
 # -- error classes --------------------------------------------------------
 

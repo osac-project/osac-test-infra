@@ -481,7 +481,7 @@ def test_the_phases_of_a_passing_run_add_up_to_its_time(stores):
     assert table["queue"]["mean_s"] == 120
     assert (table["cluster"]["mean_s"], table["install"]["mean_s"], table["test"]["mean_s"]) == (600, 900, 1800)
     assert sum(row["mean_s"] for row in document["phase_table"]) == total["mean_result_s"]
-    assert round(sum(row["share"] for row in document["phase_table"]), 3) == 1.0
+    assert round(sum(row["share"] for row in document["phase_table"] if row["share"] is not None), 3) == 1.0
     steps = {row["step"]: row for row in document["steps"]}
     assert steps["Install OSAC"]["phase_label"] == "Install OSAC"
     assert steps["Install OSAC"]["median_s"] == 900
@@ -729,6 +729,8 @@ def test_an_unreadable_rollup_pass_table_is_unknown_freshness_not_a_crash(stores
     record_passes(stores, trends=0.5, spans=1)
     # A file that opens but is not a database: _open returns a connection,
     # the first execute raises sqlite3.Error inside rollup_passes.
+    with sqlite3.connect(stores.trends_db) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     Path(stores.trends_db).write_bytes(b"SQLite format 3\x00" + b"\x00" * 4080)
 
     assert stores.api().stores.rollup_passes() is None
@@ -1113,7 +1115,8 @@ def seed_root_causes(stores, rows, aliases=()):
     with sqlite3.connect(stores.trends_db) as conn:
         for statement in ROOT_CAUSE_DDL:
             conn.execute(statement)
-        conn.executemany("INSERT INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                         " phase, step, classes, flags, evidence, computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         conn.executemany("INSERT INTO rc_aliases VALUES (?,?,?,?)", aliases)
 
 

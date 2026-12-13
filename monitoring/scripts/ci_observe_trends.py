@@ -88,6 +88,7 @@ import os
 import re
 import sqlite3
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from xml.etree import ElementTree as ET
 
@@ -147,7 +148,7 @@ KEEP_DAYS = int(os.getenv("CI_OBSERVE_KEEP_DAYS", "90"))
 # is read again (while its artifact exists) only when the change can alter
 # its stored answer: bump PARSER_VERSION with every reader change, and
 # raise the threshold below that names the answers the change affects.
-PARSER_VERSION = 7
+PARSER_VERSION = 8
 # The oldest reader whose parsed rows are current. Version 2 (2026-11-07)
 # added the per-run fields (suite, trigger, pull request, failure message,
 # test key); version 3 only changed where an artifact is looked for, which
@@ -155,9 +156,9 @@ PARSER_VERSION = 7
 # parsed run was read again on version 3: some 4,000 runs, for nothing.
 PARSED_CURRENT_FROM = 2
 # The oldest reader whose "no readable artifact" answers are current.
-# Version 3 (2026-11-22) looks in both places an artifact can be, so a run
-# an older reader did not find may be found now.
-NO_DATA_CURRENT_FROM = 3
+# Version 8 restores discovery for unmapped E2E workflows and retries
+# empty expected-report listings while uploads can still arrive.
+NO_DATA_CURRENT_FROM = 8
 # What a pass leaves of the shared token's hourly budget for the exporter,
 # the run pages and the other rollups: at the exporter's gap-check floor
 # (GAP_CHECK_MIN_RATE_LIMIT), so the hourly completeness check still runs
@@ -418,7 +419,7 @@ def candidate_runs(rows):
             run_rows[run_id] = row
 
     grouped = {}
-    for row in rows:
+    for row in phases.latest_suite_jobs(rows):
         if (row.get("category") or "") != "e2e":
             continue
         match = RUN_ID_RE.search(row.get("url") or "")
@@ -761,15 +762,16 @@ class ArtifactFetcher:
             raise
         except EvidenceError as error:
             return None, str(error)
+        if run["reports"]:
+            artifacts, missing = select_reports([(a["name"], a) for a in artifacts], run["reports"])
+            if missing:
+                raise ReportsMissing("missing reports: " + ", ".join(missing))
+            artifacts = [artifact for _, artifact in artifacts]
         if not artifacts:
             expected, other = artifact_places(run.get("trigger"), run["repo"], run_id, self.org)
             return None, (f"no osac-logs-[<suite>-]full-install-{run_id} (E2E) or"
                           f" osac-logs-it-<suite>-{run_id} (integration) artifact"
                           f" in {expected} or in {other}")
-        selected, missing = select_reports([(a["name"], a) for a in artifacts], run["reports"])
-        if missing:
-            raise ReportsMissing("missing reports: " + ", ".join(missing))
-        artifacts = [artifact for _, artifact in selected]
         if len(artifacts) > MAX_ARTIFACTS_PER_RUN:
             return None, f"{len(artifacts)} artifacts exceed the per-run bound of {MAX_ARTIFACTS_PER_RUN}"
         file_count = 0
@@ -802,6 +804,11 @@ class ArtifactFetcher:
             parsed, parse_reason = parse_junit_outcomes(artifact_files)
             if parsed is None:
                 return None, parse_reason
+            report = run["reports"].get(name) or {}
+            test_failed = any(phases.step_phase(step, job) == "test"
+                              for job, step in phases.failed_steps(report.get("failed_step")))
+            if test_failed and not parsed:
+                raise ReportsMissing(f"{name}: the test step failed but its report has no executed test")
             cases.extend(parsed)
         if not cases:
             return None, "artifact has no testcase that ran"
@@ -911,7 +918,7 @@ def day_is_superset(previous_ids, current_ids):
     return set(previous_ids) <= set(current_ids)
 
 
-def write_day(conn, day, rows, coverage, runs=None):
+def write_day(conn, day, rows, coverage, runs=None, fetches=()):
     """Replace one day's rollup rows, raw run rows and coverage row in one
     transaction.
 
@@ -947,6 +954,7 @@ def write_day(conn, day, rows, coverage, runs=None):
             " VALUES (:day, :runs_listed, :runs_parsed, :runs_unavailable, :generated_at, :parsed_run_ids)",
             {**coverage, "parsed_run_ids": json.dumps(coverage.get("parsed_run_ids", []))},
         )
+        record_fetches(conn, fetches, commit=False)
 
 
 def prune_old_days(conn: sqlite3.Connection, cutoff: str) -> None:
@@ -1197,7 +1205,7 @@ def failed_suite_runs(rows, now):
     latest attempt is picked, never before it.
     """
     latest = {}
-    for row in rows:
+    for row in phases.combine_suite_jobs(rows):
         identity = suite_run_identity(row)
         if identity is None:
             continue
@@ -1248,6 +1256,7 @@ def tier_one_root_cause_rows(rows, now):
             "flags": json.dumps(flags, sort_keys=True),
             "evidence": rc_fingerprint.EVIDENCE_STRUCTURED,
             "computed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "revision": reports_revision(expected_reports(row["_jobs"], run_id)),
         })
     return root_causes
 
@@ -1310,9 +1319,9 @@ def archive_suite_runs(conn, exporter_db, now=None):
         conn.executemany(
             "INSERT INTO run_root_causes"
             " (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step,"
-            " classes, flags, evidence, computed_at)"
+            " classes, flags, evidence, computed_at, revision)"
             " VALUES (:run_id, :suite, :attempt, :rc_tier, :rc_scheme, :rc_id,"
-            " :phase, :step, :classes, :flags, :evidence, :computed_at)"
+            " :phase, :step, :classes, :flags, :evidence, :computed_at, :revision)"
             # Same-scheme rows refresh in place (a re-roll rewrites the id
             # it computed, pure and unchanged); a row of an earlier scheme
             # is left exactly as it stands for the sweep to alias. See the
@@ -1320,7 +1329,7 @@ def archive_suite_runs(conn, exporter_db, now=None):
             " ON CONFLICT(run_id, suite, attempt, rc_tier) DO UPDATE SET"
             " rc_scheme = excluded.rc_scheme, rc_id = excluded.rc_id, phase = excluded.phase,"
             " step = excluded.step, classes = excluded.classes, flags = excluded.flags,"
-            " evidence = excluded.evidence, computed_at = excluded.computed_at"
+            " evidence = excluded.evidence, computed_at = excluded.computed_at, revision = excluded.revision"
             " WHERE run_root_causes.rc_scheme = excluded.rc_scheme",
             root_causes,
         )
@@ -1383,11 +1392,12 @@ def read_decision(run, fetch, has_stored, now, force=False):
         and version < GROUPED_HISTORY_VERSION
     )
     changed = run.get("revision") and run["revision"] != fetch.get("revision")
+    stale = fetch.get("evidence_revision") and run.get("revision") != fetch["evidence_revision"]
     created = phases.parse_time(run.get("created_at"))
     retained = created and now - created < timedelta(days=ARTIFACT_RETENTION_DAYS - 1)
     if changed and retained and (fetch.get("revision") or outdated_groups):
         return "fetch"
-    if state == "parsed":
+    if state == "parsed" and not stale:
         if not has_stored:
             return "fetch"
         # Once per reader: a re-read that found the artifact gone keeps the
@@ -1398,7 +1408,7 @@ def read_decision(run, fetch, has_stored, now, force=False):
             if created and now - created < timedelta(days=ARTIFACT_RETENTION_DAYS - 1):
                 return "fetch"
         return "stored"
-    if state == "no_data":
+    if state == "no_data" or stale:
         # An older reader's failed lookup is re-read: a newer reader can
         # resolve what an older one could not (the private-publication
         # switch of 2026-11-14 was exactly that). Only while the artifact
@@ -1430,17 +1440,17 @@ def read_priority(run, has_stored, now):
     return (1 if has_stored else 0, 0 if expiring else 1, -(created.timestamp() if created else 0), run["run_id"])
 
 
-def record_fetches(conn, entries):
+def record_fetches(conn, entries, *, commit=True):
     """Insert or replace run_fetches rows, each checked by this reader."""
-    with conn:
+    with conn if commit else nullcontext():
         conn.executemany(
             "INSERT OR REPLACE INTO run_fetches"
             " (run_id, day, state, reason, version, checked_at, finished_at, checked_version,"
             " revision, evidence_revision, evidence_at)"
             " VALUES (:run_id, :day, :state, :reason, :version, :checked_at, :finished_at, :checked_version,"
             " :revision, :evidence_revision, :evidence_at)",
-            [{"revision": "", "evidence_revision": "", "evidence_at": "", **entry,
-              "checked_version": PARSER_VERSION} for entry in entries],
+            [{"revision": "", "evidence_revision": "", "evidence_at": "",
+              "checked_version": PARSER_VERSION, **entry} for entry in entries],
         )
 
 
@@ -1564,9 +1574,21 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
     changed_days = set()
     parsed_now = {}
     no_data = []
+    pending = {}
     wanted = []
     for run in runs:
         run_id = run["run_id"]
+        previous = fetches.get(run_id) or {}
+        grouped = any(suite in ("it-fulfillment", "it-bmf") for suite in run.get("suites") or [])
+        run["evidence_current"] = (
+            run.get("finished", True)
+            and (not previous.get("revision") or previous.get("evidence_revision") == run.get("revision"))
+            and (not grouped or (previous.get("version") or 0) >= GROUPED_HISTORY_VERSION)
+        )
+        if previous and previous.get("revision") != run.get("revision"):
+            changed_days.add(run["day"])
+            pending[run_id] = {**previous, "revision": run.get("revision") or "",
+                               "finished_at": run.get("finished_at") or ""}
         decision = read_decision(run, fetches.get(run_id), run_id in stored, now, force)
         plan[decision] += 1
         if decision == "fetch":
@@ -1611,6 +1633,7 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
         if cases:
             entry.update(evidence_revision=entry["revision"], evidence_at=checked_at)
             run["cases"] = cases
+            run["evidence_current"] = True
             parsed_now[run_id] = {**entry, "state": "parsed"}
             changed_days.add(run["day"])
             logger.info("  %s run %s: %d test(s)", run["repo"], run_id, len(cases))
@@ -1623,6 +1646,8 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
             # reader already looked, so it does not look again every hour.
             run["cases"] = stored[run_id]
             previous = fetches.get(run_id) or {}
+            run["evidence_current"] = bool(previous.get("evidence_revision") == run.get("revision"))
+            changed_days.add(run["day"])
             no_data.append({**entry, "state": "no_data" if incomplete else "parsed",
                             "version": previous.get("version") or entry["version"],
                             "evidence_revision": previous.get("evidence_revision") or "",
@@ -1635,17 +1660,22 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
         "%d run(s): %d to read, %d read now, %d left for the next passes, %d reused from trends.db, %d skipped",
         len(runs), plan["fetch"], read, left, plan["stored"], plan["skip"],
     )
-    if no_data:
-        record_fetches(conn, no_data)
+    pending.update({entry["run_id"]: entry for entry in no_data})
+    pending.update(parsed_now)
 
     generated_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for day in sorted({run["day"] for run in runs}):
         day_runs = [run for run in runs if run["day"] == day]
-        parsed_ids = sorted(run["run_id"] for run in day_runs if run.get("cases"))
+        retained_ids = sorted(run["run_id"] for run in day_runs if run.get("cases"))
+        current_runs = [run for run in day_runs if run["evidence_current"]]
+        parsed_ids = sorted(run["run_id"] for run in current_runs if run.get("cases"))
+        day_fetches = [pending[run["run_id"]] for run in day_runs if run["run_id"] in pending]
         previous = conn.execute(
             "SELECT runs_listed, runs_parsed, parsed_run_ids FROM rollup_days WHERE day = ?", (day,)
         ).fetchone()
         previous_ids = json.loads(previous["parsed_run_ids"] or "[]") if previous else []
+        preserved_ids = sorted(set(previous_ids) | {row[0] for row in conn.execute(
+            "SELECT DISTINCT run_id FROM test_runs WHERE day = ?", (day,))})
         if previous and not force:
             unchanged = (
                 day not in changed_days
@@ -1653,27 +1683,29 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
                 and sorted(previous_ids) == parsed_ids
             )
             if unchanged:
+                record_fetches(conn, day_fetches)
                 continue
             # Never replace a stored day with a thinner pass. Artifacts expire
             # after 30 days, so a run read before may not be readable now, and
             # its stored rows may predate test_runs; rewriting would delete
             # the only copy.
-            if not day_is_superset(previous_ids, parsed_ids):
+            if not day_is_superset(preserved_ids, retained_ids):
                 logger.warning(
                     "%s: stored run(s) %s are not all readable now %s; keeping the stored rollup"
                     " (--force replaces it anyway)",
-                    day, sorted(set(previous_ids) - set(parsed_ids)), parsed_ids,
+                    day, sorted(set(preserved_ids) - set(retained_ids)), retained_ids,
                 )
+                record_fetches(conn, [entry for entry in day_fetches if entry["run_id"] not in parsed_now])
                 continue
         if previous and force:
-            lost = sorted(set(previous_ids) - set(parsed_ids))
+            lost = sorted(set(preserved_ids) - set(retained_ids))
             if lost:
                 logger.warning(
                     "%s: --force replaces the stored rollup; run(s) %s are not readable now and their"
                     " rows are dropped",
                     day, lost,
                 )
-        rows = rollup_rows(day_runs)
+        rows = rollup_rows(current_runs)
         write_day(conn, day, rows, {
             "day": day,
             "runs_listed": len(day_runs),
@@ -1681,10 +1713,7 @@ def _roll_up(conn, runs, force, now, fetcher=None, max_reads=None):
             "runs_unavailable": len(day_runs) - len(parsed_ids),
             "generated_at": generated_at,
             "parsed_run_ids": parsed_ids,
-        }, test_run_rows(day_runs))
-        day_parsed = [parsed_now[run_id] for run_id in parsed_ids if run_id in parsed_now]
-        if day_parsed:
-            record_fetches(conn, day_parsed)
+        }, test_run_rows(day_runs), fetches=day_fetches)
         logger.info(
             "%s: %d run(s) listed, %d parsed, %d without readable test data, %d rollup row(s)",
             day, len(day_runs), len(parsed_ids), len(day_runs) - len(parsed_ids), len(rows),

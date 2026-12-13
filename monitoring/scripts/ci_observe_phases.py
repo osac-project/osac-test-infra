@@ -228,7 +228,8 @@ def combine_suite_jobs(rows, *, repetitions=False):
     groups = {}
     for row in latest_suite_jobs(rows):
         suite = suite_key(row.get("workflow"))
-        if not suite:
+        if not suite or (row.get("failure_reason") or "").lower() == "gate" \
+                or (row.get("workflow") or "").lower().endswith("-gate"):
             continue
         name = suite_job_name(row) if repetitions else ""
         if suite == "it-fulfillment":
@@ -246,6 +247,8 @@ def combine_suite_jobs(rows, *, repetitions=False):
             row["created_at"] = min(job.get("created_at") or "" for job in jobs)
             row["updated_at"] = max(job.get("updated_at") or "" for job in jobs)
             row["failed_step"] = "; ".join(job["failed_step"] for job in jobs if job.get("failed_step"))
+            row["runner_name"] = ", ".join(dict.fromkeys(
+                job["runner_name"] for job in jobs if job.get("runner_name")))
             row["timeline_json"] = json.dumps([
                 job for member in jobs for job in (member.get("timeline") or load_timeline(member.get("timeline_json")))
             ])

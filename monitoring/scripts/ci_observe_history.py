@@ -357,6 +357,7 @@ def _test_history(document, trends_db, name, repo, window_from, notes, days=DEFA
         return document
     try:
         conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
         resolved = _resolve_test(conn, name, window_from, notes)
         if resolved is None:
             document["matches"] = _test_matches(conn, name, window_from, days)
@@ -393,6 +394,14 @@ def _test_history(document, trends_db, name, repo, window_from, notes, days=DEFA
         }
         run_rows = []
         if _table_columns(conn, "test_runs"):
+            if "evidence_revision" in _table_columns(conn, "run_fetches"):
+                where += (" AND run_id NOT IN (SELECT run_id FROM run_fetches WHERE revision != ''"
+                          " AND revision != evidence_revision)")
+                if "suite_key" in _table_columns(conn, "test_runs"):
+                    from ci_observe_run_evidence import GROUPED_HISTORY_VERSION
+                    where += (" AND run_id NOT IN (SELECT run_id FROM run_fetches"
+                              f" WHERE version < {GROUPED_HISTORY_VERSION}"
+                              " AND test_runs.suite_key IN ('it-fulfillment', 'it-bmf'))")
             run_rows = [
                 dict(row) for row in conn.execute(
                     "SELECT day, repo, test_id, source_sha, run_id, created_at,"

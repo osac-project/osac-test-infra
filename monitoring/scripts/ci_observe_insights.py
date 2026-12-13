@@ -68,6 +68,7 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
 import ci_observe_spans
+from ci_observe_run_evidence import GROUPED_HISTORY_VERSION, expected_reports, reports_revision
 
 logger = logging.getLogger(__name__)
 
@@ -125,11 +126,11 @@ RC_SHA_RE = re.compile(r"[0-9a-f]{40}")
 # longer active.
 RC_ACTIVE_HOURS = 6
 # The run-store columns the root-cause registry reads on its own: identity,
-# outcome, host, commit and pull request -- neither the step nor the
-# timeline blobs, which the window parse already paid for.
+# outcome, host, commit and pull request; the timeline identifies each
+# physical job across selective retries and repetitions.
 RUN_LIGHT_COLUMNS = (
     "id", "run_id", "repo", "workflow", "pr_display", "conclusion", "event", "failure_reason",
-    "created_at", "run_attempt", "head_sha", "runner_name",
+    "created_at", "updated_at", "run_attempt", "head_sha", "runner_name", "timeline_json", "failed_step",
 )
 
 RUN_PAGE = phases.RUN_PAGE
@@ -301,6 +302,7 @@ def _run_unit_info(row):
         "runner_name": row.get("runner_name") or "",
         "sha": phases.tested_sha(workflow, row.get("head_sha")),
         "head_sha": (row.get("head_sha") or "").strip(),
+        "revision": reports_revision(expected_reports(row.get("_jobs") or [row], row.get("run_id") or row.get("id"))),
         "pr": phases.pr_number(row.get("pr_display"), workflow),
     }
 
@@ -664,6 +666,13 @@ class Stores:
             available = self._columns(conn, table)
             if columns != "*":
                 columns = ", ".join(column if column in available else f"NULL AS {column}" for column in columns)
+            if table == "test_runs" and "evidence_revision" in self._columns(conn, "run_fetches"):
+                where += (" AND run_id NOT IN (SELECT run_id FROM run_fetches WHERE revision != ''"
+                          " AND revision != evidence_revision)")
+                if "suite_key" in available:
+                    where += (" AND run_id NOT IN (SELECT run_id FROM run_fetches"
+                              f" WHERE version < {GROUPED_HISTORY_VERSION}"
+                              " AND test_runs.suite_key IN ('it-fulfillment', 'it-bmf'))")
             return [dict(row) for row in conn.execute(f"SELECT {columns} FROM {table} WHERE {where}", args)]
         except sqlite3.Error:
             return None
@@ -687,7 +696,7 @@ class Stores:
                                 " so no failed run carries a root-cause id"]
             rows = [dict(row) for row in conn.execute(
                 "SELECT run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step, classes,"
-                " flags, evidence, computed_at FROM run_root_causes")]
+                " flags, evidence, computed_at, revision FROM run_root_causes")]
             aliases = []
             if "rc_aliases" in tables:
                 aliases = [dict(row) for row in conn.execute(
@@ -779,6 +788,7 @@ class Stores:
             raise StoreReadError(f"trends.db could not be opened: {error}") from error
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("BEGIN")
             tables = self._tables(conn)
             if "artifact_logs" not in tables or "artifact_log_signatures" not in tables:
                 return set(), []
@@ -788,16 +798,19 @@ class Stores:
             # that made the whole table unreadable after the 2026-11-22
             # deploy, for the hour until the rollup's next pass.
             attempt = "attempt" if "attempt" in self._columns(conn, "artifact_logs") else "'' AS attempt"
+            revision = "revision" if "revision" in self._columns(conn, "artifact_logs") else "'' AS revision"
             run_ids = sorted({run_id for run_id, _ in units})
             indexed, rows = set(), []
             for start in range(0, len(run_ids), 400):
                 chunk = run_ids[start:start + 400]
                 marks = ",".join("?" * len(chunk))
                 for row in conn.execute(
-                        f"SELECT run_id, suite, {attempt} FROM artifact_logs"
+                        f"SELECT run_id, suite, {attempt}, {revision} FROM artifact_logs"
                         f" WHERE state IN ('indexed', 'rejected') AND run_id IN ({marks})", chunk):
                     unit = (str(row["run_id"]), row["suite"])
                     if unit in units and units[unit][1] == ((row["attempt"] or "") or "1"):
+                        if len(units[unit]) > 2 and units[unit][2] and units[unit][2] != row["revision"]:
+                            continue
                         indexed.add(unit)
                 for row in conn.execute(
                         "SELECT signature, kind, phase, run_id, suite, lines FROM artifact_log_signatures"
@@ -851,8 +864,8 @@ def suite_run_fact(row, captures):
     duration = row.get("duration_s")
     total = timing["total_s"] if timing["total_s"] is not None else (float(duration) if duration else None)
     runner = total
-    if len(row.get("_jobs") or []) > 1:
-        durations = [phases.seconds_between(job.get("created_at"), job.get("completed_at")) for job in timeline]
+    if timeline:
+        durations = [phases.seconds_between(job.get("started_at"), job.get("completed_at")) for job in timeline]
         runner = sum(durations) if durations and all(value is not None for value in durations) else None
     cause = phases.failure_cause(conclusion, row.get("failed_step"), timeline)
     run_id = str(row.get("run_id") or row.get("id") or "")
@@ -908,6 +921,7 @@ def suite_run_fact(row, captures):
         "pr_url": f"{PR_PAGE}?var-pr_number={pr}&var-pr_repo={quote(repo, safe='')}" if pr else "",
         "_steps": step_seconds,
         "_unit": row.get("_unit") or unit,
+        "_jobs": row.get("_jobs") or [row],
     }
 
 
@@ -1468,6 +1482,8 @@ class CIObserveInsights:
         previous_passed = [fact for fact in previous_finished if fact["result"] == "passed" and fact["phases"]]
         phase_table = []
         total_mean = mean([fact["total_s"] for fact in passed])
+        runner_mean = (mean([fact["runner_s"] for fact in passed])
+                       if all(fact["runner_s"] is not None for fact in passed) else None)
         for phase in phases.PHASE_KEYS:
             if phase == "queue":
                 values = [fact["queue_s"] for fact in passed if fact["queue_s"] is not None]
@@ -1482,7 +1498,7 @@ class CIObserveInsights:
                 "mean_s": phase_mean,
                 "median_s": percentile(values, 0.5),
                 "p90_s": percentile(values, 0.9),
-                "share": ratio(phase_mean or 0, total_mean) if phase_mean is not None else None,
+                "share": ratio(phase_mean, runner_mean) if phase_mean is not None and phase != "queue" else None,
                 "mean_prev_s": mean(previous_values) if filters.has_previous else None,
                 "delta": change(phase_mean, mean(previous_values)) if filters.has_previous else None,
                 "runs": len(values),
@@ -1568,7 +1584,8 @@ class CIObserveInsights:
 
         current = collect(passed)
         before = collect(previous_passed)
-        run_mean = mean([fact["total_s"] for fact in passed]) or 0
+        run_mean = (mean([fact["runner_s"] for fact in passed]) or 0
+                    if all(fact["runner_s"] is not None for fact in passed) else 0)
         rows = []
         for step, values in current.items():
             step_mean = mean(values)
@@ -1892,7 +1909,11 @@ class CIObserveInsights:
             fact = max(members, key=lambda member: member["attempt"] or 1)
             facts[unit] = fact
             conclusion = phases.combined_conclusion(member["conclusion"] for member in members)
-            units[unit] = (phases.result_key(conclusion), str(fact["attempt"] or 1))
+            revision = ""
+            if unit[1] in ("it-fulfillment", "it-bmf"):
+                jobs = [job for member in members for job in member.get("_jobs") or []]
+                revision = reports_revision(expected_reports(jobs, unit[0]))
+            units[unit] = (phases.result_key(conclusion), str(fact["attempt"] or 1), revision)
         try:
             indexed, stored = self.stores.artifact_signatures(units)
         except StoreReadError as error:
@@ -2022,13 +2043,22 @@ class CIObserveInsights:
         # (run id, suite) unit, per stored attempt, each tier side by side.
         # A tier-2 row is never overwritten by tier-1 work, so the tier
         # preference happens here, at reading time.
+        current_revisions = {}
+        for row in phases.combine_suite_jobs([job for fact in finished for job in fact.get("_jobs") or []]):
+            info = _run_unit_info(row)
+            if info and info["suite"] in ("it-fulfillment", "it-bmf"):
+                current_revisions[(info["run_id"], info["suite"])] = info["revision"]
         by_unit = defaultdict(lambda: defaultdict(list))
         for row in stored:
             unit = (str(row["run_id"] or ""), str(row["suite"] or ""))
+            if unit in current_revisions and row.get("revision") != current_revisions[unit]:
+                continue
             by_unit[unit][_rc_attempt(row["attempt"])].append(row)
 
-        def preferred_row(unit, attempt):
+        def preferred_row(unit, attempt, revision):
             rows = by_unit.get(unit, {}).get(attempt)
+            if unit[1] in ("it-fulfillment", "it-bmf"):
+                rows = [row for row in rows or [] if row.get("revision") == revision]
             return max(rows, key=lambda row: _rc_number(row, "rc_tier")) if rows else None
 
         # `held` stays a loop variable's name further down (the unit info
@@ -2066,7 +2096,7 @@ class CIObserveInsights:
         light_rows, light_notes = self.stores.run_rows_for(scan)
         notes.extend(light_notes)
         unit_info = {}
-        for row in light_rows:
+        for row in phases.combine_suite_jobs(light_rows):
             info = _run_unit_info(row)
             if info is None:
                 continue
@@ -2086,7 +2116,7 @@ class CIObserveInsights:
                     continue
                 if info["result"] != "failed":
                     continue  # a re-run that passed owns no id now
-                row = preferred_row(unit, str(info["attempt"] or 1))
+                row = preferred_row(unit, str(info["attempt"] or 1), info["revision"])
                 if row is None or display(row["rc_id"]) != rc_id:
                     continue
                 members.append((info, row))
@@ -2110,7 +2140,7 @@ class CIObserveInsights:
         for fact in finished:
             info = _fact_unit_info(fact)
             siblings.setdefault((info["run_id"], info["suite"]), info)
-        for row in sibling_rows:
+        for row in phases.combine_suite_jobs(sibling_rows):
             info = _run_unit_info(row)
             if info is None:
                 continue

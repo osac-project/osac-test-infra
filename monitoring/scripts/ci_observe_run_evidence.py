@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 ORG = os.getenv("GITHUB_ORG", "osac-project")
 API_URL = os.getenv("API_URL", "https://api.github.com")
 JOBS_HISTORY_DAYS = int(os.getenv("JOBS_HISTORY_DAYS", "30"))
-GROUPED_HISTORY_VERSION = 7
+GROUPED_HISTORY_VERSION = 8
 # Where an E2E run's logs artifact (with the JUnit file) is. Two eras:
 # until 2026-11-14, pull-request and merge-queue runs uploaded the artifact
 # to their own run (e2e-pr-*.yml, e2e-queue.yml passed no app key on
@@ -279,7 +279,8 @@ def expected_reports(rows, run_id, *, suite=""):
     expected = {}
     for row in ci_observe_phases.latest_suite_jobs(rows):
         key = suite or ci_observe_phases.suite_key(row.get("workflow"))
-        if key not in SUITE_ARTIFACTS:
+        if key not in SUITE_ARTIFACTS or (row.get("failure_reason") or "").lower() == "gate" \
+                or (row.get("workflow") or "").lower().endswith("-gate"):
             continue
         name = SUITE_ARTIFACTS[key].format(run_id=run_id)
         job_name = ci_observe_phases.suite_job_name(row)
@@ -315,10 +316,10 @@ def select_reports(found, expected):
         spec = expected.get(name)
         if spec is None:
             continue
-        if spec["attempt"] > 1 and f"-attempt-{spec['attempt']}" not in name and spec["started_at"]:
+        if spec["attempt"] > 1 and f"-attempt-{spec['attempt']}" not in name:
             uploaded = ci_observe_phases.parse_time(artifact.get("created_at"))
             started = ci_observe_phases.parse_time(spec["started_at"])
-            if uploaded is None or (started and uploaded < started):
+            if uploaded is None or started is None or uploaded < started:
                 continue
         selected.append(item)
     return selected, sorted(set(expected) - {item[0] for item in selected})
@@ -973,7 +974,10 @@ class CIObserveRunEvidence:
                 "<prN|main>-<run id>-a<attempt>, so it names no suite artifact"
             )
         suite, run_id, run_attempt = match.group(1), int(match.group(2)), int(match.group(3))
-        key = ("failed_tests", run_id, run_attempt, suite)
+        rows = self._ci_observe_run_rows(run_id)
+        active = any(row.get("id") == run_id and not row.get("conclusion") for row in rows)
+        key = ("failed_tests", run_id, run_attempt, suite,
+               reports_revision(expected_reports(rows, run_id)), active)
         cached = self._cache.get(key)
         if cached is not None:
             kind, value = cached
@@ -985,7 +989,7 @@ class CIObserveRunEvidence:
                 raise error_class(message)
             return value
         try:
-            document = self._failed_tests_uncached(capture_id, suite, run_id, run_attempt)
+            document = self._failed_tests_uncached(capture_id, suite, run_id, run_attempt, rows)
         except EvidenceError as error:
             logger.error("failed tests of %s cannot be read: %s", capture_id, error)
             self._cache.put(key, ("error", (type(error), str(error))),
@@ -1010,10 +1014,9 @@ class CIObserveRunEvidence:
             return True
         return False
 
-    def _failed_tests_uncached(self, capture_id, suite, run_id, run_attempt):
+    def _failed_tests_uncached(self, capture_id, suite, run_id, run_attempt, rows):
         if not self.exporter._github_token():
             raise EvidenceError("no GitHub token is configured (PRIVATE_GITHUB_TOKEN), so no artifact can be read")
-        rows = self._ci_observe_run_rows(run_id)
         if not rows:
             raise EvidenceError(
                 f"run {run_id} is not in the exporter's job history (never polled, or older than "
@@ -1048,6 +1051,8 @@ class CIObserveRunEvidence:
                 reason += ("; the suite's stored steps include no upload step, so no artifact was ever"
                            " uploaded (the job log says why it never ran)")
             raise EvidenceError(reason)
+        if missing:
+            raise ReportsMissing("missing reports: " + ", ".join(missing))
         fields = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0,
                   "time_s": 0, "failed_tests": [], "notes": []}
         reported_failures = {}
@@ -1084,7 +1089,7 @@ class CIObserveRunEvidence:
             reported_failures[name] = bool(parsed["failed_tests"])
             for key in fields:
                 fields[key] += parsed[key]
-        missing_test_notes = [f"{name}: no matching artifact was found; the suite's reports are incomplete" for name in missing]
+        missing_test_notes = []
         for name, row in expected.items():
             if suite not in ("it-fulfillment", "it-bmf"):
                 continue
@@ -1092,12 +1097,13 @@ class CIObserveRunEvidence:
                 step for job, step in ci_observe_phases.failed_steps(row.get("failed_step"))
                 if ci_observe_phases.step_phase(step, job) == "test"
             ]
-            if name not in missing and failed_steps and not reported_failures.get(name):
+            if failed_steps and not reported_failures.get(name):
                 reason = "JUnit lists no failed test"
                 missing_test_notes.append(
                     f"{name}: the test step failed ({', '.join(failed_steps)}), but {reason}. "
                     "The job log has the cause")
-        fields["notes"].extend(missing_test_notes)
+        if missing_test_notes:
+            raise EvidenceError("; ".join(missing_test_notes))
         fields["time_s"] = round(fields["time_s"], 3)
         name = ", ".join(item[0] for item in found)
         if len(found) > 1:
@@ -1107,8 +1113,6 @@ class CIObserveRunEvidence:
             if ci_observe_phases.step_phase(step, job) == "test"
         ]
         if failed_test_steps and not fields["failed_tests"]:
-            if missing_test_notes:
-                raise EvidenceError("; ".join(missing_test_notes))
             raise EvidenceError(
                 f"the test step failed ({failed_test_steps[0]}), but the junit.xml of {name} lists no failed "
                 "test: pytest stopped before it reported one (a collection or internal error, an interrupt, "
@@ -1167,6 +1171,7 @@ class CIObserveRunEvidence:
             return None
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("BEGIN")
             tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if not {"run_fetches", "test_runs"} <= tables:
                 return None
@@ -1190,7 +1195,8 @@ class CIObserveRunEvidence:
             return None
         if fetch["state"] == "no_data" and not fetch["evidence_revision"]:
             return None
-        if suite in ("it-fulfillment", "it-bmf") and (fetch["version"] or 0) < GROUPED_HISTORY_VERSION:
+        if (suite in ("it-fulfillment", "it-bmf") or run_attempt > 1) \
+                and (fetch["version"] or 0) < GROUPED_HISTORY_VERSION:
             return None
         if (suite in ("it-fulfillment", "it-bmf") or fetch["evidence_revision"]) and fetch["evidence_revision"] != revision:
             return None

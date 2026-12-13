@@ -1009,7 +1009,8 @@ def test_the_sweep_names_the_signed_rows_it_leaves_on_an_earlier_scheme(world, m
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
     with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+        conn.execute("INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                     " phase, step, classes, flags, evidence, computed_at) VALUES ('501', 'vmaas', '1', 2, 1,"
                      " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
     monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
@@ -1031,7 +1032,8 @@ def test_a_rerun_sweep_finishes_a_row_it_left_when_evidence_returns(world, monke
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()
     with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+        conn.execute("INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                     " phase, step, classes, flags, evidence, computed_at) VALUES ('501', 'vmaas', '1', 2, 1,"
                      " 'rc-1.2-0badc0de0badc0de', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
     monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
@@ -1180,7 +1182,8 @@ def test_refingerprint_records_aliases_when_the_scheme_changed(world, monkeypatc
     old = {tier: before[("501", "vmaas", "1", tier)]["rc_id"] for tier in (1, 2)}
     with sqlite3.connect(logs.TRENDS_DB) as conn:
         conn.execute(
-            "INSERT INTO run_root_causes VALUES ('999', 'vmaas', '1', 1, 1,"
+            "INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                     " phase, step, classes, flags, evidence, computed_at) VALUES ('999', 'vmaas', '1', 1, 1,"
             " 'rc-1.1-deadbeefdeadbeef', 'build', 'build and load component images',"
             " '[]', '{}', 'structured', '2026-11-01T00:00:00Z')")
     monkeypatch.setattr(logs.rc_fingerprint, "SCHEME", 2)
@@ -1251,7 +1254,8 @@ def test_a_same_scheme_routine_refresh_still_updates_the_row(world):
     world.run(1, "501", "failure")
     logs.open_state(logs.TRENDS_DB).close()  # the writer's own DDL, so the row can be seeded
     with sqlite3.connect(logs.TRENDS_DB) as conn:
-        conn.execute("INSERT INTO run_root_causes VALUES ('501', 'vmaas', '1', 2, 1,"
+        conn.execute("INSERT INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
+                     " phase, step, classes, flags, evidence, computed_at) VALUES ('501', 'vmaas', '1', 2, 1,"
                      " 'rc-1.2-feedfacefeedface', 'install', 'install osac',"
                      " '[\"aap.project-update.failed\"]', '{}', 'bundle', '2026-11-01T00:00:00Z')")
     world.bundles = {"501": {"namespaces/cm/pods/leader.log":

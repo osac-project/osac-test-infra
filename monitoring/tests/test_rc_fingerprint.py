@@ -398,7 +398,7 @@ def test_ensure_tables_is_idempotent_and_carries_the_frozen_columns(tmp_path):
     causes = list(conn.execute("PRAGMA table_info(run_root_causes)"))
     assert [row[1] for row in causes] == [
         "run_id", "suite", "attempt", "rc_tier", "rc_scheme", "rc_id",
-        "phase", "step", "classes", "flags", "evidence", "computed_at",
+        "phase", "step", "classes", "flags", "evidence", "computed_at", "revision",
     ]
     assert {row[1] for row in causes if row[5]} == {"run_id", "suite", "attempt", "rc_tier"}
     aliases = list(conn.execute("PRAGMA table_info(rc_aliases)"))

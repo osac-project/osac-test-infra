@@ -74,6 +74,7 @@ from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import github_credentials  # noqa: E402
+from ci_observe_run_evidence import GROUPED_HISTORY_VERSION
 
 API = os.getenv("API_URL", "https://api.github.com")
 # The audit makes hundreds of GitHub calls over about half an hour, and one
@@ -647,6 +648,20 @@ def run_unit(row):
     return (row.get("workflow") or "").lower()
 
 
+def latest_jobs(rows):
+    """Select each physical job before checking its outcome or evidence."""
+    kept = {}
+    for row in rows:
+        if is_gate(row):
+            continue
+        key = (row_run_id(row), run_unit(row))
+        held = kept.get(key)
+        if held is None or (row.get("run_attempt") or 1, row.get("updated_at") or "") > (
+                held.get("run_attempt") or 1, held.get("updated_at") or ""):
+            kept[key] = row
+    return list(kept.values())
+
+
 def e2e_recount(rows, served):
     """The Overview's runs, passes, failures and cancellations per suite,
     against the stored rows counted by the documented scope. Also returns
@@ -655,14 +670,8 @@ def e2e_recount(rows, served):
     # Each re-run unit's last attempt only: a re-run stores a new row under
     # a new job id and the superseded attempt's row stays stored (see
     # run_unit), the way the served population counts.
-    kept = {}
-    for row in rows:
-        key = (str(row.get("run_id") or row.get("id")), run_unit(row))
-        held = kept.get(key)
-        if held is None or (row.get("run_attempt") or 1) > (held.get("run_attempt") or 1):
-            kept[key] = row
     executions = {}
-    for row in kept.values():
+    for row in latest_jobs(rows):
         suite = documented_suite(row.get("workflow"))
         name = run_unit(row)
         if suite == "it-fulfillment":
@@ -1122,13 +1131,16 @@ def artifact_failures(github, repo, run_id, suite, trigger):
         for job in run_jobs(github, repo, run_id):
             job_name = job.get("name") or ""
             leaf = re.sub(r"-group-[1-9][0-9]*$", "", job_name.rsplit(" / ", 1)[-1].lower())
-            if leaf != kind or job.get("conclusion") not in ("success", "failure", "timed_out"):
+            if leaf != kind:
                 continue
             held = jobs.get(job_name)
             if held is None or (job.get("run_attempt") or 1) > (held.get("run_attempt") or 1):
                 jobs[job_name] = job
         expected = {}
         for job_name, job in jobs.items():
+            if job.get("conclusion") not in ("success", "failure", "timed_out"):
+                return {"failed": None, "tests": 0, "where": where,
+                        "note": f"{job_name}: latest attempt has no verifiable report"}
             report = name
             group = re.search(r"-group-([1-9][0-9]*)$", job_name) if suite == "it-fulfillment" else None
             inventory = re.search(r"(?:^| / )(Metal3|NetBox) / it-bare-metal-fulfillment-operator$", job_name) if suite == "it-bmf" else None
@@ -1146,9 +1158,10 @@ def artifact_failures(github, repo, run_id, suite, trigger):
             job = expected.get(artifact["name"])
             if job is None:
                 continue
-            if (job.get("run_attempt") or 1) > 1 and not attempt and job.get("started_at"):
+            if (job.get("run_attempt") or 1) > 1 and not attempt:
                 uploaded = ts(artifact.get("created_at"))
-                if uploaded is None or uploaded < ts(job["started_at"]):
+                started = ts(job.get("started_at"))
+                if uploaded is None or started is None or uploaded < started:
                     continue
             selected[artifact["name"]] = (attempt, artifact)
         missing = sorted(set(expected) - set(selected))
@@ -1178,16 +1191,26 @@ def artifact_failures(github, repo, run_id, suite, trigger):
     return {"failed": failed, "tests": tests, "where": where, "note": ""}
 
 
-def stored_test_results(trends_db, run_ids):
+def stored_test_results(trends_db, run_ids, expected_rows=()):
     """({run id: {suite: (tests, failed names)}}, {run id: (state, reason)})
     from the test history; suite "" holds the whole run."""
     results, fetches = {}, {}
+    required_after = {}
+    for row in latest_jobs(expected_rows):
+        finished = ts(row.get("updated_at"))
+        if documented_suite(row.get("workflow")) and finished:
+            key = row_run_id(row)
+            required_after[key] = max(required_after.get(key, finished), finished)
     conn = open_ro(trends_db)
     if conn is None or not run_ids:
         if conn is not None:
             conn.close()
         return results, fetches
     try:
+        conn.execute("BEGIN")
+        fetch_columns = {row["name"] for row in conn.execute("PRAGMA table_info(run_fetches)")}
+        provenance = (", revision, evidence_revision, version, evidence_at, checked_at"
+                      if "evidence_revision" in fetch_columns else "")
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_runs)")}
         suite_column = "suite_key" if "suite_key" in columns else "''"
         for start in range(0, len(run_ids), 500):
@@ -1201,8 +1224,19 @@ def stored_test_results(trends_db, run_ids):
                     by_suite[suite][0] = tests + 1
                     if not row["passed"]:
                         failed.add((row["test_id"] or "").rsplit("::", 1)[-1])
-            for row in conn.execute(f"SELECT run_id, state, reason FROM run_fetches WHERE run_id IN ({marks})", part):
-                fetches[str(row["run_id"])] = (row["state"], row["reason"] or "")
+            for row in conn.execute(f"SELECT run_id, state, reason{provenance} FROM run_fetches"
+                                    f" WHERE run_id IN ({marks})", part):
+                key = str(row["run_id"])
+                outdated = (provenance and (row["version"] or 0) < GROUPED_HISTORY_VERSION
+                            and any(suite in results.get(key, {}) for suite in ("it-fulfillment", "it-bmf")))
+                checked = ts(row["evidence_at"] or row["checked_at"]) if provenance else None
+                too_early = provenance and key in required_after and (checked is None or checked < required_after[key])
+                stale = provenance and row["revision"] and row["revision"] != row["evidence_revision"]
+                if outdated or too_early or stale:
+                    results.pop(key, None)
+                    fetches[key] = ("no_data", row["reason"] or "stored cases belong to an older selected job set")
+                else:
+                    fetches[key] = (row["state"], row["reason"] or "")
     except sqlite3.Error as error:
         # Read as "no results" this would report every run as missing its
         # test results: a store fault passed off as a finding. The check
@@ -1301,7 +1335,7 @@ def results_coverage(rows, trends_db, now):
     expected = {}
     unreadable_steps = {}
     unreadable_steps_meta = {}
-    for row in rows:
+    for row in latest_jobs(rows):
         suite = documented_suite(row.get("workflow"))
         if not suite or is_gate(row):
             continue
@@ -1317,7 +1351,7 @@ def results_coverage(rows, trends_db, now):
         if not ran or finished is None or finished > now - RESULTS_GRACE:
             continue
         expected.setdefault((row_run_id(row), suite), row)
-    results, fetches = stored_test_results(trends_db, sorted({run_id for run_id, _ in expected}))
+    results, fetches = stored_test_results(trends_db, sorted({run_id for run_id, _ in expected}), rows)
     missing = dict(unreadable_steps)
     missing.update({key: missing_reason(fetches.get(key[0])) for key in expected
                     if suite_results(results.get(key[0]), key[1]) is None})
@@ -1343,7 +1377,7 @@ def failed_runs_check(github, rows, args, api_get, now):
     the test history."""
     captures = stored_captures(args.jobs_db)
     failed = {}
-    for row in sorted(rows, key=lambda r: r.get("created_at") or "", reverse=True):
+    for row in sorted(latest_jobs(rows), key=lambda r: r.get("created_at") or "", reverse=True):
         run_id = row_run_id(row)
         finished = ts(row.get("updated_at")) or ts(row.get("created_at"))
         if finished is None or finished > now - RESULTS_GRACE:
@@ -1358,7 +1392,7 @@ def failed_runs_check(github, rows, args, api_get, now):
             failed[capture] = (run_id, capture_suite(capture), row)
         if len(failed) >= FAILED_RUNS_CHECKED:
             break
-    results, fetches = stored_test_results(args.trends_db, sorted({run_id for run_id, _, _ in failed.values()}))
+    results, fetches = stored_test_results(args.trends_db, sorted({run_id for run_id, _, _ in failed.values()}), rows)
     audited = []
     for capture, (run_id, suite, row) in failed.items():
         # The run page's Failed tests panel: the failed tests, or the

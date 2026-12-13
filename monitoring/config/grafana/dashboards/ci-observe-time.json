@@ -1181,7 +1181,7 @@
       "type": "table",
       "id": 9,
       "title": "Phases",
-      "description": "Each phase of a passing run: its average, median and slow (p90) duration, its share of the average run, and how its average moved. Population: passing VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: duration and percent.",
+      "description": "Each phase of a passing run: its average, median and slow (p90) duration, its share of active runner time (queue excluded), and how its average moved. Population: passing VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: duration and percent.",
       "gridPos": {
         "x": 14,
         "y": 6,
@@ -1869,7 +1869,7 @@
       "type": "table",
       "id": 12,
       "title": "Steps",
-      "description": "Every workflow step of a passing run, the biggest share first. Share: of the average run. 'vs before': the median compared with the previous window; red means slower. Population: passing VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: duration and percent.",
+      "description": "Every workflow step of a passing run, the biggest share first. Share: of active runner time, excluding queue wait. 'vs before': the median compared with the previous window; red means slower. Population: passing VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs. Time: runs created in the last $days days (the Window above); 'vs before' compares with the $days days before. Unit: duration and percent.",
       "gridPos": {
         "x": 0,
         "y": 23,

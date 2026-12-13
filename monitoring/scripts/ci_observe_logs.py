@@ -165,8 +165,9 @@ from ci_observe_run_evidence import (
     artifact_places,
     expected_reports,
     find_artifacts,
-    select_reports,
     rate_limit_refusal,
+    reports_revision,
+    select_reports,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -185,6 +186,7 @@ ARTIFACT_RETENTION_DAYS = 30
 # A bundle larger than this is refused, not truncated: a truncated log is a
 # lie about what was collected. The largest observed bundle is 6 MB zipped.
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+MAX_RUN_ENTRIES = 100_000
 # Files above this are skipped and counted, not read: the cluster-state
 # text dumps can dwarf the logs, and Loki lines are not the place for them.
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -385,6 +387,8 @@ def open_state(db_path):
         " ingested_at TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, suite))"
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(artifact_logs)")}
+    if "revision" not in columns:
+        conn.execute("ALTER TABLE artifact_logs ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
     if "skipped_lines" not in columns:
         conn.execute("ALTER TABLE artifact_logs ADD COLUMN skipped_lines INTEGER NOT NULL DEFAULT 0")
     if "gatherer_lines" not in columns:
@@ -434,11 +438,10 @@ def runs_in_window(days, now, failures_only):
     conn = sqlite3.connect(f"file:{EXPORTER_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conclusion = "AND conclusion IN ('success', 'failure')"
     try:
         rows = conn.execute(
             "SELECT id, run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
-            f" run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e' {conclusion}"
+            " run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e'"
             " AND run_id IN (SELECT run_id FROM jobs WHERE updated_at >= ?)"
             " AND NOT EXISTS (SELECT 1 FROM jobs parent"
             " WHERE parent.id = jobs.run_id AND COALESCE(parent.conclusion, '') = '')"
@@ -449,6 +452,8 @@ def runs_in_window(days, now, failures_only):
     for row in phases.combine_suite_jobs([dict(row) for row in rows]):
         suite = phases.suite_key(row["workflow"])
         if not suite:
+            continue
+        if row["conclusion"] not in ("success", "failure"):
             continue
         finished = phases.parse_time(row["updated_at"]) or now
         run = {
@@ -466,6 +471,8 @@ def runs_in_window(days, now, failures_only):
             "timeline_json": row["timeline_json"],
             "reports": expected_reports(row["_jobs"], row["run_id"]),
         }
+        run["revision"] = reports_revision(run["reports"])
+        run["_jobs"] = row["_jobs"]
         picked.append(run)
     picked.sort(key=lambda run: run["finished_at"], reverse=True)
     if failures_only:
@@ -521,7 +528,7 @@ def download_bundle(artifact, headers, budget=None):
         return None, "the artifact is not a zip archive"
 
 
-def read_bundle(archive, run, now=None):
+def read_bundle(archive, run, now=None, budget=None):
     """(streams, signatures, counts) of one bundle:
     streams -- {labels tuple: [(ns, line, metadata)]} of the lines to push
         to Loki (failed runs only: every error line, and the failure
@@ -532,6 +539,7 @@ def read_bundle(archive, run, now=None):
     counts -- files, error_lines, skipped_files, lines
     A file over MAX_FILE_BYTES is skipped and counted, never truncated."""
     now = now or datetime.now(timezone.utc)
+    budget = budget if budget is not None else {"bytes": 0, "entries": 0}
     streams = {}
     signatures = {}
     counts = {"files": 0, "lines": 0, "error_lines": 0, "skipped_files": 0, "skipped_lines": 0,
@@ -551,6 +559,9 @@ def read_bundle(archive, run, now=None):
         if info.file_size > bound:
             counts["skipped_files"] += 1
             continue
+        budget["bytes"] += info.file_size
+        if budget["bytes"] > MAX_BUNDLE_BYTES:
+            raise EvidenceError(f"decoded log data exceeds the per-run bound of {MAX_BUNDLE_BYTES} bytes")
         counts["files"] += 1
         kind = "summary" if is_summary else file_kind(info.filename)
         try:
@@ -561,6 +572,9 @@ def read_bundle(archive, run, now=None):
             line = line.rstrip("\r")
             if not line.strip():
                 continue
+            budget["entries"] += 1
+            if budget["entries"] > MAX_RUN_ENTRIES:
+                raise EvidenceError(f"log entries exceed the per-run bound of {MAX_RUN_ENTRIES}")
             counts["lines"] += 1
             if len(line.encode("utf-8", "replace")) > MAX_LINE_BYTES:
                 counts["skipped_lines"] += 1
@@ -659,10 +673,12 @@ NO_COUNTS = {"files": 0, "lines": 0, "error_lines": 0, "skipped_files": 0, "skip
 def record_run(state, run, state_name, reason, counts, now):
     state.execute(
         "INSERT OR REPLACE INTO artifact_logs (run_id, suite, repo, state, reason, files, lines, error_lines,"
-        " skipped_files, skipped_lines, gatherer_lines, ingested_at, attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " skipped_files, skipped_lines, gatherer_lines, ingested_at, attempt, revision)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run["run_id"], run["suite"], run["repo"], state_name, reason,
          counts["files"], counts["lines"], counts["error_lines"], counts["skipped_files"],
-         counts["skipped_lines"], counts["gatherer_lines"], now.strftime("%Y-%m-%dT%H:%M:%SZ"), run["attempt"]))
+         counts["skipped_lines"], counts["gatherer_lines"], now.strftime("%Y-%m-%dT%H:%M:%SZ"), run["attempt"],
+         run.get("revision") or ""))
 
 
 def record_signatures(state, run, signatures):
@@ -692,14 +708,18 @@ def fingerprint_cause(run):
     return cause["phase"], cause["step"]
 
 
-def stored_root_cause(state, run, tier):
+def stored_root_cause(state, run, tier, *, current=True):
     """The run's stored fingerprint row of one tier at this attempt, None
     when it holds none. The attempt is part of the key, so a re-run's rows
     never answer for a run's previous attempt."""
-    return state.execute(
-        "SELECT rc_scheme, rc_id, evidence FROM run_root_causes"
+    row = state.execute(
+        "SELECT rc_scheme, rc_id, evidence, revision FROM run_root_causes"
         " WHERE run_id = ? AND suite = ? AND attempt = ? AND rc_tier = ?",
         (run["run_id"], run["suite"], run["attempt"], tier)).fetchone()
+    if current and row is not None and run["suite"] in ("it-fulfillment", "it-bmf") \
+            and row["revision"] != run.get("revision", ""):
+        return None
+    return row
 
 
 def upsert_root_cause(state, run, tier, classes, evidence, flags, now, rescheme=False):
@@ -720,11 +740,12 @@ def upsert_root_cause(state, run, tier, classes, evidence, flags, now, rescheme=
         phase, step, flags, tier=tier,
         classes=classes if tier == rc_fingerprint.TIER_SIGNED else None)
     rcid = rc_fingerprint.rc_id(description)
-    stored = stored_root_cause(state, run, tier)
+    stored = stored_root_cause(state, run, tier, current=False)
     if stored is not None and stored["rc_scheme"] != rc_fingerprint.SCHEME and not rescheme:
         return False, False
     if stored is not None and stored["rc_id"] == rcid \
-            and stored["rc_scheme"] == rc_fingerprint.SCHEME and stored["evidence"] == evidence:
+            and stored["rc_scheme"] == rc_fingerprint.SCHEME and stored["evidence"] == evidence \
+            and (run["suite"] not in ("it-fulfillment", "it-bmf") or stored["revision"] == run.get("revision", "")):
         return False, False
     aliased = bool(rescheme and stored is not None and stored["rc_id"] != rcid)
     if aliased:
@@ -733,12 +754,13 @@ def upsert_root_cause(state, run, tier, classes, evidence, flags, now, rescheme=
             (stored["rc_id"], rcid, now.strftime("%Y-%m-%dT%H:%M:%SZ")))
     state.execute(
         "INSERT OR REPLACE INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id,"
-        " phase, step, classes, flags, evidence, computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        " phase, step, classes, flags, evidence, computed_at, revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run["run_id"], run["suite"], run["attempt"], tier, rc_fingerprint.SCHEME, rcid, phase,
          # The canonical step (stripped, lowercased) is what the registry's
          # rows show; the cause's own capitalization stays out of the store.
          description["step"],
-         json.dumps(classes or []), json.dumps(flags), evidence, now.strftime("%Y-%m-%dT%H:%M:%SZ")))
+         json.dumps(classes or []), json.dumps(flags), evidence, now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+         run.get("revision") or ""))
     # Committed at once, inside this function: the row and its alias land
     # together, and no caller holds a write transaction while the lane's
     # GitHub fetches run -- trends.db has one writer, and the trends pass
@@ -758,7 +780,8 @@ def bundle_signatures(state, run):
     row = state.execute("SELECT * FROM artifact_logs WHERE run_id = ? AND suite = ?",
                         (run["run_id"], run["suite"])).fetchone()
     if row is None or row["state"] not in ("indexed", "rejected") \
-            or stored_attempt(row) != run["attempt"]:
+            or stored_attempt(row) != run["attempt"] \
+            or (run["suite"] in ("it-fulfillment", "it-bmf") and row["revision"] != run.get("revision", "")):
         return []
     return [entry["signature"] for entry in state.execute(
         "SELECT signature FROM artifact_log_signatures WHERE run_id = ? AND suite = ?",
@@ -959,8 +982,12 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
                 continue
         taken += 1
         try:
-            job = list_failed_job(run, github_headers(), budget)
-            if job is None:
+            if run["suite"] in ("it-fulfillment", "it-bmf") and run.get("_jobs"):
+                jobs = [job for job in run["_jobs"] if job.get("conclusion") in phases.FAILED_CONCLUSIONS]
+            else:
+                job = list_failed_job(run, github_headers(), budget)
+                jobs = [job] if job else []
+            if not jobs or any(not job.get("id") for job in jobs):
                 # Not this run's fact and no error either: the leg's job
                 # is missing from the listing (a name drift, a job GitHub
                 # pruned). The run stays unfingerprinted, and the marker
@@ -971,7 +998,16 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
                                run["repo"], run["run_id"], run["suite"], SUITE_LEG_MARKERS[run["suite"]])
                 record_lane_marker(state, run, LANE_NO_FAILED_JOB, now)
                 continue
-            text, complete = fetch_job_log(job, run, github_headers(), budget)
+            lines, decoded = [], 0
+            for index, job in enumerate(jobs):
+                if (index or run["suite"] in ("it-fulfillment", "it-bmf")) and budget.low():
+                    raise GitHubRateLimited(budget.describe())
+                text, complete = fetch_job_log(job, run, github_headers(), budget)
+                decoded += len(text.encode("utf-8"))
+                if not complete or decoded > RC_STEPLOG_MAX_BYTES:
+                    complete = False
+                    break
+                lines.extend(text.splitlines())
             if not complete:
                 # A log cut at the byte bound stays a truncated log: the
                 # half that is missing may hold the only class, and a
@@ -983,7 +1019,6 @@ def steplog_lane(state, runs, budget, now, bound=None, rescheme=False):
                                 run["repo"], run["run_id"], run["suite"], RC_STEPLOG_MAX_BYTES)
                 record_lane_marker(state, run, LANE_TRUNCATED_LOG, now)
                 continue
-            lines = text.splitlines()
         except GitHubRateLimited as error:
             logger.warning("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
             stopped = str(error)
@@ -1238,6 +1273,7 @@ def main(argv=None):
                             run["outcome"], reason)
                 continue
             streams, signatures, counts = {}, {}, NO_COUNTS.copy()
+            log_budget = {"bytes": 0, "entries": 0}
             for bundle in bundles:
                 if budget.low():
                     raise GitHubRateLimited(budget.describe())
@@ -1245,7 +1281,7 @@ def main(argv=None):
                 if archive is None:
                     break
                 with archive:
-                    part_streams, part_signatures, part_counts = read_bundle(archive, run, now)
+                    part_streams, part_signatures, part_counts = read_bundle(archive, run, now, log_budget)
                 for labels, lines in part_streams.items():
                     streams.setdefault(labels, []).extend(lines)
                 for key, count in part_signatures.items():
@@ -1342,7 +1378,9 @@ def main(argv=None):
 def needs_lookup(row, run, args):
     """Whether this pass looks up the run's bundle, given its artifact_logs
     row (None when never read)."""
-    same_attempt = row is not None and stored_attempt(row) == run["attempt"]
+    same_attempt = (row is not None and stored_attempt(row) == run["attempt"]
+                    and (run["suite"] not in ("it-fulfillment", "it-bmf")
+                         or row["revision"] == run.get("revision", "")))
     if args.resign:
         # A repair pass recomputes what was read: indexed, or rejected by
         # Loki (whose signatures were not recorded before 2026-11-22). A run

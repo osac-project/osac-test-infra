@@ -1347,9 +1347,9 @@ class WorkflowExporter:
         maps it like any other suite run: IT_SUITE_WORKFLOWS for the Tests
         callers, IT_FLAKE_SUITE_WORKFLOWS for the campaigns (the name is
         what trigger_key reads "flake" off, and what keeps the campaigns
-        out of the default population). A leg that was skipped, never
-        started or was cancelled produced no result and gets no row: the
-        run's own row still shows it."""
+        out of the default population). Skipped and never-started jobs get
+        no row. Cancelled retries retain their row so the previous attempt
+        cannot stand in for them."""
         if not WorkflowExporter._is_integration_leg_run(record):
             return []
         flake = (record.get("workflow") or "").strip().lower() == ci_observe_phases.FLAKE_WORKFLOW.lower()
@@ -1371,8 +1371,11 @@ class WorkflowExporter:
         the suite's main job id, its status, conclusion, duration, steps and
         timeline the group's own -- a merge-queue run holds every suite and
         a CI run every leg, and each row times only its own. None when the
-        group produced no result (skipped, cancelled, never started)."""
+        group produced no result; cancelled retries retain their row."""
         result = self._suite_result(group, active)
+        if not result and (main.get("run_attempt") or record.get("run_attempt") or 1) > 1 \
+                and main.get("conclusion") == "cancelled":
+            result = "cancelled"
         if not result:
             return None
         started = min((j["started_at"] for j in group if j.get("started_at")), default="")
@@ -1383,7 +1386,7 @@ class WorkflowExporter:
                 t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
                 t1 = (
                     datetime.fromisoformat(ended.replace("Z", "+00:00"))
-                    if ended and result in ("success", "failure")
+                    if ended and result in ("success", "failure", "cancelled")
                     else datetime.now(timezone.utc)
                 )
                 duration_s = max(0.0, (t1 - t0).total_seconds())
@@ -1399,7 +1402,7 @@ class WorkflowExporter:
             "conclusion": "" if result in ("in_progress", "queued") else result,
             "duration_s": round(duration_s) if duration_s is not None else None,
             "duration": self._fmt_duration(duration_s),
-            "updated_at": ended if result in ("success", "failure") else "",
+            "updated_at": ended if result in ("success", "failure", "cancelled") else "",
             "url": main.get("html_url") or record.get("url", ""),
             "runner_name": self._extract_runner_names(group),
             "steps": self._extract_step_durations(group),

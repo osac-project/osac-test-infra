@@ -70,7 +70,7 @@ Netris, stretched, CaaS agentless-net, full regression and the named installs (*
 | Term | Definition |
 |---|---|
 | Pass rate | Passed ÷ (passed + failed). Cancelled runs are left out. GitHub's conclusion decides. |
-| Time to result | First job created → last job completed, on passing runs. Includes the wait for a runner. Parallel groups overlap in elapsed time; runner hours sum their individual job times. Runs stored before job timelines were kept fall back to their stored duration. |
+| Time to result | First job created → last job completed, on passing runs. Includes the wait for a runner. Parallel groups overlap in elapsed time; runner hours sum their individual started-to-completed job times, excluding queue wait. Runs stored before job timelines were kept fall back to their stored duration. |
 | Wait for a runner | The E2E job's `created_at` → `started_at`. Not measured for runs stored before job timelines were kept. |
 | Phase | Every step of the in-scope workflows maps to one phase (`ci_observe_phases.py`, pinned by a test against the workflow files): queue, CI setup, cluster and hosts, build, install OSAC, tests, logs and teardown, other. The Tests workflow's integration legs name their own steps (checkout and toolchains, the Kind install and the environment make prepare builds, the ginkgo suite, the bundle upload) and map onto the same phases. |
 | Cause | The phase of the first failed step decides; a blocked step (fork authorization, refused inputs) is **Blocked**; a timed-out conclusion or a cancelled step in a failed job is **Timed out**; no failed step at all is **Runner lost**. Causes roll up to five areas: Tests, Build, OSAC install, CI infrastructure, Blocked. |
@@ -99,7 +99,7 @@ Netris, stretched, CaaS agentless-net, full regression and the named installs (*
 |---|---|
 | Numbers | Time to result (median, p90, mean), the runner wait, runner hours, share of hours on failed runs. |
 | Phases | The average passing run by phase per suite, the phase table, phase time per day, the runner wait per day. |
-| Steps | Every step of a passing run: median, p90, share of a run, change. |
+| Steps | Every step of a passing run: median, p90, share of active runner time (queue excluded), change. |
 | Inside the tests | The tests' time split, waits by resource kind, every test by total time, every wait signature, shared fixtures. |
 
 ## Why runs fail
