@@ -1109,6 +1109,8 @@ jobs:
         id: gather
         if: always() && !cancelled()
         uses: ./.github/actions/collect-artifacts
+        env:
+          OSAC_GATHER_INFRA_HOOKS: ${{ steps.install-infra.outcome == 'failure' }}
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig

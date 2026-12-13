@@ -10,6 +10,7 @@
 #   E2E_NAMESPACE          — OSAC namespace (default: osac-e2e-ci)
 #   OSAC_AGENT_NAMESPACE   — namespace where Assisted Installer Agent CRs live (default: E2E_NAMESPACE)
 #   OSAC_LOG_NAMESPACES    — additional namespaces to collect (space-separated)
+#   OSAC_GATHER_INFRA_HOOKS — collect unfinished osac-infra Helm hooks (true to enable)
 #   JUNIT_PATH             — path to JUnit XML to include (optional)
 #   OSAC_E2E_OUTPUT_DIR    — where the E2E suites write their output
 #                            (default: dirname of JUNIT_PATH, else /tmp/test-output);
@@ -73,6 +74,44 @@ capture_with_timeout() {
         return "${rc}"
     }
 }
+
+collect_infra_hooks() {
+    local ns=osac-infra dir="$MGMT_CLUSTER_DIR/namespaces/osac-infra/hooks"
+    local jobs pod container log_prefix deadline
+    mkdir -p "${dir}"
+
+    # Include hooks still running when Helm times out. Save status and names
+    # only, without copying workload specs or expanding the secret inventory.
+    capture_with_timeout "infra hook jobs" 10s oc get jobs -n "${ns}" -l app.kubernetes.io/instance=osac-infra -o json \
+        2> "${dir}/collection-errors.txt" \
+        | jq '[.items[]? | select(.metadata.annotations["helm.sh/hook"])
+            | select(any(.status.conditions[]?; .type == "Complete" and .status == "True") | not)
+            | {name: .metadata.name, status}]' > "${dir}/jobs.json" 2>> "${dir}/collection-errors.txt" || return 0
+    jobs=$(jq -r 'map(.name) | join(",")' "${dir}/jobs.json")
+    [[ -n "${jobs}" ]] || return 0
+
+    capture_with_timeout "infra hook pods" 10s oc get pods -n "${ns}" -l "batch.kubernetes.io/job-name in (${jobs})" -o json \
+        2>> "${dir}/collection-errors.txt" \
+        | jq '[.items[]? | {name: .metadata.name, status,
+            containers: [.spec.containers[]?.name, .spec.initContainers[]?.name]}]' \
+        > "${dir}/pods.json" 2>> "${dir}/collection-errors.txt" || return 0
+
+    # Give the newest attempts priority while leaving time for the usual gather.
+    deadline=$((SECONDS + 30))
+    while IFS=$'\t' read -r pod container; do
+        (( SECONDS < deadline )) || break
+        log_prefix="${dir}/pod-${pod}__${container}"
+        capture_with_timeout "infra hook current logs" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
+            --timestamps --tail=1000 > "${log_prefix}__current.log" 2>&1 || true
+        capture_with_timeout "infra hook previous logs" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
+            --timestamps --tail=1000 --previous > "${log_prefix}__previous.log" 2>&1 || true
+    done < <(jq -r 'sort_by(.status.startTime) | reverse[] | .name as $pod
+        | .containers[] | [$pod, .] | @tsv' "${dir}/pods.json" 2>> "${dir}/collection-errors.txt")
+}
+
+if [[ "${OSAC_GATHER_INFRA_HOOKS:-}" == "true" ]]; then
+    collect_infra_hooks
+fi
 
 # Clone jobs stage their own kubeconfig here and embed the last seven run ID digits in the name.
 if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
