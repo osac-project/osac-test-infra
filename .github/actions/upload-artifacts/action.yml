@@ -81,6 +81,14 @@ inputs:
       the upload to this run.
     required: false
     default: ""
+  private-source-dir:
+    description: "Separate source directory for a private-only artifact"
+    required: false
+    default: ""
+  private-dispatch-token:
+    description: "Verified installation token for the separate private source directory"
+    required: false
+    default: ""
   private-repo-app-id:
     description: "ID of the GitHub App installed on private-repo (OSAC_CI_APP_ID)"
     required: false
@@ -94,11 +102,18 @@ runs:
   using: composite
   steps:
     - name: Verify redaction complete
+      id: verify
       if: always()
       shell: bash
       env:
         ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
+        PRIVATE_SOURCE_DIR: ${{ inputs.private-source-dir }}
       run: |
+        if [[ -n "${PRIVATE_SOURCE_DIR}" ]]; then
+          exec >/dev/null 2>&1
+          ARTIFACT_DIR=${PRIVATE_SOURCE_DIR}
+          [[ -f "${ARTIFACT_DIR}/.redaction-complete" ]] || exit 1
+        fi
         if [[ -f "${ARTIFACT_DIR}/.cluster-copy-in-progress" ]]; then
           echo "::warning::Cluster artifact copy did not complete; discarding partial cluster files."
           find "${ARTIFACT_DIR}" -mindepth 1 -maxdepth 1 \
@@ -122,6 +137,7 @@ runs:
         # first (collect-artifacts.sh), and the upload leaves it out.
 
     - name: Scan artifacts with gitleaks
+      id: scan
       # Skipped only when the caller passes gitleaks: "false" (see the input)
       # and publishes to this run: the release gate and the upload below still
       # run for every caller. A private publication is always scanned.
@@ -129,11 +145,16 @@ runs:
       shell: bash
       env:
         ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
+        PRIVATE_SOURCE_DIR: ${{ inputs.private-source-dir }}
         PRIVATE_REPO: ${{ inputs.private-repo }}
         GITLEAKS_CONFIG: ${{ github.workspace }}/.github/scripts/.gitleaks.toml
         # Same pinned image as scan-run-logs.sh
         GITLEAKS_IMAGE: "ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
       run: |
+        if [[ -n "${PRIVATE_SOURCE_DIR}" ]]; then
+          exec >/dev/null 2>&1
+          ARTIFACT_DIR=${PRIVATE_SOURCE_DIR}
+        fi
         if [[ ! -d "${ARTIFACT_DIR}" ]]; then
           echo "No artifact directory — skipping gitleaks scan"
           exit 0
@@ -174,7 +195,11 @@ runs:
           SELINUX_SUFFIX=",Z"
         fi
 
-        REPORT_DIR="${RUNNER_TEMP}/gitleaks-pre-upload"
+        if [[ -n "${PRIVATE_SOURCE_DIR}" ]]; then
+          REPORT_DIR=$(mktemp -d "${ARTIFACT_DIR%/*}/scan.XXXXXX")
+        else
+          REPORT_DIR="${RUNNER_TEMP}/gitleaks-pre-upload"
+        fi
         mkdir -p "${REPORT_DIR}"
         chmod 777 "${REPORT_DIR}"
         trap 'rm -rf -- "${REPORT_DIR}"' EXIT
@@ -278,10 +303,12 @@ runs:
         rm -rf "${REPORT_DIR}"
 
     - name: Release gate - censor secrets
+      id: release
       if: always()
       shell: bash
       env:
         ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
+        PRIVATE_SOURCE_DIR: ${{ inputs.private-source-dir }}
         KNOWN_SECRET_FILES: ${{ inputs.known-secret-files }}
         REQUIRE_KNOWN_SECRET_FILES: ${{ inputs.require-known-secret-files }}
         KNOWN_SECRET_ENV: ${{ inputs.known-secret-env }}
@@ -291,7 +318,17 @@ runs:
       run: |
         # The inventory is sensitive even if the gate rejects another input.
         inventory_file="${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}"
-        trap 'rm -f -- "${inventory_file}" "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"' EXIT
+        if [[ -n "${PRIVATE_SOURCE_DIR}" ]]; then
+          # The ordinary uploader still needs its own inventory after teardown.
+          trap 'rm -f -- "${inventory_file}"' EXIT
+          exec >/dev/null 2>&1
+          unset GITHUB_STEP_SUMMARY
+          ARTIFACT_DIR=${PRIVATE_SOURCE_DIR}
+          [[ -s "${inventory_file}" && -d "${ARTIFACT_DIR}" ]] || exit 1
+          [[ "${REQUIRE_KNOWN_SECRET_FILES}" != true || -n "${KNOWN_SECRET_FILES}" ]] || exit 1
+        else
+          trap 'rm -f -- "${inventory_file}" "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"' EXIT
+        fi
         if [[ ! -d "${ARTIFACT_DIR}" ]]; then
           exit 0
         fi
@@ -335,16 +372,24 @@ runs:
         fi
 
     - name: Publish artifacts to the private repository
-      if: always() && inputs.private-repo != ''
+      if: >-
+        always() && inputs.private-repo != '' &&
+        (inputs.private-source-dir == '' ||
+          (!cancelled() && inputs.private-repo == 'osac-project/osac-ci-artifacts' &&
+           inputs.private-dispatch-token != '' && steps.verify.outcome == 'success' &&
+           steps.scan.outcome == 'success' && steps.release.outcome == 'success'))
       uses: ./.github/actions/publish-private-artifacts
       with:
         artifact-name: ${{ inputs.artifact-name }}
         private-repo: ${{ inputs.private-repo }}
         app-id: ${{ inputs.private-repo-app-id }}
         app-key: ${{ inputs.private-repo-app-key }}
+        source-dir: ${{ inputs.private-source-dir }}
+        dispatch-token: ${{ inputs.private-dispatch-token }}
+        quiet: ${{ inputs.private-source-dir != '' && 'true' || 'false' }}
 
     - name: Upload artifacts
-      if: always() && inputs.private-repo == ''
+      if: always() && inputs.private-repo == '' && inputs.private-source-dir == ''
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ inputs.artifact-name }}

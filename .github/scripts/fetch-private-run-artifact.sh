@@ -48,8 +48,9 @@ attempts=$((wait / interval + 1))
 # prints its id, nothing when there is none. Fails when a lookup fails.
 find_artifact() {
   local name=$1 rows id run_id title
-  rows=$(gh api -X GET "repos/${repo}/actions/artifacts" -f name="${name}" -f per_page=100 \
-    --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.workflow_run.id // 0)"') || return 1
+  rows=$(gh api -X GET "repos/${repo}/actions/artifacts" -f name="${name}" -f per_page=100 |
+    jq -r --arg name "${name}" '[.artifacts[] | select(.name == $name and .expired == false)] |
+      sort_by(.created_at) | reverse | .[] | "\(.id) \(.workflow_run.id // 0)"') || return 1
   while read -r id run_id; do
     [[ -n "${id}" ]] || continue
     if [[ -z "${title_prefix}" ]]; then

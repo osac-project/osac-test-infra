@@ -586,7 +586,13 @@ while IFS= read -r art_json; do
     continue
   fi
   CONTENT_FETCHED=true
-  if ! unzip -q "${art_zip}" -d "${art_dir}"; then
+  infra_private=false
+  unzip_errors=/dev/stderr
+  if [[ "${art_private}" == "true" && "${art_name}" == private-osac-infra-* ]]; then
+    infra_private=true
+    unzip_errors=/dev/null
+  fi
+  if ! unzip -q "${art_zip}" -d "${art_dir}" 2>"${unzip_errors}"; then
     echo "::warning::Failed to unzip artifact ${art_name} (${art_id})."
     SCAN_OK=false
     rm -f -- "${art_zip}"
@@ -596,7 +602,16 @@ while IFS= read -r art_json; do
   rm -f -- "${art_zip}"
 
   art_report="${OUTPUT_DIR}/findings-raw-art-${art_id}.json"
-  run_gitleaks "${art_dir}" "${art_report}"
+  if [[ "${infra_private}" == "true" ]]; then
+    run_gitleaks "${art_dir}" "${art_report}" >/dev/null 2>&1
+    # Keep findings and purge behavior, but never include private namespace
+    # filenames or values in the scanner's public report, logs or outputs.
+    jq '[.[] | {RuleID: "private-artifact-finding", File: "withheld", StartLine: 0}]' \
+      "${art_report}" > "${art_report}.masked"
+    mv -- "${art_report}.masked" "${art_report}"
+  else
+    run_gitleaks "${art_dir}" "${art_report}"
+  fi
   art_findings_count=$(jq 'length' "${art_report}")
   echo "Found ${art_findings_count} potential secret(s) in artifact ${art_name}."
   art_slug="${safe_name}-${art_id}"

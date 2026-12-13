@@ -492,6 +492,19 @@ jobs:
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
           junit-path: ${{ runner.temp }}/test-output/junit.xml
 
+      - name: Collect private infrastructure diagnostics
+        if: always() && !cancelled()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.github/actions/collect-private-infra
+        with:
+          namespace: ${{ inputs.namespace }}
+          kubeconfig-path: ${{ runner.temp }}/kubeconfig
+          app-id: ${{ secrets.osac-ci-app-id }}
+          app-key: ${{ secrets.osac-ci-app-private-key }}
+          known-secret-files: ${{ env.OSAC_ASSISTED_RELEASE_GATE_SECRET }}
+          require-known-secret-files: "true"
+
       - name: Teardown
         id: teardown
         if: always()

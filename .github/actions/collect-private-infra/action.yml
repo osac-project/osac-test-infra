@@ -1,0 +1,67 @@
+---
+name: Collect private OSAC infrastructure diagnostics
+description: Collect and release osac-infra diagnostics as a separate private artifact.
+inputs:
+  namespace:
+    description: "Namespace used for the ordinary collector's Secret inventory"
+    required: true
+  kubeconfig-path:
+    description: "Path to the cluster kubeconfig"
+    required: true
+  app-id:
+    description: "App ID already configured for private artifacts"
+    required: false
+    default: ""
+  app-key:
+    description: "App key already configured for private artifacts"
+    required: false
+    default: ""
+  known-secret-files:
+    description: "Known-secret files required by this caller's ordinary release gate"
+    required: false
+    default: ""
+  require-known-secret-files:
+    description: "Require the caller's known-secret files"
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Authorize private diagnostics
+      id: token
+      # Other repositories' pinned scanners can still publish private file paths.
+      if: github.repository == 'osac-project/osac-test-infra' && inputs.app-id != '' && inputs.app-key != ''
+      uses: ./.github/actions/mint-github-app-token
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-key }}
+        account-login: osac-project
+        repositories: osac-ci-artifacts
+        permissions: '{"actions":"write"}'
+
+    - name: Collect in the private directory
+      id: collect
+      if: steps.token.outputs.actions-write == 'true'
+      shell: bash
+      env:
+        KUBECONFIG: ${{ inputs.kubeconfig-path }}
+        E2E_NAMESPACE: ${{ inputs.namespace }}
+        GH_DISPATCH_TOKEN: ${{ steps.token.outputs.token }}
+      run: bash "${GITHUB_WORKSPACE}/.github/scripts/collect-private-infra.sh" >/dev/null 2>&1
+
+    - name: Scan and release only to the private repository
+      if: steps.collect.outputs.ready == 'true' && !cancelled()
+      uses: ./.github/actions/upload-artifacts
+      with:
+        artifact-name: private-osac-infra-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        private-repo: osac-project/osac-ci-artifacts
+        private-source-dir: ${{ runner.temp }}/osac-infra-private/artifacts
+        private-dispatch-token: ${{ steps.token.outputs.token }}
+        k8s-secrets-file: ${{ runner.temp }}/osac-infra-private/k8s-secrets.json
+        known-secret-files: ${{ inputs.known-secret-files }}
+        require-known-secret-files: ${{ inputs.require-known-secret-files }}
+
+    - name: Clean up private collection
+      if: always()
+      shell: bash
+      run: rm -rf -- "${RUNNER_TEMP}/osac-infra-private"

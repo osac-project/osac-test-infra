@@ -96,7 +96,10 @@ class UploadArtifactsTest(unittest.TestCase):
         self.assertEqual(scan["if"], "always() && (inputs.gitleaks == 'true' || inputs.private-repo != '')")
         # The gate and the upload must always run, whatever the input says.
         self.assertEqual(self.step("Release gate - censor secrets")["if"], "always()")
-        self.assertEqual(self.step("Upload artifacts")["if"], "always() && inputs.private-repo == ''")
+        self.assertEqual(
+            self.step("Upload artifacts")["if"],
+            "always() && inputs.private-repo == '' && inputs.private-source-dir == ''",
+        )
 
     def test_invalid_size_fails_closed(self) -> None:
         result = self.run_step("Release gate - censor secrets", {"max-file-mbytes": "invalid"})
@@ -125,7 +128,7 @@ class UploadArtifactsTest(unittest.TestCase):
 
     def test_upload_contract_is_preserved(self) -> None:
         upload = self.step("Upload artifacts")
-        self.assertEqual(upload["if"], "always() && inputs.private-repo == ''")
+        self.assertEqual(upload["if"], "always() && inputs.private-repo == '' && inputs.private-source-dir == ''")
         self.assertEqual(upload["with"]["overwrite"], "${{ inputs.overwrite }}")
         self.assertEqual(upload["with"]["retention-days"], 30)
         self.assertEqual(upload["with"]["if-no-files-found"], "warn")
@@ -184,9 +187,10 @@ class UploadArtifactsTest(unittest.TestCase):
     def test_private_publish_replaces_the_public_upload(self) -> None:
         publish = self.step("Publish artifacts to the private repository")
         upload = self.step("Upload artifacts")
-        # Exactly one of the two runs, and both still run after a failure.
-        self.assertEqual(publish["if"], "always() && inputs.private-repo != ''")
-        self.assertEqual(upload["if"], "always() && inputs.private-repo == ''")
+        # Ordinary bundles still choose one destination after a failure.
+        self.assertTrue(publish["if"].startswith("always() && inputs.private-repo != ''"))
+        self.assertIn("inputs.private-source-dir == '' ||", publish["if"])
+        self.assertEqual(upload["if"], "always() && inputs.private-repo == '' && inputs.private-source-dir == ''")
         self.assertEqual(publish["uses"], "./.github/actions/publish-private-artifacts")
         # The release gate, which censors secrets, comes before either.
         names = [step["name"] for step in self.action["runs"]["steps"]]

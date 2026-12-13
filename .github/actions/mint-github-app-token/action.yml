@@ -52,6 +52,9 @@ outputs:
       The app's bot login (e.g. "osac-ai[bot]"), for matching against
       `.user.login` on issues/comments/etc. this same token authored.
     value: ${{ steps.token.outputs.bot-login }}
+  actions-write:
+    description: "Whether the installation granted actions:write"
+    value: ${{ steps.token.outputs.actions-write }}
 
 runs:
   using: composite
@@ -171,3 +174,4 @@ runs:
         echo "::add-mask::${TOKEN}"
         echo "token=${TOKEN}" >> "${GITHUB_OUTPUT}"
         echo "bot-login=${BOT_LOGIN}" >> "${GITHUB_OUTPUT}"
+        echo "actions-write=$(jq -r '.permissions.actions == "write"' <<<"${response}")" >> "${GITHUB_OUTPUT}"

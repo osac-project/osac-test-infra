@@ -10,7 +10,6 @@
 #   E2E_NAMESPACE          — OSAC namespace (default: osac-e2e-ci)
 #   OSAC_AGENT_NAMESPACE   — namespace where Assisted Installer Agent CRs live (default: E2E_NAMESPACE)
 #   OSAC_LOG_NAMESPACES    — additional namespaces to collect (space-separated)
-#   OSAC_GATHER_INFRA_HOOKS — collect unfinished osac-infra Helm hooks (true to enable)
 #   JUNIT_PATH             — path to JUnit XML to include (optional)
 #   OSAC_E2E_OUTPUT_DIR    — where the E2E suites write their output
 #                            (default: dirname of JUNIT_PATH, else /tmp/test-output);
@@ -59,61 +58,76 @@ if [[ ! -f "${KUBECONFIG:-}" ]]; then
     exit 1
 fi
 
-mkdir -p "$ARTIFACT_DIR" "$MGMT_CLUSTER_DIR"
-
-# ── Collect ──────────────────────────────────────────────────────────
-
-echo "Gathering OSAC logs from namespace ${E2E_NAMESPACE}..."
-
+capture_timeout=(timeout)
 capture_with_timeout() {
     local label="$1" duration="$2" rc
     shift 2
-    timeout "${duration}" "$@" || {
+    "${capture_timeout[@]}" "${duration}" "$@" || {
         rc=$?
         printf '%s: exit status %s\n' "${label}" "${rc}" >&2
         return "${rc}"
     }
 }
 
-collect_infra_hooks() {
-    local ns=osac-infra dir="$MGMT_CLUSTER_DIR/namespaces/osac-infra/hooks"
-    local jobs pod container log_prefix deadline
-    # Keep oc in the collector's process group so its overall timeout stops these requests too.
-    local -a hook_timeout=(timeout --foreground --verbose)
+collect_namespace_logs() {
+    local ns="$1"
+    local dir="$2"
+    local log_tail="${3:--1}"
+    local gathered_pod_logs="$MGMT_CLUSTER_DIR/namespaces/$ns/pods"
+    if [[ -d "$gathered_pod_logs" ]]; then
+        echo "Namespace $ns already has categorized pod diagnostics; skipping duplicate capture"
+        return 0
+    fi
     mkdir -p "${dir}"
-
-    # Include hooks still running when Helm times out. Save status and names
-    # only, without copying workload specs or expanding the secret inventory.
-    "${hook_timeout[@]}" 10s oc get jobs -n "${ns}" -l app.kubernetes.io/instance=osac-infra -o json \
-        2> "${dir}/collection-errors.txt" \
-        | jq '[.items[]? | select(.metadata.annotations["helm.sh/hook"])
-            | select(any(.status.conditions[]?; .type == "Complete" and .status == "True") | not)
-            | {name: .metadata.name, status}]' > "${dir}/jobs.json" 2>> "${dir}/collection-errors.txt" || return 0
-    jobs=$(jq -r 'map(.name) | join(",")' "${dir}/jobs.json")
-    [[ -n "${jobs}" ]] || return 0
-
-    "${hook_timeout[@]}" 10s oc get pods -n "${ns}" -l "batch.kubernetes.io/job-name in (${jobs})" -o json \
-        2>> "${dir}/collection-errors.txt" \
-        | jq '[.items[]? | {name: .metadata.name, status,
-            containers: [.spec.containers[]?.name, .spec.initContainers[]?.name]}]' \
-        > "${dir}/pods.json" 2>> "${dir}/collection-errors.txt" || return 0
-
-    # Give the newest attempts priority while leaving time for the usual gather.
-    deadline=$((SECONDS + 30))
-    while IFS=$'\t' read -r pod container; do
-        (( SECONDS < deadline )) || break
-        log_prefix="${dir}/pod-${pod}__${container}"
-        "${hook_timeout[@]}" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
-            --timestamps --tail=1000 > "${log_prefix}__current.log" 2>&1 || true
-        "${hook_timeout[@]}" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
-            --timestamps --tail=1000 --previous > "${log_prefix}__previous.log" 2>&1 || true
-    done < <(jq -r 'sort_by(.status.startTime) | reverse[] | .name as $pod
-        | .containers[] | [$pod, .] | @tsv' "${dir}/pods.json" 2>> "${dir}/collection-errors.txt")
+    capture_with_timeout "pods ${ns}" 30s oc get pods -n "${ns}" -o wide > "${dir}/pods.txt" 2>&1 || true
+    capture_with_timeout "events ${ns}" 30s oc get events -n "${ns}" --sort-by=.lastTimestamp \
+        > "${dir}/events.txt" 2>&1 || true
+    capture_with_timeout "pod descriptions ${ns}" 30s oc describe pods -n "${ns}" \
+        > "${dir}/pods-describe.txt" 2>&1 || true
+    capture_with_timeout "deployments ${ns}" 30s oc get deployments -n "${ns}" -o wide \
+        > "${dir}/deployments.txt" 2>&1 || true
+    capture_with_timeout "jobs ${ns}" 30s oc get jobs -n "${ns}" -o wide > "${dir}/jobs.txt" 2>&1 || true
+    capture_with_timeout "statefulsets ${ns}" 30s oc get statefulsets -n "${ns}" -o wide \
+        > "${dir}/statefulsets.txt" 2>&1 || true
+    local pods_json pod container kind log_prefix pending=0
+    pods_json=$(capture_with_timeout "pod discovery ${ns}" 30s oc get pods -n "${ns}" -o json \
+        2> "${dir}/pod-discovery-errors.txt") || true
+    while IFS=$'\t' read -r pod container kind; do
+        # Kubernetes names exclude underscores, keeping each filename component distinct.
+        log_prefix="${dir}/pod-${pod}__${kind}__${container}"
+        (
+            capture_with_timeout "pod logs ${ns}/${pod}/${container} current" 60s \
+                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" \
+                > "${log_prefix}__current.log" 2>&1 || true
+            capture_with_timeout "pod logs ${ns}/${pod}/${container} previous" 60s \
+                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" --previous \
+                > "${log_prefix}__previous.log" 2>&1 || true
+        ) &
+        pending=$((pending + 1))
+        if (( pending == 4 )); then
+            wait
+            pending=0
+        fi
+    done < <(jq -r '.items[]? | .metadata.name as $pod |
+        (.spec.containers[]? | [$pod, .name, "container"]),
+        (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
+        <<< "${pods_json}" 2>> "${dir}/pod-discovery-errors.txt")
+    wait
 }
 
-if [[ "${OSAC_GATHER_INFRA_HOOKS:-}" == "true" ]]; then
-    collect_infra_hooks
+# Called only with a separate private tree. Exit before the ordinary
+# collectors and the failure summary can read these files.
+if [[ "${2:-}" == "--osac-infra-only" ]]; then
+    capture_timeout=(timeout --foreground)
+    collect_namespace_logs osac-infra "$MGMT_CLUSTER_DIR/namespaces/osac-infra" 1000
+    exit
 fi
+
+mkdir -p "$ARTIFACT_DIR" "$MGMT_CLUSTER_DIR"
+
+# ── Collect ──────────────────────────────────────────────────────────
+
+echo "Gathering OSAC logs from namespace ${E2E_NAMESPACE}..."
 
 # Clone jobs stage their own kubeconfig here and embed the last seven run ID digits in the name.
 if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
@@ -169,52 +183,6 @@ if [[ -n "${SUSHY_CACHE_CONTAINER:-}" ]]; then
     capture_with_timeout "virtual-media cache logs" 30s podman logs --timestamps "${SUSHY_CACHE_CONTAINER}" \
         > "$MGMT_CLUSTER_DIR/bare-metal/virtual-media-cache.log" 2>&1 || true
 fi
-
-collect_namespace_logs() {
-    local ns="$1"
-    local dir="$2"
-    local log_tail="${3:--1}"
-    local gathered_pod_logs="$MGMT_CLUSTER_DIR/namespaces/$ns/pods"
-    if [[ -d "$gathered_pod_logs" ]]; then
-        echo "Namespace $ns already has categorized pod diagnostics; skipping duplicate capture"
-        return 0
-    fi
-    mkdir -p "${dir}"
-    capture_with_timeout "pods ${ns}" 30s oc get pods -n "${ns}" -o wide > "${dir}/pods.txt" 2>&1 || true
-    capture_with_timeout "events ${ns}" 30s oc get events -n "${ns}" --sort-by=.lastTimestamp \
-        > "${dir}/events.txt" 2>&1 || true
-    capture_with_timeout "pod descriptions ${ns}" 30s oc describe pods -n "${ns}" \
-        > "${dir}/pods-describe.txt" 2>&1 || true
-    capture_with_timeout "deployments ${ns}" 30s oc get deployments -n "${ns}" -o wide \
-        > "${dir}/deployments.txt" 2>&1 || true
-    capture_with_timeout "jobs ${ns}" 30s oc get jobs -n "${ns}" -o wide > "${dir}/jobs.txt" 2>&1 || true
-    capture_with_timeout "statefulsets ${ns}" 30s oc get statefulsets -n "${ns}" -o wide \
-        > "${dir}/statefulsets.txt" 2>&1 || true
-    local pods_json pod container kind log_prefix pending=0
-    pods_json=$(capture_with_timeout "pod discovery ${ns}" 30s oc get pods -n "${ns}" -o json \
-        2> "${dir}/pod-discovery-errors.txt") || true
-    while IFS=$'\t' read -r pod container kind; do
-        # Kubernetes names exclude underscores, keeping each filename component distinct.
-        log_prefix="${dir}/pod-${pod}__${kind}__${container}"
-        (
-            capture_with_timeout "pod logs ${ns}/${pod}/${container} current" 60s \
-                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" \
-                > "${log_prefix}__current.log" 2>&1 || true
-            capture_with_timeout "pod logs ${ns}/${pod}/${container} previous" 60s \
-                oc logs "${pod}" -n "${ns}" -c "${container}" --timestamps --tail="${log_tail}" --previous \
-                > "${log_prefix}__previous.log" 2>&1 || true
-        ) &
-        pending=$((pending + 1))
-        if (( pending == 4 )); then
-            wait
-            pending=0
-        fi
-    done < <(jq -r '.items[]? | .metadata.name as $pod |
-        (.spec.containers[]? | [$pod, .name, "container"]),
-        (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
-        <<< "${pods_json}" 2>> "${dir}/pod-discovery-errors.txt")
-    wait
-}
 
 collect_compact_mco_diagnostics() {
     local dir="$MGMT_CLUSTER_DIR/mco"

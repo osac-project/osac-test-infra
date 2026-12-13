@@ -42,7 +42,13 @@ for late in "${WORK}/list-${name}.from-"*; do
   if (( asks >= from )); then content=$(cat "${late}"); fi
 done
 [[ "${content}" == FAIL ]] && exit 1
-printf '%s' "${content}"
+printf '%s' "${content}" | jq -nR --arg name "${name}" '
+  {artifacts: ([inputs | select(length > 0)] | to_entries | map(
+    .key as $order | (.value | split(" ")) as $fields |
+    {name: $name, id: $fields[0], expired: false,
+     created_at: (-$order), workflow_run: {id: ($fields[1] // "0")}}
+  ))}
+'
 STUB
 chmod +x "${WORK}/bin/gh" || exit 1
 # sleep is recorded, not slept.
