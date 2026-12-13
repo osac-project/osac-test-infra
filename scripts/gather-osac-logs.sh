@@ -78,11 +78,13 @@ capture_with_timeout() {
 collect_infra_hooks() {
     local ns=osac-infra dir="$MGMT_CLUSTER_DIR/namespaces/osac-infra/hooks"
     local jobs pod container log_prefix deadline
+    # Keep oc in the collector's process group so its overall timeout stops these requests too.
+    local -a hook_timeout=(timeout --foreground --verbose)
     mkdir -p "${dir}"
 
     # Include hooks still running when Helm times out. Save status and names
     # only, without copying workload specs or expanding the secret inventory.
-    capture_with_timeout "infra hook jobs" 10s oc get jobs -n "${ns}" -l app.kubernetes.io/instance=osac-infra -o json \
+    "${hook_timeout[@]}" 10s oc get jobs -n "${ns}" -l app.kubernetes.io/instance=osac-infra -o json \
         2> "${dir}/collection-errors.txt" \
         | jq '[.items[]? | select(.metadata.annotations["helm.sh/hook"])
             | select(any(.status.conditions[]?; .type == "Complete" and .status == "True") | not)
@@ -90,7 +92,7 @@ collect_infra_hooks() {
     jobs=$(jq -r 'map(.name) | join(",")' "${dir}/jobs.json")
     [[ -n "${jobs}" ]] || return 0
 
-    capture_with_timeout "infra hook pods" 10s oc get pods -n "${ns}" -l "batch.kubernetes.io/job-name in (${jobs})" -o json \
+    "${hook_timeout[@]}" 10s oc get pods -n "${ns}" -l "batch.kubernetes.io/job-name in (${jobs})" -o json \
         2>> "${dir}/collection-errors.txt" \
         | jq '[.items[]? | {name: .metadata.name, status,
             containers: [.spec.containers[]?.name, .spec.initContainers[]?.name]}]' \
@@ -101,9 +103,9 @@ collect_infra_hooks() {
     while IFS=$'\t' read -r pod container; do
         (( SECONDS < deadline )) || break
         log_prefix="${dir}/pod-${pod}__${container}"
-        capture_with_timeout "infra hook current logs" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
+        "${hook_timeout[@]}" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
             --timestamps --tail=1000 > "${log_prefix}__current.log" 2>&1 || true
-        capture_with_timeout "infra hook previous logs" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
+        "${hook_timeout[@]}" 5s oc logs "${pod}" -n "${ns}" -c "${container}" \
             --timestamps --tail=1000 --previous > "${log_prefix}__previous.log" 2>&1 || true
     done < <(jq -r 'sort_by(.status.startTime) | reverse[] | .name as $pod
         | .containers[] | [$pod, .] | @tsv' "${dir}/pods.json" 2>> "${dir}/collection-errors.txt")
