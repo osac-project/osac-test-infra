@@ -163,7 +163,9 @@ from ci_observe_run_evidence import (
     GitHubRateLimited,
     GitHubRefused,
     artifact_places,
+    check_fulfillment_reports,
     find_artifacts,
+    fulfillment_reports,
     rate_limit_refusal,
 )
 
@@ -437,18 +439,22 @@ def runs_in_window(days, now, failures_only):
     conn = sqlite3.connect(f"file:{EXPORTER_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conclusion = "AND conclusion IN ('success', 'failure')"
     try:
         rows = conn.execute(
             "SELECT run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
-            f" run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e' {conclusion}"
+            " run_attempt, steps_json, timeline_json FROM jobs WHERE category = 'e2e'"
             " AND updated_at >= ? ORDER BY updated_at DESC", (since,)).fetchall()
     finally:
         conn.close()
     latest = {}
+    grouped_jobs = {}
     for row in rows:
         suite = phases.suite_key(row["workflow"])
         if not suite:
+            continue
+        if suite == "it-fulfillment":
+            grouped_jobs.setdefault(str(row["run_id"]), []).extend(phases.load_timeline(row["timeline_json"]))
+        elif row["conclusion"] not in ("success", "failure"):
             continue
         finished = phases.parse_time(row["updated_at"]) or now
         run = {
@@ -473,7 +479,23 @@ def runs_in_window(days, now, failures_only):
     # picked: filtering in the SQL would make a run whose re-run passed
     # look like its attempt-1 failure, and its newest bundle would be
     # recorded under that old attempt.
-    picked = sorted(latest.values(), key=lambda run: run["finished_at"], reverse=True)
+    for run in latest.values():
+        if run["suite"] != "it-fulfillment":
+            continue
+        reports = fulfillment_reports(grouped_jobs.get(run["run_id"], []), run["run_id"])
+        if not reports:
+            continue
+        run["reports"] = reports
+        jobs = list(reports.values())
+        conclusions = {job.get("conclusion") for job in jobs}
+        run["conclusion"] = ("failure" if conclusions & phases.FAILED_CONCLUSIONS
+                             else "success" if conclusions == {"success"} else "cancelled")
+        run["outcome"] = "failure" if run["conclusion"] == "failure" else "success"
+        run["timeline_json"] = json.dumps(jobs)
+        run["failed_step"] = "; ".join(f"{job['name']} → {step['name']}" for job in jobs
+                                      for step in job.get("steps") or [] if step.get("conclusion") == "failure")
+    picked = sorted((run for run in latest.values() if run["conclusion"] in ("success", "failure")),
+                    key=lambda run: run["finished_at"], reverse=True)
     if failures_only:
         return [run for run in picked if run["conclusion"] == "failure"]
     return picked
@@ -484,19 +506,24 @@ def github_headers():
     return {"Authorization": f"Bearer {github_credentials.token(TOKEN)}", "Accept": "application/vnd.github+json"}
 
 
-def list_bundle(run, headers, budget=None):
-    """The run's own-suite bundle: {suite, artifact, label, private}, or
-    None when neither place has it. GitHub refusing raises (a spent budget
+def list_bundles(run, headers, budget=None):
+    """The run's own-suite bundles: [{suite, artifact, label, private}], or
+    [] when reports are missing. GitHub refusing raises (a spent budget
     as GitHubRateLimited). `budget` reads what is left off every answer."""
     name = SUITE_ARTIFACTS[run["suite"]].format(run_id=run["run_id"])
     observe = budget.observe if budget is not None else (lambda response: response)
     found = find_artifacts(
         lambda url: observe(requests.get(url, headers=headers, timeout=60)),
-        run["trigger"], run["repo"], run["run_id"], [name], org=ORG, api_url=API_URL)
-    for artifact_name, artifact, label, private in found:
-        if artifact_name == name:
-            return {"suite": run["suite"], "artifact": artifact, "label": label, "private": private}
-    return None
+        run["trigger"], run["repo"], run["run_id"], list(run.get("reports") or [name]), org=ORG, api_url=API_URL)
+    if run.get("reports"):
+        try:
+            found = check_fulfillment_reports(found, run["reports"])
+        except EvidenceError as error:
+            run["reports_error"] = str(error)
+            logger.warning("%s run %s: %s", run["repo"], run["run_id"], error)
+            return []
+    return [{"suite": run["suite"], "artifact": artifact, "label": label, "private": private}
+            for _, artifact, label, private in found]
 
 
 def download_bundle(artifact, headers, budget=None):
@@ -526,7 +553,7 @@ def download_bundle(artifact, headers, budget=None):
         return None, "the artifact is not a zip archive"
 
 
-def read_bundle(archive, run, now=None):
+def read_bundle(archive, run, now=None, allowance=None):
     """(streams, signatures, counts) of one bundle:
     streams -- {labels tuple: [(ns, line, metadata)]} of the lines to push
         to Loki (failed runs only: every error line, and the failure
@@ -556,6 +583,10 @@ def read_bundle(archive, run, now=None):
         if info.file_size > bound:
             counts["skipped_files"] += 1
             continue
+        if allowance is not None:
+            allowance["bytes"] -= info.file_size
+            if allowance["bytes"] < 0:
+                raise EvidenceError("the suite logs exceed the decoded-byte bound")
         counts["files"] += 1
         kind = "summary" if is_summary else file_kind(info.filename)
         try:
@@ -566,6 +597,10 @@ def read_bundle(archive, run, now=None):
             line = line.rstrip("\r")
             if not line.strip():
                 continue
+            if allowance is not None:
+                allowance["lines"] -= 1
+                if allowance["lines"] < 0:
+                    raise EvidenceError("the suite logs exceed the entry bound")
             counts["lines"] += 1
             if len(line.encode("utf-8", "replace")) > MAX_LINE_BYTES:
                 counts["skipped_lines"] += 1
@@ -605,6 +640,26 @@ def read_bundle(archive, run, now=None):
             labels["bucket"] = moment.astimezone(timezone.utc).strftime("%Y-%m-%d")
             streams.setdefault(tuple(sorted(labels.items())), []).append(
                 (int(moment.timestamp() * 1e9), line, metadata))
+    return streams, signatures, counts
+
+
+def read_bundles(bundles, run, budget, now):
+    streams, signatures, counts = {}, {}, NO_COUNTS.copy()
+    allowance = {"bytes": MAX_BUNDLE_BYTES, "lines": 100_000} if run.get("reports") else None
+    for bundle in bundles:
+        if budget.low():
+            raise GitHubRateLimited(budget.describe())
+        archive, reason = download_bundle(bundle["artifact"], github_headers(), budget)
+        if archive is None:
+            raise EvidenceError(reason)
+        with archive:
+            parts, found, measured = read_bundle(archive, run, now, allowance)
+        for labels, lines in parts.items():
+            streams.setdefault(labels, []).extend(lines)
+        for key, lines in found.items():
+            signatures[key] = signatures.get(key, 0) + lines
+        for key, value in measured.items():
+            counts[key] += value
     return streams, signatures, counts
 
 
@@ -804,6 +859,9 @@ def list_failed_job(run, headers, budget=None):
     reading. GitHub refusing raises (a spent budget as
     GitHubRateLimited), the same refusal vocabulary the bundle lookups
     use."""
+    if run.get("reports"):
+        return next((job for job in run["reports"].values()
+                     if job.get("conclusion") in phases.FAILED_CONCLUSIONS), None)
     marker = SUITE_LEG_MARKERS[run["suite"]]
     url = (f"{API_URL}/repos/{ORG}/{run['repo']}/actions/runs/{run['run_id']}"
            f"/attempts/{int(run['attempt'])}/jobs?per_page=100")
@@ -1223,11 +1281,12 @@ def main(argv=None):
             break
         looked_up += 1
         try:
-            bundle = list_bundle(run, github_headers(), budget)
-            if bundle is None:
+            bundles = list_bundles(run, github_headers(), budget)
+            if not bundles:
                 expected, other = artifact_places(run["trigger"], run["repo"], run["run_id"], ORG)
-                reason = (f"no {SUITE_ARTIFACTS[run['suite']].format(run_id=run['run_id'])} artifact"
-                          f" in {expected} or in {other}")
+                reason = run.get("reports_error") or (
+                    f"no {SUITE_ARTIFACTS[run['suite']].format(run_id=run['run_id'])} artifact"
+                    f" in {expected} or in {other}")
                 hours = (now - run["finished_at"]).total_seconds() / 3600
                 final = hours > MISSING_RETRY_HOURS
                 if final:
@@ -1242,16 +1301,7 @@ def main(argv=None):
                 logger.info("  %s run %s (%s, %s): %s", run["repo"], run["run_id"], run["suite"],
                             run["outcome"], reason)
                 continue
-            archive, reason = download_bundle(bundle["artifact"], github_headers(), budget)
-            if archive is None:
-                if not args.dry_run:
-                    record_run(state, run, "unavailable", reason, NO_COUNTS, now)
-                    state.commit()
-                unavailable += 1
-                logger.info("  %s run %s (%s, %s): %s", run["repo"], run["run_id"], run["suite"],
-                            run["outcome"], reason)
-                continue
-            streams, signatures, counts = read_bundle(archive, run, now)
+            streams, signatures, counts = read_bundles(bundles, run, budget, now)
             if not args.dry_run and streams and not args.resign:
                 try:
                     push_streams(streams, session)
@@ -1302,6 +1352,9 @@ def main(argv=None):
             return 1
         except EvidenceError as error:
             # This run's own unreadable or rejected bundle; the pass continues.
+            if not args.dry_run and not isinstance(error, LokiRejected):
+                record_run(state, run, "unavailable", str(error), NO_COUNTS, now)
+                state.commit()
             failed += 1
             logger.error("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
 

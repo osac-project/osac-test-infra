@@ -640,6 +640,9 @@ def run_unit(row):
         timeline = json.loads(row.get("timeline_json") or "[]")
     except (TypeError, ValueError):
         timeline = []
+    if isinstance(timeline, list) and timeline and isinstance(timeline[0], dict) \
+            and documented_suite(row.get("workflow")) == "it-fulfillment":
+        return re.sub(r"-group-[1-9][0-9]*$", "", timeline[0].get("name") or "")
     if isinstance(timeline, list) and len(timeline) == 1 and isinstance(timeline[0], dict):
         name = (timeline[0].get("name") or "").strip()
         if name:
@@ -890,6 +893,9 @@ def e2e_compare(row, real):
             differ("run_attempt (the suite job's own)", attempt, own.get("run_attempt"))
         if any((j.get("conclusion") or "") in FAILED_JOB for j in matched):
             expected = "failure"
+        elif documented_suite(row.get("workflow")) == "it-fulfillment" \
+                and any(j.get("conclusion") == "cancelled" for j in matched):
+            expected = "cancelled"
         else:
             tests = [j for j in matched if (j.get("name") or "").rstrip().endswith(" / e2e")] or matched
             expected = "success" if tests and all(j.get("conclusion") == "success" for j in tests) else "(no result)"
@@ -982,6 +988,10 @@ def row_run_id(row):
     return match.group(1) if match else str(row["id"])
 
 
+TEST_STEP_NAMES = ("e2e tests", "integration tests", "service-only tests", "networking-operator tests",
+                   "bmaas-disabled tests", "compute-storage tests")
+
+
 def test_step(row):
     """(ran, failed, unreadable) for a stored row's test step, from its
     stored steps and its failed-step text ("job → step; ..."). Unreadable
@@ -993,11 +1003,10 @@ def test_step(row):
         return False, False, True
     # The E2E suites run "Run E2E tests"; the Tests workflow's integration
     # legs run "Run integration tests" and "Run CaaS integration tests".
-    test_steps = ("e2e tests", "integration tests")
-    ran = any(any(word in (step.get("name") or "").lower() for word in test_steps)
+    ran = any(any(word in (step.get("name") or "").lower() for word in TEST_STEP_NAMES)
               and (step.get("duration_s") or 0) > 0
               for step in steps if isinstance(step, dict))
-    failed = any(any(word in entry.rsplit(" → ", 1)[-1].lower() for word in test_steps)
+    failed = any(any(word in entry.rsplit(" → ", 1)[-1].lower() for word in TEST_STEP_NAMES)
                  for entry in (row.get("failed_step") or "").split("; ") if entry.strip())
     return ran or failed, failed, False
 
@@ -1012,7 +1021,7 @@ def private_access(github):
             "note": notes.get(status, f"GitHub answered HTTP {status}")}
 
 
-def junit_failures(body):
+def junit_failures(body, allowance=None):
     """(failed test names, test count, reason) of the junit*.xml files in an
     artifact zip; names is None when they cannot be read (reason says why)."""
     try:
@@ -1023,11 +1032,16 @@ def junit_failures(body):
              if name.rsplit("/", 1)[-1].startswith("junit") and name.endswith(".xml")]
     if not files:
         return None, 0, "the artifact has no junit*.xml"
+    allowance = allowance if allowance is not None else {"files": 16, "bytes": ARTIFACT_LIMIT}
     failed, tests = set(), 0
     for name in files:
+        allowance["files"] -= 1
+        allowance["bytes"] -= archive.getinfo(name).file_size
+        if allowance["files"] < 0 or allowance["bytes"] < 0:
+            return None, 0, "the suite reports exceed the audit's bound"
         try:
             root = ET.fromstring(XML_CONTROL.sub(b"", archive.read(name)))
-        except ET.ParseError:
+        except (ET.ParseError, zipfile.BadZipFile, OSError):
             return None, 0, f"{name} is not valid XML"
         for case in root.iter("testcase"):
             tests += 1
@@ -1065,43 +1079,88 @@ def artifact_failures(github, repo, run_id, suite, trigger):
     if suite not in SUITE_ARTIFACTS:
         return {"failed": None, "tests": 0, "where": "", "note": "the capture names no suite"}
     name = SUITE_ARTIFACTS[suite].format(run=run_id)
+    expected = {}
+    if suite == "it-fulfillment":
+        latest = {}
+        for job in run_jobs(github, repo, run_id):
+            if not re.search(r"(?:^| / )it-fulfillment-service-group-[1-9][0-9]*$", job.get("name") or ""):
+                continue
+            held = latest.get(job["name"])
+            if held is None or (job.get("run_attempt") or 1) > (held.get("run_attempt") or 1):
+                latest[job["name"]] = job
+        for job_name, job in latest.items():
+            report = f"{name}-group-{job_name.rsplit('-group-', 1)[1]}"
+            campaign = re.match(r"Integration repetition ([1-9][0-9]*) / ", job_name)
+            repeat = re.search(r"\(([1-9][0-9]*)/[1-9][0-9]*\)", job_name)
+            if campaign:
+                report += f"-integration-{campaign[1]}-attempt-{job['run_attempt']}"
+            elif repeat:
+                report += f"-repeat-{repeat[1]}"
+            expected[report] = job
+    names = list(expected) or [name]
     on_the_run = (f"run {run_id} of {ORG}/{repo}",
-                  f"/repos/{ORG}/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
+                  [f"/repos/{ORG}/{repo}/actions/runs/{run_id}/artifacts?per_page=100"])
     in_the_private_repo = (f"{ORG}/{PRIVATE_ARTIFACTS}",
-                           f"/repos/{ORG}/{PRIVATE_ARTIFACTS}/actions/artifacts?name={name}&per_page=100")
+                          [f"/repos/{ORG}/{PRIVATE_ARTIFACTS}/actions/artifacts?name={n}&per_page=100" for n in names])
     if trigger in ("pr", "merge_queue", "push"):
         places = [on_the_run, in_the_private_repo]
     elif trigger in ("scheduled", "manual"):
         places = [in_the_private_repo, on_the_run]
     else:
         return {"failed": None, "tests": 0, "where": "", "note": f"a {trigger} run has no known artifact place"}
-    where, artifacts = "", []
-    for where, path in places:
-        status, listing = github.try_get(path)
-        if status != 200:
-            answer = f"answered HTTP {status}" if status else "did not answer"
-            return {"failed": None, "tests": 0, "where": where, "note": f"{where} {answer}"}
-        artifacts = [a for a in (listing or {}).get("artifacts") or [] if a.get("name") == name]
-        if artifacts:
+    artifacts = {}
+    for where, paths in places:
+        for path in paths:
+            status, listing = github.try_get(path)
+            if status != 200:
+                answer = f"answered HTTP {status}" if status else "did not answer"
+                return {"failed": None, "tests": 0, "where": where, "note": f"{where} {answer}"}
+            for artifact in (listing or {}).get("artifacts") or []:
+                n = artifact.get("name")
+                if n not in names:
+                    continue
+                job = expected.get(n)
+                if job:
+                    if job.get("conclusion") not in ("success", "failure", "timed_out"):
+                        continue
+                    if (job.get("run_attempt") or 1) > 1 and "-attempt-" not in n:
+                        started, uploaded = ts(job.get("started_at")), ts(artifact.get("created_at"))
+                        if started is None or uploaded is None or uploaded < started:
+                            continue
+                if n not in artifacts or (artifact.get("created_at") or "") > (artifacts[n].get("created_at") or ""):
+                    artifacts[n] = artifact
+        if len(artifacts) == len(names):
             break
-    if not artifacts:
+    missing = sorted(set(names) - set(artifacts))
+    if missing:
         return {"failed": None, "tests": 0, "where": where,
-                "note": f"no {name} in {places[0][0]} or in {places[1][0]}"}
-    artifact = max(artifacts, key=lambda a: a.get("created_at") or "")
-    if artifact.get("expired"):
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} has expired"}
-    if (artifact.get("size_in_bytes") or 0) > ARTIFACT_LIMIT:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
-    try:
-        body = github.download(artifact.get("archive_download_url") or "", ARTIFACT_LIMIT)
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name}: download failed ({error})"}
-    if body is None:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
-    with body:
-        failed, tests, reason = junit_failures(body)
-    if failed is None:
-        return {"failed": None, "tests": 0, "where": where, "note": f"{name}: {reason}"}
+                "note": f"no {', '.join(missing)} in {places[0][0]} or in {places[1][0]}"}
+    failed, tests, downloaded = set(), 0, 0
+    allowance = {"files": 16, "bytes": ARTIFACT_LIMIT}
+    for name, artifact in artifacts.items():
+        if artifact.get("expired"):
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} has expired"}
+        if downloaded + (artifact.get("size_in_bytes") or 0) > ARTIFACT_LIMIT:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
+        try:
+            body = github.download(artifact.get("archive_download_url") or "", ARTIFACT_LIMIT - downloaded)
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name}: download failed ({error})"}
+        if body is None:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name} is over the audit's bound"}
+        with body:
+            downloaded += body.seek(0, 2)
+            body.seek(0)
+            group_failed, group_tests, reason = junit_failures(body, allowance)
+        if group_failed is None:
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name}: {reason}"}
+        job = expected.get(name) or {}
+        if not group_failed and any(step.get("conclusion") == "failure"
+                                    and any(word in (step.get("name") or "").lower() for word in TEST_STEP_NAMES)
+                                    for step in job.get("steps") or []):
+            return {"failed": None, "tests": 0, "where": where, "note": f"{name}: failed test step has no JUnit failure"}
+        failed.update(group_failed)
+        tests += group_tests
     return {"failed": failed, "tests": tests, "where": where, "note": ""}
 
 

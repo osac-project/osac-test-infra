@@ -244,13 +244,49 @@ def find_artifacts(get, trigger, repo, run_id, names, org=ORG, api_url=API_URL):
             for artifact in artifacts:
                 name = artifact.get("name")
                 if name in names:
-                    found.setdefault(name, []).append(artifact)
-        if found:
+                    found.setdefault(name, []).append((artifact, label, private))
+        missing_groups = [name for name in names if "osac-logs-it-fulfillment-" in name
+                          and "-group-" in name and name not in found]
+        if found and not missing_groups:
             break
     return [
-        (name, max(found[name], key=lambda a: a.get("created_at") or ""), label, private)
+        (name, *max(found[name], key=lambda entry: entry[0].get("created_at") or ""))
         for name in names if name in found
     ]
+
+
+def fulfillment_reports(jobs, run_id):
+    """The exact reports of the latest physical Fulfillment jobs."""
+    latest = {}
+    for job in jobs:
+        if not ci_observe_phases.fulfillment_artifact_name(job, run_id):
+            continue
+        held = latest.get(job["name"])
+        if held is None or (job["run_attempt"], job.get("completed_at") or "") > (
+                held["run_attempt"], held.get("completed_at") or ""):
+            latest[job["name"]] = job
+    return {ci_observe_phases.fulfillment_artifact_name(job, run_id): job for job in latest.values()}
+
+
+def check_fulfillment_reports(found, reports):
+    current = []
+    for entry in found:
+        name, artifact, _, _ = entry
+        job = reports.get(name)
+        if job is None:
+            continue
+        if job.get("conclusion") not in ("success", "failure", "timed_out"):
+            continue
+        if job["run_attempt"] > 1 and "-attempt-" not in name:
+            started = ci_observe_phases.parse_time(job.get("started_at"))
+            uploaded = ci_observe_phases.parse_time(artifact.get("created_at"))
+            if started is None or uploaded is None or uploaded < started:
+                continue
+        current.append(entry)
+    missing = sorted(set(reports) - {entry[0] for entry in current})
+    if missing:
+        raise EvidenceError("missing current Fulfillment reports: " + ", ".join(missing))
+    return current
 
 
 def artifact_page_url(artifact, repo, run_id, private, org=ORG):
@@ -957,7 +993,12 @@ class CIObserveRunEvidence:
                 "cannot be told apart from the later attempt's"
             )
         name = SUITE_ARTIFACTS[suite].format(run_id=run_id)
-        found = find_artifacts(self.exporter._get, trigger, repo, run_id, [name])
+        reports = fulfillment_reports([job for row in own for job in row.get("timeline") or []], run_id)
+        if reports and any(row.get("id") == run_id and not row.get("conclusion") for row in rows):
+            raise EvidenceError("the workflow is still running; Fulfillment reports are incomplete")
+        found = find_artifacts(self.exporter._get, trigger, repo, run_id, list(reports) or [name])
+        if reports:
+            found = check_fulfillment_reports(found, reports)
         if not found:
             expected, other = artifact_places(trigger, repo, run_id)
             reason = f"no {name} artifact in {expected} or in {other}"
@@ -965,42 +1006,53 @@ class CIObserveRunEvidence:
                 reason += ("; the suite's stored steps include no upload step, so no artifact was ever"
                            " uploaded (the job log says why it never ran)")
             raise EvidenceError(reason)
-        _, artifact, place, private = found[0]
+        fields = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "time_s": 0,
+                  "failed_tests": [], "notes": []}
+        downloaded = file_count = 0
+        for artifact_name, artifact, place, private in found:
+            artifact_url = artifact_page_url(artifact, repo, run_id, private)
+            if artifact.get("expired"):
+                raise ArtifactGone(
+                    f"{artifact_name} in {place} expired on {artifact.get('expires_at') or 'an unknown date'} "
+                    "(GitHub keeps artifacts 30 days)")
+            if downloaded + (artifact.get("size_in_bytes") or 0) > self.exporter.NATIVE_MAX_DOWNLOAD_BYTES:
+                raise EvidenceError(f"{artifact_name} in {place} is over the download bound")
+            data, reason = self._download_artifact(artifact.get("archive_download_url", ""))
+            if data is None and reason == "too_large":
+                raise EvidenceError(f"downloading {artifact_name} from {place} stopped: it is over the download bound")
+            if data is None:
+                raise GitHubRefused(f"downloading {artifact_name} from {place} failed: {reason}")
+            downloaded += len(data)
+            if downloaded > self.exporter.NATIVE_MAX_DOWNLOAD_BYTES:
+                raise EvidenceError("the suite reports exceed the download bound")
+            files, reason = self._extract_junit_files(data)
+            if files is None:
+                raise EvidenceError(f"{artifact_name} from {place}: {reason}")
+            file_count += len(files)
+            if file_count > self.NATIVE_MAX_JUNIT_FILES:
+                raise EvidenceError("the suite reports exceed the JUnit file bound")
+            parsed, reason = self._parse_junit_files(files, artifact_url)
+            if parsed is None:
+                raise EvidenceError(f"{artifact_name} from {place}: {reason}")
+            if reports:
+                failed_test_steps = [step["name"] for step in reports[artifact_name].get("steps") or []
+                                     if step.get("conclusion") == "failure"
+                                     and ci_observe_phases.step_phase(step.get("name")) == "test"]
+            else:
+                failed_test_steps = [step for row in own
+                                     for job, step in ci_observe_phases.failed_steps(row.get("failed_step"))
+                                     if ci_observe_phases.step_phase(step, job) == "test"]
+            if failed_test_steps and not parsed["failed_tests"]:
+                raise EvidenceError(
+                    f"the test step failed ({failed_test_steps[0]}), but the junit.xml of {artifact_name} lists no failed "
+                    "test: pytest stopped before it reported one (a collection or internal error, an interrupt, "
+                    "or no test collected). The job log has the cause")
+            for key in ("tests", "failures", "errors", "skipped", "time_s"):
+                fields[key] += parsed[key]
+            fields["failed_tests"].extend(parsed["failed_tests"])
+            fields["notes"].extend(parsed["notes"])
+        name, artifact, place, private = found[0]
         artifact_url = artifact_page_url(artifact, repo, run_id, private)
-        if artifact.get("expired"):
-            raise ArtifactGone(
-                f"{name} in {place} expired on {artifact.get('expires_at') or 'an unknown date'} "
-                "(GitHub keeps artifacts 30 days)"
-            )
-        size = artifact.get("size_in_bytes") or 0
-        # Read through the exporter (not this class's own value): the tests
-        # monkeypatch the bound on WorkflowExporter.
-        if size > self.exporter.NATIVE_MAX_DOWNLOAD_BYTES:
-            raise EvidenceError(
-                f"{name} in {place} is {size} bytes, over the {self.exporter.NATIVE_MAX_DOWNLOAD_BYTES}-byte "
-                "download bound"
-            )
-        data, reason = self._download_artifact(artifact.get("archive_download_url", ""))
-        if data is None and reason == "too_large":
-            raise EvidenceError(f"downloading {name} from {place} stopped: it is over the download bound")
-        if data is None:
-            raise GitHubRefused(f"downloading {name} from {place} failed: {reason}")
-        files, reason = self._extract_junit_files(data)
-        if files is None:
-            raise EvidenceError(f"{name} from {place}: {reason}")
-        fields, reason = self._parse_junit_files(files, artifact_url)
-        if fields is None:
-            raise EvidenceError(f"{name} from {place}: {reason}")
-        failed_test_steps = [
-            step for row in own for job, step in ci_observe_phases.failed_steps(row.get("failed_step"))
-            if ci_observe_phases.step_phase(step, job) == "test"
-        ]
-        if failed_test_steps and not fields["failed_tests"]:
-            raise EvidenceError(
-                f"the test step failed ({failed_test_steps[0]}), but the junit.xml of {name} lists no failed "
-                "test: pytest stopped before it reported one (a collection or internal error, an interrupt, "
-                "or no test collected). The job log has the cause"
-            )
         return {
             "capture_id": capture_id,
             "run_id": run_id,

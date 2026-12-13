@@ -186,6 +186,25 @@ def suite_key(workflow: str | None) -> str:
     return ""
 
 
+def fulfillment_unit(name):
+    return re.sub(r"-group-[1-9][0-9]*$", "", name) if "it-fulfillment-service-group-" in name else name
+
+
+def fulfillment_artifact_name(job, run_id):
+    name = job.get("name") or ""
+    group = re.search(r"(?:^| / )it-fulfillment-service-group-([1-9][0-9]*)$", name)
+    if not group:
+        return ""
+    artifact = f"osac-logs-it-fulfillment-{run_id}-group-{group[1]}"
+    campaign = re.match(r"Integration repetition ([1-9][0-9]*) / ", name)
+    repeat = re.search(r"\(([1-9][0-9]*)/[1-9][0-9]*\)", name)
+    if campaign:
+        artifact += f"-integration-{campaign[1]}-attempt-{job['run_attempt']}"
+    elif repeat:
+        artifact += f"-repeat-{repeat[1]}"
+    return artifact
+
+
 def suite_label(suite: str) -> str:
     return SUITE_LABELS.get(suite, suite or "Unknown")
 
@@ -397,6 +416,8 @@ _STEP_PHASE = {
     "set up python": "prepare",
     "install kind": "prepare",
     "install ginkgo": "prepare",
+    "select fulfillment test group": "prepare",
+    "prepare fulfillment integration tests": "build",
     # The BMaaS full-install workflow's NetBox inventory backend (PR #628).
     "install uv": "prepare",
     # The test cluster and its virtual hosts.
