@@ -227,10 +227,12 @@ def test_run_count(exporter, github, R):
 
 
 def test_fetch_run_jobs(exporter, github, R):
-    github.add(R("osac/actions/runs/1/jobs?filter=latest&per_page=30"), FakeResponse(payload={"jobs": [1]}))
-    github.add(R("osac/actions/runs/1/attempts/2/jobs?per_page=30"), FakeResponse(payload={"jobs": [2]}))
-    assert exporter._fetch_run_jobs("osac", 1) == [1]
-    assert exporter._fetch_run_jobs("osac", 1, 2) == [2]
+    latest = {"id": 1, "name": "e2e", "run_attempt": 1}
+    retry = {"id": 2, "name": "e2e", "run_attempt": 2}
+    github.add(R("osac/actions/runs/1/jobs?filter=latest&per_page=30"), FakeResponse(payload={"jobs": [latest]}))
+    github.add(R("osac/actions/runs/1/attempts/2/jobs?per_page=30"), FakeResponse(payload={"jobs": [retry]}))
+    assert exporter._fetch_run_jobs("osac", 1) == [latest]
+    assert exporter._fetch_run_jobs("osac", 1, 2) == [retry]
     assert exporter._fetch_run_jobs("osac", 9) is None
 
 

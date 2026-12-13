@@ -1060,6 +1060,10 @@ class WorkflowExporter:
         "Install infrastructure on Kind",
         "Prepare CaaS integration environment",
         "Run integration tests",
+        "Run service-only tests",
+        "Run networking-operator tests",
+        "Run BMaaS-disabled tests",
+        "Run compute-storage tests",
         "Run CaaS integration tests",
         "Test BMF NetBox Secret lookup",
     })
@@ -1244,7 +1248,8 @@ class WorkflowExporter:
         "" for any other job. A leg of the osac mono-repo's unit and integration
         matrix is a called job of the reusable tests.yml, and it carries its
         caller's job name as a prefix, so the last " / " part is the leg."""
-        return (job.get("name") or "").strip().rsplit(" / ", 1)[-1].lower()
+        name = ci_observe_phases.fulfillment_unit(job.get("name") or "")
+        return name.strip().rsplit(" / ", 1)[-1].lower()
 
     @staticmethod
     def _is_integration_leg_run(record):
@@ -1334,28 +1339,35 @@ class WorkflowExporter:
 
     def _integration_leg_records(self, record, jobs, active=False):
         """The integration rows (see _suite_records): one per in-scope
-        integration leg JOB the run contains -- a leg is one called job, so
-        a CI or Integration Tests run yields one row per leg it holds and a
-        flake-detection campaign one row per repetition (each repetition
-        job has its own id) -- each built from the run's record and that
-        job, under the suite's workflow name so every ci-observe reader
+        suite execution. Fulfillment groups share a row; distinct repetition
+        prefixes keep campaign and PR executions separate. Each row keeps
+        its physical jobs under the suite's workflow name so every reader
         maps it like any other suite run: IT_SUITE_WORKFLOWS for the Tests
         callers, IT_FLAKE_SUITE_WORKFLOWS for the campaigns (the name is
         what trigger_key reads "flake" off, and what keeps the campaigns
-        out of the default population). A leg that was skipped, never
-        started or was cancelled produced no result and gets no row: the
-        run's own row still shows it."""
+        out of the default population). Cancelled Fulfillment groups retain
+        their result so they supersede the earlier attempt. Other skipped,
+        never-started or cancelled legs get no row."""
         if not WorkflowExporter._is_integration_leg_run(record):
             return []
         flake = (record.get("workflow") or "").strip().lower() == ci_observe_phases.FLAKE_WORKFLOW.lower()
         names = ci_observe_phases.IT_FLAKE_SUITE_WORKFLOWS if flake else ci_observe_phases.IT_SUITE_WORKFLOWS
-        rows = []
+        groups = {}
         for job in jobs:
             suite = ci_observe_phases.IT_JOB_SUITES.get(WorkflowExporter._integration_leg_kind(job))
             if not suite:
                 continue
-            group = [{**job, "pipeline_suite": False}]
-            row = self._suite_row(record, group, names[suite], group[0], active)
+            unit = ci_observe_phases.fulfillment_unit(job["name"])
+            key = (suite, unit) if suite == "it-fulfillment" else (suite, job["id"])
+            group = groups.setdefault(key, {})
+            held = group.get(job["name"])
+            if held is None or (job.get("run_attempt") or 1) >= (held.get("run_attempt") or 1):
+                group[job["name"]] = {**job, "pipeline_suite": False}
+        rows = []
+        for (suite, _), members in groups.items():
+            group = list(members.values())
+            main = max(group, key=lambda job: (job.get("run_attempt") or 1, job["id"]))
+            row = self._suite_row(record, group, names[suite], main, active)
             if row:
                 rows.append(row)
         return rows
@@ -1366,8 +1378,11 @@ class WorkflowExporter:
         the suite's main job id, its status, conclusion, duration, steps and
         timeline the group's own -- a merge-queue run holds every suite and
         a CI run every leg, and each row times only its own. None when the
-        group produced no result (skipped, cancelled, never started)."""
+        group produced no result; grouped Fulfillment cancellations are kept."""
         result = self._suite_result(group, active)
+        if not result and ci_observe_phases.fulfillment_unit(main["name"]) != main["name"] \
+                and any(job.get("conclusion") == "cancelled" for job in group):
+            result = "cancelled"
         if not result:
             return None
         started = min((j["started_at"] for j in group if j.get("started_at")), default="")
@@ -1378,7 +1393,7 @@ class WorkflowExporter:
                 t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
                 t1 = (
                     datetime.fromisoformat(ended.replace("Z", "+00:00"))
-                    if ended and result in ("success", "failure")
+                    if ended and result in ("success", "failure", "cancelled")
                     else datetime.now(timezone.utc)
                 )
                 duration_s = max(0.0, (t1 - t0).total_seconds())
@@ -1394,7 +1409,7 @@ class WorkflowExporter:
             "conclusion": "" if result in ("in_progress", "queued") else result,
             "duration_s": round(duration_s) if duration_s is not None else None,
             "duration": self._fmt_duration(duration_s),
-            "updated_at": ended if result in ("success", "failure") else "",
+            "updated_at": ended if result in ("success", "failure", "cancelled") else "",
             "url": main.get("html_url") or record.get("url", ""),
             "runner_name": self._extract_runner_names(group),
             "steps": self._extract_step_durations(group),
@@ -3330,7 +3345,8 @@ class WorkflowExporter:
         """Fetch job-level details for a run, every page of them.
 
         With run_attempt, fetches that attempt's jobs; without it, the
-        latest attempt's. A run's jobs can exceed one 30-entry page: the
+        latest attempt's. Fulfillment retries also read the latest jobs to
+        retain untouched groups. A run's jobs can exceed one 30-entry page: the
         CI workflow's matrix holds a job per unit and integration leg next
         to its other checks, so a full pull-request run passes 30 -- the
         legs beyond the first page would be invisible to the suite rows and
@@ -3377,6 +3393,13 @@ class WorkflowExporter:
                 logger.info("The jobs of run %s span more than %d page(s); reading the first %d",
                             run_id, max_pages, pages)
                 break
+        if run_attempt and run_attempt > 1 and any(
+                ci_observe_phases.fulfillment_unit(job.get("name") or "") != (job.get("name") or "")
+                for job in jobs):
+            latest = self._fetch_run_jobs(repo, run_id)
+            if latest is None or any((job.get("run_attempt") or 1) > run_attempt for job in latest):
+                return None
+            return latest
         return jobs
 
     def _extract_failed_steps(self, jobs):
@@ -3445,6 +3468,8 @@ class WorkflowExporter:
                 continue
             timeline.append({
                 "name": job.get("name") or "",
+                "id": job.get("id"),
+                "run_attempt": job.get("run_attempt") or 1,
                 "status": job.get("status") or "",
                 "conclusion": job.get("conclusion") or "",
                 "created_at": job.get("created_at") or "",

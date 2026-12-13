@@ -829,13 +829,15 @@ def suite_run_fact(row, captures):
     # The re-run unit the row belongs to (see latest_attempt_facts): a
     # GitHub re-run stores a new row under a new job id whose NAME is the
     # same, so the name tells one execution's attempts from two
-    # executions. A leg row's timeline is exactly its own job -- distinct
-    # campaign repetitions of one suite are different job names in one
-    # run -- while a flow suite row with several jobs (netris) and a row
+    # executions. Fulfillment group suffixes share an execution; distinct
+    # repetition prefixes stay separate. Other integration rows keep their
+    # own job name, while a flow suite row with several jobs and a row
     # stored before timelines keep the workflow name, which a re-run pair
     # shares too.
     unit = workflow
-    if len(timeline) == 1 and (timeline[0].get("name") or "").strip():
+    if timeline and suite == "it-fulfillment":
+        unit = phases.fulfillment_unit(timeline[0]["name"])
+    elif len(timeline) == 1 and (timeline[0].get("name") or "").strip():
         unit = timeline[0]["name"]
     try:
         steps = json.loads(row.get("steps_json") or "[]")
