@@ -87,12 +87,39 @@ api_request() {
 # Reuse an existing pool by name, or choose a non-overlapping /24 from the
 # reserved benchmarking range. An explicit CIDR can be supplied for a lab.
 info "Checking for the shared BMaaS bootstrap ExternalIPPool..."
-POOL_LIST_FILE="${TMP_DIR}/external-ip-pools.json"
-http_code="$(api_request GET /external_ip_pools "$POOL_LIST_FILE")" \
-    || die "Could not list ExternalIPPools."
-[[ "$http_code" == 200 ]] || die "ExternalIPPool lookup returned HTTP ${http_code}."
-POOL_ITEMS="$(jq -ce '.items // []' "$POOL_LIST_FILE")" \
-    || die "Fulfillment returned an invalid ExternalIPPool list."
+# Fetch bounded pages until every pool reported by the API is collected. Advance
+# by the number of records actually returned so a server-side cap cannot leave
+# gaps; fail if a short page is followed by a missing page or a changed total.
+POOL_ITEMS="[]"
+POOL_TOTAL=""
+pool_offset=0
+pool_page=0
+while :; do
+    pool_page=$((pool_page + 1))
+    ((pool_page <= 1000)) || die "ExternalIPPool list exceeded the 1000-page safety bound."
+    POOL_LIST_FILE="${TMP_DIR}/external-ip-pools-${pool_page}.json"
+    http_code="$(api_request GET "/external_ip_pools?limit=100&offset=${pool_offset}" "$POOL_LIST_FILE")" \
+        || die "Could not list ExternalIPPools at offset ${pool_offset}."
+    [[ "$http_code" == 200 ]] \
+        || die "ExternalIPPool lookup at offset ${pool_offset} returned HTTP ${http_code}."
+    page_items="$(jq -ce '.items // [] | select(type == "array")' "$POOL_LIST_FILE")" \
+        || die "Fulfillment returned an invalid ExternalIPPool page."
+    page_count="$(jq -er 'length' <<<"$page_items")"
+    page_total="$(jq -er '.total | numbers' "$POOL_LIST_FILE")" \
+        || die "Fulfillment omitted the ExternalIPPool total count."
+    if [[ -z "$POOL_TOTAL" ]]; then
+        POOL_TOTAL="$page_total"
+    elif [[ "$POOL_TOTAL" != "$page_total" ]]; then
+        die "ExternalIPPool total changed while paging the list."
+    fi
+    ((page_count > 0 || pool_offset >= POOL_TOTAL)) \
+        || die "ExternalIPPool page at offset ${pool_offset} was empty before total ${POOL_TOTAL}."
+    POOL_ITEMS="$(jq -cn --argjson current "$POOL_ITEMS" --argjson next "$page_items" '$current + $next')"
+    pool_offset=$((pool_offset + page_count))
+    ((pool_offset >= POOL_TOTAL)) && break
+done
+[[ "$pool_offset" == "$POOL_TOTAL" ]] \
+    || die "Collected ${pool_offset} ExternalIPPools, but the API reports ${POOL_TOTAL}."
 POOL_MATCHES="$(jq -ce --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)]' <<<"$POOL_ITEMS")"
 POOL_COUNT="$(jq -er 'length' <<<"$POOL_MATCHES")"
 ((POOL_COUNT <= 1)) || die "More than one pool is named ${POOL_NAME}."
@@ -108,6 +135,8 @@ import json
 import os
 import sys
 
+# Require a canonical IPv4 /24 and reject overlaps with every other pool before
+# reusing or creating the named shared bootstrap pool.
 requested, pool_name = sys.argv[1:]
 try:
     candidate = ipaddress.ip_network(requested, strict=True)
@@ -118,16 +147,15 @@ if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 24
 for pool in json.loads(os.environ["POOL_LIST_JSON"]):
     if pool.get("metadata", {}).get("name") == pool_name:
         continue
-    if pool.get("metadata", {}).get("tenant") != "shared":
-        continue
     cidrs = pool.get("spec", {}).get("cidrs")
     if not isinstance(cidrs, list):
         name = pool.get("metadata", {}).get("name", "unknown")
-        raise SystemExit(f"shared pool {name} has no valid CIDR list")
+        raise SystemExit(f"ExternalIPPool {name} has no valid CIDR list")
     for value in cidrs:
-        if candidate.overlaps(ipaddress.ip_network(value, strict=True)):
+        existing = ipaddress.ip_network(value, strict=True)
+        if candidate.version == existing.version and candidate.overlaps(existing):
             raise SystemExit(
-                f"requested CIDR {candidate} overlaps shared pool "
+                f"requested CIDR {candidate} overlaps ExternalIPPool "
                 f"{pool.get('metadata', {}).get('name', 'unknown')} ({value})"
             )
 print(candidate)
@@ -156,15 +184,18 @@ import ipaddress
 import json
 import os
 
+# Reserve all existing pool ranges before choosing the lab's /24.
 reserved = []
 for pool in json.loads(os.environ["POOL_LIST_JSON"]):
-    if pool.get("metadata", {}).get("tenant") != "shared":
-        continue
     cidrs = pool.get("spec", {}).get("cidrs")
     if not isinstance(cidrs, list):
-        raise SystemExit(f"shared pool {pool.get('metadata', {}).get('name', 'unknown')} has no valid CIDR list")
+        raise SystemExit(
+            f"ExternalIPPool {pool.get('metadata', {}).get('name', 'unknown')} has no valid CIDR list"
+        )
     for value in cidrs:
-        reserved.append(ipaddress.ip_network(value, strict=True))
+        existing = ipaddress.ip_network(value, strict=True)
+        if existing.version == 4:
+            reserved.append(existing)
 
 candidate = next(
     (network for network in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=24)

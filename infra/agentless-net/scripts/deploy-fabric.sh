@@ -115,7 +115,42 @@ configure_aap_network_fulfillment() (
 
     # NVUE owns the Cumulus SSH key configuration; writing authorized_keys directly
     # would be lost when a later switch configuration is applied.
+    # Remove only this AAP key's pending commands; never discard another operator's
+    # candidate changes while recovering from an interrupted deployment.
+    discard_aap_switch_key_candidate() {
+        local target_switch="$1" candidate_diff="$2" remaining_diff key_diff_pattern
+        [[ -n "$candidate_diff" ]] || return 0
+        key_diff_pattern="^[+-]?[[:space:]]*nv (set|unset) system aaa user cumulus ssh authorized-key ${switch_key_id}([[:space:]]|$)"
+        if grep -E -v -- "$key_diff_pattern" <<<"$candidate_diff" >/dev/null; then
+            echo "ERROR: ${target_switch} has unrelated NVUE changes; preserving the candidate configuration." >&2
+            return 1
+        fi
+        docker exec "$target_switch" nv unset system aaa user cumulus ssh authorized-key \
+            "$switch_key_id" || return 1
+        remaining_diff="$(docker exec "$target_switch" nv config diff --output commands)" || return 1
+        [[ -z "$remaining_diff" ]]
+    }
+
+    # A failed NVUE set or apply can leave half of the AAP key in the candidate;
+    # clear that partial key so this deployment can safely retry.
+    rollback_aap_switch_key_update() {
+        local target_switch="$1" candidate_diff
+        candidate_diff="$(docker exec "$target_switch" nv config diff --output commands)" || return 1
+        discard_aap_switch_key_candidate "$target_switch" "$candidate_diff"
+    }
+
     for switch in "${SWITCHES[@]}"; do
+        pending_diff="$(docker exec "$switch" nv config diff --output commands)" \
+            || { echo "ERROR: could not inspect pending NVUE changes on ${switch}." >&2; exit 1; }
+        if [[ -n "$pending_diff" ]]; then
+            # A prior interrupted key update may leave only this run-owned key in the candidate.
+            if ! discard_aap_switch_key_candidate "$switch" "$pending_diff"; then
+                echo "ERROR: could not remove the incomplete AAP key candidate on ${switch}." >&2
+                exit 1
+            fi
+            info "Removed an incomplete AgentlessNet AAP key candidate from ${switch}."
+        fi
+
         switch_key_state="$(docker exec "$switch" nv show system aaa user cumulus ssh authorized-key --output json)" \
             || { echo "ERROR: could not inspect the SSH keys on ${switch}." >&2; exit 1; }
         if jq -e --arg id "$switch_key_id" 'has($id)' <<<"$switch_key_state" >/dev/null; then
@@ -126,15 +161,26 @@ configure_aap_network_fulfillment() (
             continue
         fi
 
-        pending_diff="$(docker exec "$switch" nv config diff --output commands)" \
-            || { echo "ERROR: could not inspect pending NVUE changes on ${switch}." >&2; exit 1; }
-        [[ -z "$pending_diff" ]] \
-            || { echo "ERROR: ${switch} has pending NVUE changes; refusing to apply the AAP SSH key with them." >&2; exit 1; }
-        docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
-            "$switch_key_id" key "$key_data"
-        docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
-            "$switch_key_id" type "$key_type"
-        docker exec "$switch" nv config apply --assume-yes
+        if ! docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
+            "$switch_key_id" key "$key_data"; then
+            rollback_aap_switch_key_update "$switch" \
+                || { echo "ERROR: could not clean up the failed AAP key update on ${switch}." >&2; exit 1; }
+            echo "ERROR: could not stage the AAP SSH key on ${switch}." >&2
+            exit 1
+        fi
+        if ! docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
+            "$switch_key_id" type "$key_type"; then
+            rollback_aap_switch_key_update "$switch" \
+                || { echo "ERROR: could not clean up the failed AAP key update on ${switch}." >&2; exit 1; }
+            echo "ERROR: could not stage the AAP SSH key type on ${switch}." >&2
+            exit 1
+        fi
+        if ! docker exec "$switch" nv config apply --assume-yes; then
+            rollback_aap_switch_key_update "$switch" \
+                || { echo "ERROR: could not clean up the failed AAP key update on ${switch}." >&2; exit 1; }
+            echo "ERROR: could not apply the AAP SSH key on ${switch}." >&2
+            exit 1
+        fi
         switch_key_state="$(docker exec "$switch" nv show system aaa user cumulus ssh authorized-key --output json)"
         jq -e --arg id "$switch_key_id" --arg key "$key_data" --arg type "$key_type" \
             '.[$id].key == $key and .[$id].type == $type' \
