@@ -52,6 +52,7 @@ configure_aap_network_fulfillment() (
     local aap_inventory_key="AGENTLESS_NET_VN_INVENTORY"
     local aap_ssh_key_name="AGENTLESS_NET_SSH_PRIVATE_KEY"
     local switch_key_id="osac_agentless_net_aap"
+    local aap_resources_ready=false
 
     temp_dir="$(mktemp -d)"
     trap 'rm -rf "$temp_dir"' EXIT
@@ -63,11 +64,12 @@ configure_aap_network_fulfillment() (
     for ((attempt = 1; attempt <= 60; attempt++)); do
         if secret_json="$(oc get secret "$aap_secret_name" -n "$OSAC_NAMESPACE" -o json 2>/dev/null)" \
             && oc get configmap "$aap_secret_name" -n "$OSAC_NAMESPACE" >/dev/null 2>&1; then
+            aap_resources_ready=true
             break
         fi
         sleep 5
     done
-    [[ -n "$secret_json" ]] \
+    [[ "$aap_resources_ready" == true ]] \
         || { echo "ERROR: OSAC did not create network-fulfillment-ig AAP settings and secrets." >&2; exit 1; }
 
     # Reuse a valid key on redeploy; create one only when the chart's Secret has no key yet.
@@ -83,15 +85,15 @@ configure_aap_network_fulfillment() (
         info "Creating an SSH key for password-free AAP access to the AgentlessNet network node and switches..."
         ssh-keygen -q -t ed25519 -N '' -C osac-agentless-net-aap -f "$private_key_file"
         chmod 0600 "$private_key_file" "$public_key_file"
-        private_key_b64="$(base64 -w0 "$private_key_file")"
         secret_patch="${temp_dir}/network-fulfillment-secret-patch.json"
-        jq -n --arg key "$aap_ssh_key_name" --arg value "$private_key_b64" \
-            '{data:{($key):$value}}' >"$secret_patch"
+        jq -n --arg key "$aap_ssh_key_name" --rawfile private_key "$private_key_file" \
+            '{data:{($key):($private_key|@base64)}}' >"$secret_patch"
         oc patch secret "$aap_secret_name" -n "$OSAC_NAMESPACE" \
             --type=merge --patch-file="$secret_patch" >/dev/null
         secret_json="$(oc get secret "$aap_secret_name" -n "$OSAC_NAMESPACE" -o json)"
-        jq -e --arg key "$aap_ssh_key_name" --arg expected "$private_key_b64" \
-            '.data[$key] == $expected' <<<"$secret_json" >/dev/null \
+        jq -er --arg key "$aap_ssh_key_name" '.data[$key]' <<<"$secret_json" \
+            | base64 -d >"${temp_dir}/verified-private-key"
+        cmp -s "$private_key_file" "${temp_dir}/verified-private-key" \
             || { echo "ERROR: network-fulfillment-ig did not retain the AgentlessNet SSH key." >&2; exit 1; }
     fi
     chmod 0600 "$private_key_file" "$public_key_file"

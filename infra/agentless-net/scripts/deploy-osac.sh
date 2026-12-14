@@ -33,9 +33,13 @@ EOF
     # both the pods and the BareMetalHost admission webhook can answer requests.
     provisioning_pods=""
     for ((attempt = 1; attempt <= 60; attempt++)); do
-        provisioning_pods="$(KUBECONFIG="$KUBECONFIG" oc get pods -n openshift-machine-api \
-            -l baremetal.openshift.io/cluster-baremetal-operator=metal3-state -o name)"
-        [[ -n "$provisioning_pods" ]] && break
+        # A transient API read failure should retry just like an empty pod list.
+        if provisioning_pods="$(KUBECONFIG="$KUBECONFIG" oc get pods -n openshift-machine-api \
+            -l baremetal.openshift.io/cluster-baremetal-operator=metal3-state -o name 2>/dev/null)"; then
+            [[ -n "$provisioning_pods" ]] && break
+        else
+            provisioning_pods=""
+        fi
         sleep 5
     done
     [[ -n "$provisioning_pods" ]] \
@@ -130,7 +134,7 @@ fi
 if [[ -z "$OSAC_BRANCH" ]]; then
     OSAC_BRANCH="main"
 fi
-OSAC_DIR="/opt/osac"
+OSAC_DIR="${OSAC_DIR:-/opt/osac}"
 INSTALLER_DIR="${OSAC_DIR}/osac-installer"
 VALUES_OVERLAY="${INFRA_DIR}/values-overlay.yaml"
 PULL_SECRET="${OSAC_PULL_SECRET_PATH:-/root/pull-secret}"
@@ -203,14 +207,19 @@ if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     extra_helm="-f values/bmaas-agentless-overlay.yaml"
     add_split_image() {
         local image="$1" repo_key="$2" tag_key="$3" pull_key="$4"
-        local tag repo
+        local tag repo image_name
         [[ -n "$image" ]] || return 0
-        if [[ "$image" == *" "* || "$image" != *:* ]]; then
+        image_name="${image##*/}"
+        if [[ "$image" == *" "* || "$image_name" != *:* || "$image_name" == *:*:* ]]; then
             echo "ERROR: refusing image override ${image}" >&2
             exit 1
         fi
-        tag="${image##*:}"
+        tag="${image_name#*:}"
         repo="${image%:*}"
+        if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || -z "$repo" ]]; then
+            echo "ERROR: refusing malformed image override ${image}" >&2
+            exit 1
+        fi
         extra_helm+=" --set ${repo_key}=${repo} --set-string ${tag_key}=${tag} --set ${pull_key}=IfNotPresent"
     }
     add_image() {

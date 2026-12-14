@@ -396,6 +396,9 @@ jobs:
           # the running images cannot drift apart.
           OSAC_REPO: ${{ inputs.osac-repository != '' && format('https://github.com/{0}.git', inputs.osac-repository) || '' }}
           OSAC_BRANCH: ${{ steps.images.outputs.osac_sha }}
+          # Each run gets its own checkout so concurrent runs cannot replace
+          # the source tree while Helm reads the installer chart.
+          OSAC_DIR: ${{ runner.temp }}/osac-${{ github.run_id }}-${{ github.run_attempt }}
           # These four are the image tags build-osac-images.sh loaded onto the
           # node; deploy-osac passes them into Helm so nothing is pulled from a
           # registry.

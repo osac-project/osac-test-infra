@@ -37,9 +37,18 @@ done
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 AUTH_CONFIG="${TMP_DIR}/curl-auth.conf"
+FULFILLMENT_CA_FILE="${TMP_DIR}/fulfillment-ingress-ca.crt"
 
-# The internal API route uses the cluster's private certificate chain. Keep
-# the service-account token in a mode-0600 curl config file, away from argv.
+# Trust the OpenShift default ingress CA and verify the Fulfillment route before
+# creating a token; do not send the service-account credential to an untrusted host.
+if ! KUBECONFIG="$KUBECONFIG" oc get configmap default-ingress-cert \
+    -n openshift-config-managed -o json \
+    | jq -er '.data["ca-bundle.crt"] | select(type == "string" and length > 0)' \
+        >"$FULFILLMENT_CA_FILE"; then
+    die "Could not read the OpenShift default ingress CA bundle."
+fi
+chmod 0600 "$FULFILLMENT_CA_FILE"
+
 FULFILLMENT_HOST=""
 for ((attempt = 1; attempt <= 60; attempt++)); do
     FULFILLMENT_HOST="$(KUBECONFIG="$KUBECONFIG" oc get route fulfillment-internal-api \
@@ -49,18 +58,24 @@ for ((attempt = 1; attempt <= 60; attempt++)); do
 done
 [[ -n "$FULFILLMENT_HOST" ]] \
     || die "The Fulfillment internal API route did not become available in ${OSAC_NAMESPACE}."
+API_BASE="https://${FULFILLMENT_HOST}/api/private/v1"
+tls_status="$(curl --cacert "$FULFILLMENT_CA_FILE" --connect-timeout 5 --max-time 10 \
+    --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    "${API_BASE}/external_ip_pools")" \
+    || die "TLS verification failed for the Fulfillment internal API route."
+[[ "$tls_status" != 000 ]] || die "The Fulfillment API route returned no HTTP response."
 
 api_token="$(KUBECONFIG="$KUBECONFIG" oc create token admin -n "$OSAC_NAMESPACE" --duration=1h)" \
     || die "Could not create a short-lived token for the private Fulfillment API."
 printf 'header = "Authorization: Bearer %s"\n' "$api_token" >"$AUTH_CONFIG"
 chmod 0600 "$AUTH_CONFIG"
 unset api_token
-API_BASE="https://${FULFILLMENT_HOST}/api/private/v1"
 
 # Return the HTTP status and write each response to a private temporary file.
 api_request() {
     local method="$1" path="$2" response_file="$3" body="${4:-}"
-    local -a args=(--config "$AUTH_CONFIG" --silent --show-error --insecure
+    local -a args=(--config "$AUTH_CONFIG" --cacert "$FULFILLMENT_CA_FILE"
+        --connect-timeout 5 --max-time 30 --silent --show-error
         --output "$response_file" --write-out '%{http_code}' --request "$method"
         --header 'Accept: application/json')
     if [[ -n "$body" ]]; then
@@ -82,6 +97,46 @@ POOL_MATCHES="$(jq -ce --arg name "$POOL_NAME" '[.[] | select(.metadata.name == 
 POOL_COUNT="$(jq -er 'length' <<<"$POOL_MATCHES")"
 ((POOL_COUNT <= 1)) || die "More than one pool is named ${POOL_NAME}."
 
+# Validate an explicit override before either the reuse or create path. Ignore
+# the named pool itself here so a matching existing CIDR can be reused below.
+VALIDATED_REQUESTED_POOL_CIDR=""
+if [[ -n "$REQUESTED_POOL_CIDR" ]]; then
+    if ! VALIDATED_REQUESTED_POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" \
+        python3 - "$REQUESTED_POOL_CIDR" "$POOL_NAME" <<'PY'
+import ipaddress
+import json
+import os
+import sys
+
+requested, pool_name = sys.argv[1:]
+try:
+    candidate = ipaddress.ip_network(requested, strict=True)
+except ValueError as error:
+    raise SystemExit(f"AGENTLESS_NET_BOOTSTRAP_POOL_CIDR is invalid: {error}") from error
+if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 24:
+    raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR must be an IPv4 /24")
+for pool in json.loads(os.environ["POOL_LIST_JSON"]):
+    if pool.get("metadata", {}).get("name") == pool_name:
+        continue
+    if pool.get("metadata", {}).get("tenant") != "shared":
+        continue
+    cidrs = pool.get("spec", {}).get("cidrs")
+    if not isinstance(cidrs, list):
+        name = pool.get("metadata", {}).get("name", "unknown")
+        raise SystemExit(f"shared pool {name} has no valid CIDR list")
+    for value in cidrs:
+        if candidate.overlaps(ipaddress.ip_network(value, strict=True)):
+            raise SystemExit(
+                f"requested CIDR {candidate} overlaps shared pool "
+                f"{pool.get('metadata', {}).get('name', 'unknown')} ({value})"
+            )
+print(candidate)
+PY
+    )"; then
+        die "Could not validate the requested bootstrap pool CIDR."
+    fi
+fi
+
 if ((POOL_COUNT == 1)); then
     jq -e '.[0].metadata.tenant == "shared" and
         (.[0].spec.cidrs | type == "array" and length == 1) and
@@ -90,36 +145,34 @@ if ((POOL_COUNT == 1)); then
         || die "Existing pool ${POOL_NAME} is not a single-CIDR shared IPv4 pool."
     POOL_CIDR="$(jq -er '.[0].spec.cidrs[0]' <<<"$POOL_MATCHES")"
     POOL_ID="$(jq -er '.[0].id' <<<"$POOL_MATCHES")"
+    if [[ -n "$VALIDATED_REQUESTED_POOL_CIDR" && "$POOL_CIDR" != "$VALIDATED_REQUESTED_POOL_CIDR" ]]; then
+        die "Existing pool ${POOL_NAME} uses ${POOL_CIDR}, not the requested ${VALIDATED_REQUESTED_POOL_CIDR}."
+    fi
 else
-    if ! POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" python3 - "$REQUESTED_POOL_CIDR" <<'PY'
+    if [[ -n "$VALIDATED_REQUESTED_POOL_CIDR" ]]; then
+        POOL_CIDR="$VALIDATED_REQUESTED_POOL_CIDR"
+    elif ! POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" python3 - <<'PY'
 import ipaddress
 import json
 import os
-import sys
 
-requested = sys.argv[1]
 reserved = []
 for pool in json.loads(os.environ["POOL_LIST_JSON"]):
-    for value in pool.get("spec", {}).get("cidrs", []):
+    if pool.get("metadata", {}).get("tenant") != "shared":
+        continue
+    cidrs = pool.get("spec", {}).get("cidrs")
+    if not isinstance(cidrs, list):
+        raise SystemExit(f"shared pool {pool.get('metadata', {}).get('name', 'unknown')} has no valid CIDR list")
+    for value in cidrs:
         reserved.append(ipaddress.ip_network(value, strict=True))
 
-if requested:
-    try:
-        candidate = ipaddress.ip_network(requested, strict=True)
-    except ValueError as error:
-        raise SystemExit(f"AGENTLESS_NET_BOOTSTRAP_POOL_CIDR is invalid: {error}") from error
-    if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 24:
-        raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR must be an IPv4 /24")
-    if any(candidate.overlaps(network) for network in reserved):
-        raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR overlaps an existing ExternalIPPool")
-else:
-    candidate = next(
-        (network for network in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=24)
-         if not any(network.overlaps(existing) for existing in reserved)),
-        None,
-    )
-    if candidate is None:
-        raise SystemExit("No unused /24 remains in the reserved 198.18.0.0/15 range")
+candidate = next(
+    (network for network in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=24)
+     if not any(network.overlaps(existing) for existing in reserved)),
+    None,
+)
+if candidate is None:
+    raise SystemExit("No unused /24 remains in the reserved 198.18.0.0/15 range")
 print(candidate)
 PY
     )"; then
