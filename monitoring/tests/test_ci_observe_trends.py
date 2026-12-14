@@ -16,7 +16,6 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
-import sys
 import threading
 import urllib.request
 import zipfile
@@ -1208,11 +1207,14 @@ class TestHTTP:
 
 def test_deployment_copies_the_rollup_script():
     """The rollup runs from the deployed scripts directory and imports its
-    sibling module, so monitoring-setup.sh must copy both."""
+    sibling modules, so monitoring-setup.sh must copy every one of them
+    (rc_fingerprint.py: the logs pass writes the ids, the exporter's
+    failures document reads them)."""
     setup = (MONITORING / "scripts" / "monitoring-setup.sh").read_text()
 
     assert "scripts/ci_observe_trends.py" in setup
     assert "ci_observe_run_evidence.py" in setup
+    assert "scripts/rc_fingerprint.py" in setup
 
 
 def test_update_central_queues_the_rollup_without_waiting_for_it():
@@ -1251,6 +1253,10 @@ def test_rollup_is_mounted_in_the_exporter_and_scheduled_hourly():
     behind and the archive never falls behind the exporter's 30 days."""
     quadlet = (MONITORING / "quadlet" / "workflow-exporter.container").read_text()
     assert "ci_observe_trends.py:/app/ci_observe_trends.py" in quadlet
+    # The exporter's failures document imports the fingerprint module (the
+    # scheme it reads, the reasons a run holds no id), so the container
+    # mounts it.
+    assert "rc_fingerprint.py:/app/rc_fingerprint.py" in quadlet
 
     service = (MONITORING / "systemd" / "ci-observe-trends.service").read_text()
     assert "podman exec workflow-exporter python3 /app/ci_observe_trends.py --days 30" in service

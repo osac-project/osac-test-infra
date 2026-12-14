@@ -474,16 +474,55 @@ make push-golden        # publish the captured qcow2 + .meta as an OCI artifact
   `quay_username`/`quay_password` (the CI secrets staged into `config`) through
   a generated config at `lab_vast_golden_registry_config_path`, because the
   published golden is a private artifact.
-- **`deploy-storage` pulls it when needed**: if `lab_vast_use_golden` is true,
-  the local golden is missing and `lab_vast_golden_ref` is set, the role runs
-  `oras pull` into the image directory. A fresh host or a CI runner therefore
-  needs only the ref, not a locally built artifact.
+- **`setup-infra` pulls it, `deploy-storage` expects it**: with
+  `netris_storage_endpoint_enabled` and `lab_vast_golden_ref` set,
+  `playbooks/deploy-setup.yml` runs `pull-golden.yml` (tag `vast_golden`, so it
+  can be run alone). `deploy-storage` then only stats the file and fails with
+  "run `make setup-infra`" instead of silently doing a 2.5 h full install. A
+  fresh host or a CI runner therefore needs only the ref.
 
-`.github/workflows/vast-golden-build.yml` runs weekly and rebuilds only when
-`golden-info` says the license is close (or on dispatch with `force`). It must
-run on the **lab host** that holds the base image and KVM: point `runner-label`
-at it. It reads `VAST_GOLDEN_REF` (repository variable) and
-`VAST_GOLDEN_REGISTRY_USER`/`_PASSWORD` (secrets).
+`.github/workflows/vast-golden-build.yml` runs weekly and rebuilds only when the
+published golden is close to expiry (or on dispatch with `force`). It does **not**
+run on the lab: it provisions a throwaway EC2 metal box, like the E2E suites, so
+no runner on the base-image host is needed and the rebuild cannot disturb a lab
+someone is using. The freshness check, the provisioning and the alert still run
+on the existing `osac-ci-orchestrator` self-hosted runner and need its Vault
+access (`127.0.0.1:8200`), as the E2E suites do.
+
+- **Sizing**: a rebuild holds the fabric (~80 GiB), the OCP SNO (64 GiB) and the
+  VAST appliance (128 GiB) at once, so the box is an `m5n.metal` (96 vCPU /
+  384 GiB), not the `c5n.metal` (192 GiB) the suites use -- the appliance alone
+  would not fit there.
+- **The base image** (`vast_5_4.qcow2`, 24 GB, not downloadable) is published
+  once to `quay.io/osac-project/osac-vast-base`, and the job pulls it. Publish it
+  from a host that has the file:
+  `oras push --registry-config <auth> quay.io/osac-project/osac-vast-base:5-4-1-sp3 vast_5_4.qcow2:application/vnd.osac.vast-base.qcow2`
+- **Pulls fetch whole blobs, not ranges**: quay serves a blob through a redirect
+  to its CDN with a pre-signed URL that lives 600 s, which no 100 GiB layer can
+  cross in one request. Range requests work but are slow (measured ~11 MB/s per
+  connection against ~165 MB/s for a plain GET), so `push-golden` publishes the
+  disk as 8 GiB part layers (`LAB_VAST_GOLDEN_PART_SIZE`) and
+  `scripts/pull-vast-artifact.sh` fetches each part whole, in parallel,
+  concatenates them in title order and verifies `osac.vast.full-sha256`. A
+  single-layer artifact still pulls through the ranged fallback.
+- **Each part is zstd-compressed on publish.** The disk measures 2.2x at
+  `zstd -3` (1.7-3.1x per 512 MiB sample), so the transfer is ~49 GiB instead of
+  109 GiB: a one-flow pull is ~317 s instead of ~703 s, and the push is ~5 min
+  instead of ~15. `LAB_VAST_GOLDEN_PART_COMPRESSION` sets the level (default 3;
+  `off` publishes raw parts, which is what older artifacts are).
+  `split --filter` compresses while it splits, so the golden host never holds a
+  second uncompressed copy. The pull decompresses each part into the assembled
+  file and deletes it as it is consumed, so the disk on arrival is a plain qcow2
+  (no clone-time penalty) and peak disk is one image plus what is still on the
+  wire. This is transfer compression; `lab_vast_golden_compress` is the
+  qcow2-internal kind and stays off.
+- **The freshness decision** reads the published `:latest` manifest's
+  annotations (`osac.vast.captured`, `osac.vast.license-expires`), not a
+  local file, so an ordinary weekly run costs seconds and a stale alias is due by
+  construction.
+- `VAST_GOLDEN_REF` (repository variable) is optional: with it unset the job
+  publishes a dated tag (`5-4-1-sp3-<date>`) and moves `latest` to the same
+  artifact after `verify-storage` has passed, which is the tag the suites pull.
 
 Two preconditions stay with the lab:
 

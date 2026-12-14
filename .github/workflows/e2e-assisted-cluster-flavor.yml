@@ -1,0 +1,53 @@
+name: Build and test Assisted cluster flavor
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster-topology:
+        description: OpenShift topology to provision and test
+        required: true
+        type: choice
+        options:
+          - sno
+          - mno
+        default: sno
+      test-suite:
+        description: VMaaS E2E suite under tests/e2e/vmaas (default vmaas/sanity)
+        required: true
+        type: string
+        default: "vmaas/sanity"
+      test-filter:
+        description: Optional pytest -k filter
+        required: false
+        type: string
+        default: ""
+      osac-ref:
+        description: Branch or commit of osac-project/osac for installation and E2E tests
+        required: false
+        type: string
+        default: main
+      openshift-version:
+        description: OpenShift version for the source cluster
+        required: true
+        type: string
+        default: "4.22"
+
+concurrency:
+  group: e2e-ci-large
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  build-and-test:
+    uses: ./.github/workflows/e2e-assisted-flavor-run.yml
+    with:
+      runner-label: osac-ci-large
+      cluster-topology: ${{ inputs.cluster-topology }}
+      openshift-version: ${{ inputs.openshift-version }}
+      flavor-name: osac-${{ inputs.cluster-topology }}-${{ github.run_id }}-${{ github.run_attempt }}
+      test-suite: ${{ inputs.test-suite }}
+      test-filter: ${{ inputs.test-filter }}
+      osac-ref: ${{ inputs.osac-ref }}
+    secrets:
+      osac-ci-app-id: ${{ secrets.OSAC_CI_APP_ID }}
+      osac-ci-app-private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}

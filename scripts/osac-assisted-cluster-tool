@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Narrow polkit entry point for cluster-tool operations used by the Assisted
+# flavor workflow. The runner can select an operation, not an executable or
+# arbitrary cluster-tool arguments.
+set -euo pipefail
+
+CLUSTER_TOOL=/usr/local/bin/cluster-tool
+RUNNER_USER="${OSAC_CALLER_USER:-}"
+
+fail() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+[[ "${EUID}" -eq 0 && -n "${RUNNER_USER}" && "${PKEXEC_UID:-}" == "${OSAC_CALLER_UID:-}" &&
+   "$(id -u "${RUNNER_USER}" 2>/dev/null)" == "${PKEXEC_UID:-}" ]] ||
+  fail "This helper must be invoked through osac-privileged."
+[[ -x "${CLUSTER_TOOL}" ]] || fail "cluster-tool is not installed at ${CLUSTER_TOOL}."
+
+validate_flavor() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]] || fail "Invalid flavor name."
+}
+
+validate_clone() {
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$ ]] || fail "Invalid clone name."
+}
+
+clone_bridge_names() {
+  local clone="$1" links line bridge compact_prefix
+  local sno_prefix="br-${clone:0:8}"
+  compact_prefix="br-$(printf '%s' "${clone}" | sha256sum | cut -c1-8)"
+  links=$(ip -o link show) || return 1
+  while IFS= read -r line; do
+    bridge=${line#*: }
+    bridge=${bridge%%:*}
+    bridge=${bridge%%@*}
+    [[ "${bridge}" == "${sno_prefix}" || "${bridge}" == "${compact_prefix}" ]] || continue
+    printf '%s\n' "${bridge}"
+  done <<< "${links}"
+  return 0
+}
+
+remove_clone_bridges() {
+  local bridge bridges target
+  if [[ "$2" == sno ]]; then
+    target="br-${1:0:8}"
+  else
+    target="br-$(printf '%s' "$1" | sha256sum | cut -c1-8)"
+  fi
+  bridges=$(clone_bridge_names "$1") || fail "Could not list host bridges after clone destruction."
+  while IFS= read -r bridge; do
+    [[ "${bridge}" == "${target}" ]] || continue
+    ip link set "${bridge}" down || fail "Could not stop orphaned clone bridge '${bridge}'."
+    ip link delete "${bridge}" || fail "Could not remove orphaned clone bridge '${bridge}'."
+  done <<< "${bridges}"
+}
+
+remove_clone_networks() {
+  local clone="$1" network networks
+  networks=$(virsh -c qemu:///system net-list --all --name) ||
+    fail "Could not list clone networks for cleanup."
+  for network in "test-infra-net-${clone}" "test-infra-secondary-network-${clone}"; do
+    if grep -Fxq -- "${network}" <<< "${networks}"; then
+      virsh -c qemu:///system net-destroy "${network}" >/dev/null 2>&1 || true
+      virsh -c qemu:///system net-undefine "${network}" ||
+        fail "Could not undefine clone network '${network}'."
+    fi
+  done
+}
+
+require_no_clone_resources() {
+  local clone="$1" domains networks bridges name data_root overlay state_has_clone
+  state_has_clone=$(jq -r --arg clone "${clone}" '.clones | has($clone)' /root/.config/cluster-tool/state.json) ||
+    fail "Could not verify cluster-tool clone state."
+  [[ "${state_has_clone}" == false ]] || fail "Clone '${clone}' remains in cluster-tool state after destruction."
+  domains=$(virsh -c qemu:///system list --all --name) || fail "Could not verify clone domains."
+  networks=$(virsh -c qemu:///system net-list --all --name) || fail "Could not verify clone networks."
+  bridges=$(clone_bridge_names "${clone}") || fail "Could not verify clone bridges."
+  for name in "test-infra-cluster-${clone}-master-0" \
+              "test-infra-cluster-${clone}-master-0-0" \
+              "test-infra-cluster-${clone}-master-0-1" \
+              "test-infra-cluster-${clone}-master-0-2"; do
+    if grep -Fxq -- "${name}" <<< "${domains}"; then
+      fail "Clone domain '${name}' remains after destruction."
+    fi
+  done
+  for name in "test-infra-net-${clone}" "test-infra-secondary-network-${clone}"; do
+    if grep -Fxq -- "${name}" <<< "${networks}"; then
+      fail "Clone network '${name}' remains after destruction."
+    fi
+  done
+  [[ -z "${bridges}" ]] || fail "A clone bridge remains after destruction."
+  data_root=$(sed -n 's/^CLUSTER_TOOL_DATA=//p' /root/.config/cluster-tool/config)
+  [[ "${data_root}" == /* && "${data_root}" != *$'\n'* && -d "${data_root}/overlays" ]] ||
+    fail "Could not inspect cluster-tool overlays."
+  for overlay in "${data_root}/overlays/${clone}-"*.qcow2; do
+    [[ ! -e "${overlay}" ]] || fail "Clone overlay '${overlay}' remains after destruction."
+  done
+  [[ ! -e "/var/lib/libvirt/images/${clone}" && ! -L "/var/lib/libvirt/images/${clone}" ]] ||
+    fail "Compact clone storage remains after destruction."
+}
+
+prune_assisted_flavors() {
+  # Captured Assisted flavors are kept local to the runner and would
+  # otherwise accumulate until the disk-space gate fails every run. Delete
+  # only the flavors this workflow captures (osac-{sno,mno}-<run-id>-<attempt>)
+  # and only those older than the retention window; foreign and CI Large
+  # flavors (e.g. mno-3node-24gb) are never matched. Flavors younger than
+  # the window cannot belong to an in-flight run.
+  local days="$1" cutoff row name created created_epoch pruned=0
+  [[ "${days}" =~ ^[1-9][0-9]{0,3}$ ]] || fail "Retention days must be a number between 1 and 999."
+  cutoff=$(date -d "${days} days ago" +%s) || fail "Could not compute the retention cutoff."
+  while IFS= read -r row; do
+    name=$(awk '{print $1}' <<<"${row}")
+    created=$(awk '{print $NF}' <<<"${row}")
+    [[ "${name}" =~ ^osac-(sno|mno)-[1-9][0-9]{0,19}-[1-9][0-9]{0,3}$ ]] || continue
+    created_epoch=$(date -d "${created}" +%s 2>/dev/null) ||
+      fail "Could not parse the creation time '${created}' of flavor '${name}'."
+    if (( created_epoch >= cutoff )); then
+      continue
+    fi
+    /usr/bin/python3 "${CLUSTER_TOOL}" flavors --delete "${name}" --server local >/dev/null ||
+      fail "Could not delete expired Assisted flavor '${name}'."
+    echo "Deleted expired Assisted flavor '${name}' (created ${created})."
+    pruned=1
+  done < <(/usr/bin/python3 "${CLUSTER_TOOL}" flavors --server local | tail -n +3)
+  if (( pruned == 0 )); then
+    echo "No Assisted flavors older than ${days} days to prune."
+  fi
+}
+
+case "${1:-}" in
+  flavors)
+    [[ $# -eq 1 ]] || fail "Usage: osac-assisted-cluster-tool flavors"
+    exec /usr/bin/python3 "${CLUSTER_TOOL}" flavors
+    ;;
+  prune-flavors)
+    [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool prune-flavors DAYS"
+    prune_assisted_flavors "$2"
+    ;;
+  destroy)
+    [[ $# -eq 2 ]] || fail "Usage: osac-assisted-cluster-tool destroy CLONE"
+    validate_clone "$2"
+    cleanup_dir=/var/tmp/osac-assisted-clone-cleanup
+    if [[ ! -e "${cleanup_dir}" && ! -L "${cleanup_dir}" ]]; then
+      install -d -o root -g root -m 0700 "${cleanup_dir}"
+    fi
+    [[ -d "${cleanup_dir}" && ! -L "${cleanup_dir}" ]] ||
+      fail "Invalid clone cleanup directory."
+    [[ "$(stat -c '%u:%a' -- "${cleanup_dir}")" == '0:700' ]] ||
+      fail "Invalid clone cleanup directory ownership or mode."
+    cleanup_record="${cleanup_dir}/${2}"
+    if [[ -e "${cleanup_record}" || -L "${cleanup_record}" ]]; then
+      [[ -f "${cleanup_record}" && ! -L "${cleanup_record}" &&
+         "$(stat -c '%u:%a' -- "${cleanup_record}")" == '0:600' ]] ||
+        fail "Invalid clone cleanup record."
+    fi
+    flavor=$(jq -r --arg clone "$2" '.clones[$clone].flavor // empty' /root/.config/cluster-tool/state.json) ||
+      fail "Could not inspect cluster-tool clone ownership."
+    if [[ -z "${flavor}" ]]; then
+      if [[ ! -f "${cleanup_record}" ]]; then
+        require_no_clone_resources "$2"
+        echo "No Assisted clone state for '$2'; nothing to destroy."
+        exit 0
+      fi
+      topology=$(cat -- "${cleanup_record}")
+      [[ "${topology}" == sno || "${topology}" == mno ]] || fail "Invalid clone cleanup record."
+    else
+      [[ "${flavor}" =~ ^osac-(sno|mno)-[1-9][0-9]*-[1-9][0-9]*$ ]] ||
+        fail "Refusing to destroy a clone not created by the Assisted workflow."
+      topology="${BASH_REMATCH[1]}"
+      if [[ -f "${cleanup_record}" ]]; then
+        [[ "$(cat -- "${cleanup_record}")" == "${topology}" ]] ||
+          fail "Clone cleanup topology changed."
+      else
+        pending_record=$(mktemp "${cleanup_dir}/.${2}.XXXXXXXX")
+        trap '[[ -z "${pending_record:-}" ]] || rm -f -- "${pending_record}"' EXIT
+        printf '%s\n' "${topology}" > "${pending_record}"
+        mv -T -- "${pending_record}" "${cleanup_record}"
+        pending_record=
+      fi
+      /usr/bin/python3 "${CLUSTER_TOOL}" destroy "$2"
+    fi
+    remove_clone_networks "$2"
+    remove_clone_bridges "$2" "${topology}"
+    require_no_clone_resources "$2"
+    rm -f -- "${cleanup_record}"
+    ;;
+  boot)
+    [[ $# -eq 4 ]] ||
+      fail "Usage: osac-assisted-cluster-tool boot FLAVOR CLONE PULL_SECRET"
+    validate_flavor "$2"
+    validate_clone "$3"
+
+    runner_home=$(getent passwd "${RUNNER_USER}" | cut -d: -f6)
+    secret="$4"
+    temp_dir="${secret%/pull-secret.json}"
+    relative="${temp_dir#${runner_home}/action-runners/}"
+    runner_name="${relative%%/*}"
+    [[ "${relative}" == "${runner_name}/_work/_temp" &&
+       "${runner_name}" =~ ^runner-[1-9][0-9]*$ ]] ||
+      fail "Pull secret must be in a registered GitHub runner temp directory."
+    [[ "${secret}" == "${runner_home}/action-runners/${runner_name}/_work/_temp/pull-secret.json" ]] ||
+      fail "Pull secret must use the absolute runner temp path."
+    for dir in "${runner_home}/action-runners" "${runner_home}/action-runners/${runner_name}" \
+               "${runner_home}/action-runners/${runner_name}/_work" "${temp_dir}"; do
+      [[ -d "${dir}" && ! -L "${dir}" ]] ||
+        fail "Invalid runner temp directory: ${dir}"
+    done
+    [[ -f "${secret}" && ! -L "${secret}" && -s "${secret}" &&
+       "$(stat -c '%u' -- "${temp_dir}")" == "${OSAC_CALLER_UID}" &&
+       "$(stat -c '%u' -- "${secret}")" == "${OSAC_CALLER_UID}" ]] ||
+      fail "Pull secret must be a runner-owned regular file in RUNNER_TEMP."
+    secret_dir=$(mktemp -d /run/osac-assisted-secret.XXXXXXXX)
+    chmod 0700 "${secret_dir}"
+    trap 'rm -rf -- "${secret_dir}"' EXIT
+    /usr/bin/python3 /usr/local/sbin/osac-copy-runner-secret \
+      "${secret}" "${secret_dir}/pull-secret.json"
+    /usr/bin/python3 "${CLUSTER_TOOL}" boot \
+      --flavor "$2" --name "$3" --pull-secret "${secret_dir}/pull-secret.json"
+    ;;
+  *)
+    fail "Unsupported operation. Use flavors, prune-flavors, destroy, or boot."
+    ;;
+esac

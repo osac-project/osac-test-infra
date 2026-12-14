@@ -31,7 +31,11 @@ user):
 3. The token is an HMAC over login and expiry signed with
    MCP_SESSION_SECRET; it lives 90 days by default (MCP_TOKEN_SECONDS
    overrides that) and holds no scope: every tool may read everything the
-   pages read. A client that cannot run this flow -- a Slack or IDE bot --
+   pages read. It serves only while Grafana admits its login: the
+   admission is checked again at most ADMISSION_RECHECK_SECONDS after the
+   last check, so disabling or removing the Grafana user ends the user's
+   MCP access within minutes, and a Grafana that cannot answer refuses the
+   call. A client that cannot run this flow -- a Slack or IDE bot --
    authenticates with the deployment's MCP_SERVICE_TOKEN instead: one
    shared, read-only identity compared in constant time. There is no
    browser session: a cookie on this host would be a bearer token every
@@ -98,11 +102,10 @@ logger = logging.getLogger("ci_observe_mcp")
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26")
 SERVER_INFO = {"name": "ci-observe", "version": "1.0.0"}
-# How long a bearer token lives. A token is read-only, covers every tool and
-# cannot be revoked one at a time (rotating MCP_SESSION_SECRET invalidates
-# them all), so the original 12 hours kept the blast radius of a leaked
-# token small at the cost of a GitHub login every half day. 90 days is the
-# chosen trade for everyday use; MCP_TOKEN_SECONDS overrides it per
+# How long a bearer token lives. A token is read-only and covers every
+# tool; it stops serving when Grafana stops admitting its login (see
+# ADMISSION_RECHECK_SECONDS), and rotating MCP_SESSION_SECRET invalidates
+# every token at once. MCP_TOKEN_SECONDS overrides the lifetime per
 # deployment without a code change.
 TOKEN_SECONDS = int(os.getenv("MCP_TOKEN_SECONDS", str(90 * 24 * 60 * 60)))
 # The shared token a client that cannot run the browser OAuth flow uses (a
@@ -112,6 +115,30 @@ SERVICE_TOKEN_MIN_CHARS = 32
 SERVICE_LOGIN = "service"
 CODE_SECONDS = 120
 MAX_ROWS = 20
+# How long one Grafana admission check of a login stands: a user disabled
+# or removed in Grafana loses MCP access within this long, whatever the
+# token's own lifetime.
+ADMISSION_RECHECK_SECONDS = 300
+
+# What every client is told at initialize (the MCP InitializeResult's
+# instructions; clients may put it in the model's context): the evidence
+# contract the answers are built for.
+INSTRUCTIONS = """\
+ci-observe answers questions about the OSAC E2E and integration suites' CI from its stores, as evidence.
+Every answer carries its rows, the question they answer (population and window), notes, about,
+grafana_url -- the Grafana page that shows the same rows over the same window -- and api_url, the
+exporter document behind them (reachable on the monitoring host only).
+
+1. Base every claim on a tool answer and cite it: the tool, its arguments and the row. Make no claim
+   that no row supports.
+2. not_answerable and notes are part of the answer: report them as they are. Never fill a gap with an
+   estimate, another population's numbers or general knowledge.
+3. Compare like with like: the same suite, trigger, repository and window. Answers that were cut say
+   so (rows_total, next_page): read the rest before counting.
+4. A root cause is a root-cause id with its evidence lines and source_url, the failing step's own log.
+   same_root_cause answers same, different or partly only when every failed run on both sides holds an
+   id; unknown means an id is missing, never a weak match.
+5. Give the reader the grafana_url of every answer you rely on, so they can see it on the page."""
 # The most runs one list_runs page may hold when the caller asks for more
 # than MAX_ROWS: a population question over a week (152 failed runs) is a
 # few pages, not eight.
@@ -138,9 +165,17 @@ SUITES = ("vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "
 TRIGGERS = ("pr", "merge_queue", "scheduled", "manual", "push", "flake")
 REPOS = ("osac", "osac-test-infra")
 RESULTS = ("success", "failure", "cancelled")
+# The population values every insight tool takes: one suite, trigger or
+# repository, or "all" -- what the across-runs pages open on, so an answer
+# and the page its grafana_url opens can show the same population.
+POPULATION = {"suite": ("all", *SUITES), "trigger": ("all", *TRIGGERS), "repo": ("all", *REPOS)}
+POPULATION_WORDS = {"suite": "every suite", "trigger": "any trigger", "repo": "both repositories"}
 # A capture id names the suite whose artifact holds the run's JUnit file:
 # the three E2E suites and the Tests workflow's four integration suites.
 CAPTURE_ID_RULE = "^(vmaas|caas|bmaas|it-fulfillment|it-operator|it-bmf|it-caas)-(?:pr\\d+|main)-\\d+-a\\d+$"
+# A root-cause fingerprint id as the failures document's registry serves it:
+# rc-<scheme>.<tier>-<16 hex> (see rc_fingerprint.py, the id's own module).
+RC_ID_RULE = r"^rc-\d+\.\d+-[0-9a-f]{16}$"
 
 # The window a tool may ask for, by where its answer lives: the suite-run
 # archive and the pull requests are kept 90 days, the exporter's job
@@ -479,8 +514,13 @@ class ExporterError(Exception):
 
 
 def fetch_json(config: Config, path: str) -> tuple[int, object]:
+    # 300 s: the exporter's shared window parse (see ci_observe_insights'
+    # FACTS_CACHE_SECONDS) costs a cold 30-day window more than a minute,
+    # and since the parse is shared, the wait buys every later caller a
+    # cache hit. A shorter read timeout turns that into a wrong
+    # "not answerable" while the work is still being done once.
     try:
-        answer = requests.get(f"{config.exporter_url}{path}", timeout=120)
+        answer = requests.get(f"{config.exporter_url}{path}", timeout=300)
     except requests.RequestException as error:
         raise ExporterError(f"the exporter at {config.exporter_url} did not answer: {error}") from error
     try:
@@ -508,6 +548,11 @@ class Answer:
     # The arguments that ask for the next page of the same window, when
     # there is one: the same call with these added.
     next_page: dict | None = field(default=None)
+    # same_root_cause only: same, different, partly or unknown, and each
+    # side's failed runs with their ids or the reason they hold none. Empty
+    # for every other tool, whose answer is its rows.
+    verdict: str = field(default="")
+    sides: dict | None = field(default=None)
 
     def document(self) -> dict:
         document = {
@@ -521,6 +566,10 @@ class Answer:
             "not_answerable": self.not_answerable,
             "notes": self.notes,
         }
+        if self.verdict:
+            document["verdict"] = self.verdict
+        if self.sides is not None:
+            document["sides"] = self.sides
         if self.next_page:
             document["next_page"] = self.next_page
         return document
@@ -554,6 +603,34 @@ def _need_int(arguments: dict, name: str, low: int, high: int) -> int:
     if not low <= value <= high:
         raise ToolError(f"{name} must be between {low} and {high}; got {value}")
     return value
+
+
+def _need_rc_id(arguments: dict) -> str:
+    """The optional rc_id filter, validated: an id the registry's rows
+    actually carry, never a near-miss that would read as no rows."""
+    value = arguments.get("rc_id")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(RC_ID_RULE, value):
+        raise ToolError("rc_id must look like rc-1.2-0123456789abcdef"
+                        " (rc-<scheme>.<tier>-<16 hex digits>);"
+                        f" got {value!r}")
+    return value
+
+
+def _need_run_or_sha(arguments: dict, name: str) -> str:
+    """One side of a same_root_cause comparison: a workflow run number or
+    a 40-hex commit SHA, as the API reads it -- digits, or a lowercased
+    SHA. An int run number is accepted alongside its string spelling."""
+    value = arguments.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ToolError(f"{name} must be a workflow run number or a 40-hex commit SHA; got {value!r}")
+    text = str(value).strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", text):
+        return text
+    if text.isascii() and text.isdigit() and 0 < len(text) <= 20:
+        return text
+    raise ToolError(f"{name} must be a workflow run number or a 40-hex commit SHA; got {value!r}")
 
 
 END_FORMATS = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ")
@@ -601,24 +678,58 @@ def _capped(rows: list, what: str, order: str) -> tuple[list, list[str]]:
     return rows[:MAX_ROWS], [f"showing {MAX_ROWS} of {len(rows)} {what} ({order}); narrow the question for the rest"]
 
 
-def _insight_query(pop: dict) -> str:
-    params = {"days": str(pop["days"]), "suite": pop["suite"], "trigger": pop["trigger"],
-              "repo": pop["repo"]}
-    if pop["end"]:
-        params["end"] = pop["end"]
-    return urllib.parse.urlencode(params)
-
-
 def _grafana_vars(pop: dict) -> str:
+    """The page variables of the answer's population and window: the page
+    opens on the same runs the answer counted, a past window included (the
+    across-runs pages' Ends box)."""
     params = [f"var-days={pop['days']}", f"var-suite={pop['suite']}",
               f"var-trigger={pop['trigger']}", f"var-repo={pop['repo']}"]
+    if pop.get("end"):
+        params.append(f"var-end={urllib.parse.quote(pop['end'])}")
     return "&".join(params)
 
 
-def _population_question(kind: str, pop: dict) -> str:
+def _population_question(kind: str, pop: dict, joiner: str = "of") -> str:
     end = f" ending {pop['end']}" if pop["end"] else ""
-    return (f"{kind} of {pop['suite']} suite runs started by {pop['trigger']} in "
-            f"{pop['repo']}, last {pop['days']} days{end}")
+    suite = POPULATION_WORDS["suite"] if pop["suite"] == "all" else f"the {pop['suite']} suite"
+    trigger = POPULATION_WORDS["trigger"] if pop["trigger"] == "all" else pop["trigger"]
+    repo = POPULATION_WORDS["repo"] if pop["repo"] == "all" else pop["repo"]
+    return f"{kind} {joiner} {suite}'s runs started by {trigger} in {repo}, last {pop['days']} days{end}"
+
+
+def _need_population(arguments: dict) -> dict:
+    """The population and window every insight tool asks about: suite,
+    trigger and repo (each one value or all), days and the optional end."""
+    pop = {
+        "suite": _need_str(arguments, "suite", POPULATION["suite"]),
+        "trigger": _need_str(arguments, "trigger", POPULATION["trigger"]),
+        "repo": _need_str(arguments, "repo", POPULATION["repo"]),
+        "days": _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS),
+    }
+    pop["end"] = _need_end(arguments, pop["days"], INSIGHT_MAX_DAYS, "the suite-run archive")
+    return pop
+
+
+def _population_schema() -> dict:
+    """The schema properties of _need_population, one definition for every
+    insight tool."""
+    return {
+        "suite": {"type": "string", "enum": list(POPULATION["suite"]),
+                  "description": "One suite (vmaas, caas, bmaas, it-fulfillment, it-operator, it-bmf,"
+                                 " it-caas), or all for every suite -- the pages' default."},
+        "trigger": {"type": "string", "enum": list(POPULATION["trigger"]),
+                    "description": "What started the runs, or all for any trigger -- the pages' default."},
+        "repo": {"type": "string", "enum": list(POPULATION["repo"]),
+                 "description": "The repository whose CI started the runs, or all for both -- the"
+                                " pages' default."},
+        "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
+                 "description": "The window length in days (the archive keeps 90)."},
+        "end": {"type": "string",
+                "description": "Optional window end, a UTC date (2026-11-01) or time"
+                               " (2026-11-01T12:00:00Z). Without it the window ends now. The"
+                               " window must lie inside the archive's 90 days; the Grafana URL"
+                               " opens the page on the same window."},
+    }
 
 
 def _insight_tool(name: str, description: str, kind: str,
@@ -628,14 +739,8 @@ def _insight_tool(name: str, description: str, kind: str,
     own rows and Grafana page."""
 
     def handler(config: Config, arguments: dict) -> Answer:
-        pop = {
-            "suite": _need_str(arguments, "suite", SUITES),
-            "trigger": _need_str(arguments, "trigger", TRIGGERS),
-            "repo": _need_str(arguments, "repo", REPOS),
-            "days": _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS),
-        }
-        pop["end"] = _need_end(arguments, pop["days"], INSIGHT_MAX_DAYS, "the suite-run archive")
-        status, document = _fetch_document(config, kind, pop)
+        pop = _need_population(arguments)
+        status, document, api_url = _fetch_document(config, kind, pop)
         not_answerable = _refusals(status, document, kind)
         rows: list[dict] = []
         total = 0
@@ -654,7 +759,7 @@ def _insight_tool(name: str, description: str, kind: str,
         return Answer(
             question=question(pop),
             rows=rows,
-            api_url=f"{config.exporter_url}/api/ci-observe/{kind}?{_insight_query(pop)}",
+            api_url=api_url,
             grafana_url=f"{config.grafana_url}/d/{page_uid}/{page_slug}?{_grafana_vars(pop)}",
             about=about,
             window=window,
@@ -668,34 +773,25 @@ def _insight_tool(name: str, description: str, kind: str,
         description=description,
         schema={
             "type": "object",
-            "properties": {
-                "suite": {"type": "string", "enum": list(SUITES),
-                          "description": "The suite: vmaas, caas, bmaas, it-fulfillment, it-operator, it-bmf"
-                                         " or it-caas. There is no default."},
-                "trigger": {"type": "string", "enum": list(TRIGGERS),
-                            "description": "What started the runs. There is no default."},
-                "repo": {"type": "string", "enum": list(REPOS),
-                         "description": "The repository whose CI started the runs. There is no default."},
-                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
-                         "description": "The window length in days (the archive keeps 90)."},
-                "end": {"type": "string",
-                        "description": "Optional window end, a UTC date (2026-11-01) or time"
-                                       " (2026-11-01T12:00:00Z). Without it the window ends now. The"
-                                       " window must lie inside the archive's 90 days."},
-            },
+            "properties": _population_schema(),
             "required": ["suite", "trigger", "repo", "days"],
         },
         handler=handler,
     )
 
 
-def _fetch_document(config: Config, kind: str, pop: dict, extra: dict | None = None) -> tuple[int, dict]:
+def _fetch_document(config: Config, kind: str, pop: dict,
+                    extra: dict | None = None) -> tuple[int, dict, str]:
+    """(status, document, api_url): the document of one population and
+    window, and the exact URL it was read from -- the api_url an answer
+    cites is the request that produced its rows."""
     params = dict(_insight_query_pairs(pop))
     params.update(extra or {})
-    status, body = fetch_json(config, f"/api/ci-observe/{kind}?{urllib.parse.urlencode(params)}")
+    path = f"/api/ci-observe/{kind}?{urllib.parse.urlencode(params)}"
+    status, body = fetch_json(config, path)
     if not isinstance(body, dict):
         raise ExporterError(f"the {kind} document is not an object")
-    return status, body
+    return status, body, f"{config.exporter_url}{path}"
 
 
 def _insight_query_pairs(pop: dict) -> dict:
@@ -706,15 +802,12 @@ def _insight_query_pairs(pop: dict) -> dict:
     return params
 
 
-def _insight_query(pop: dict) -> str:
-    return urllib.parse.urlencode(_insight_query_pairs(pop))
-
-
 def _refusals(status: int, document: dict, kind: str) -> str:
     """Why the document cannot be trusted, or '' when it can. The about row
     carries the stores' own missing data; a refusal here is transport."""
     if status != 200:
-        return f"the exporter answered HTTP {status} for the {kind} document"
+        error = document.get("error") if isinstance(document, dict) else None
+        return f"the exporter answered HTTP {status} for the {kind} document" + (f": {error}" if error else "")
     if not isinstance(document, dict):
         return f"the {kind} document is not an object"
     return ""
@@ -729,6 +822,65 @@ def _rows_of(*keys: str) -> Callable[[dict], list]:
                 return rows
         return []
     return pick
+
+
+def _hosts_with_totals(document: dict) -> list:
+    """The failure_hosts document's totals row first, then its host rows:
+    the same headline-first shape as the fleet tools' runner totals, so the
+    cut keeps the window's headline when the fleet outgrows a page. A
+    window with no host rows holds totals of nothing (no run matched the
+    population); that refuses the question -- an all-zero headline would
+    read as 'nothing failed', and the empty case is 'no runs to count'."""
+    totals = document.get("totals")
+    hosts = _rows_of("hosts")(document)
+    if not hosts:
+        return []
+    return ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + hosts
+
+
+def _failure_hosts(config: Config, arguments: dict) -> Answer:
+    """The failure_hosts question in the insight tools' shape -- which
+    suite, trigger, repository and window, the totals row first, the
+    notes carried -- with its one fingerprint filter: rc_id narrows the
+    document's rows to the failed runs holding that one root-cause
+    id, the per-cause version of 'did the failures cluster on machines'.
+    The id the store holds no failed run for is the document's own note,
+    which becomes the reason, never an empty success."""
+    pop = _need_population(arguments)
+    rc_id = _need_rc_id(arguments)
+    status, document, api_url = _fetch_document(config, "failure_hosts", pop,
+                                                extra={"rc_id": rc_id} if rc_id else None)
+    not_answerable = _refusals(status, document, "failure_hosts")
+    rows: list[dict] = []
+    total = 0
+    about = None
+    window = None
+    notes: list[str] = []
+    if not not_answerable:
+        every = _hosts_with_totals(document)
+        total = len(every)
+        rows, cut = _capped(every, "failure_hosts rows", "in the document's order")
+        about = (document.get("about") or [None])[0]
+        window = (document.get("window") or [None])[0]
+        notes = list(document.get("notes") or []) + cut
+        if not rows:
+            # Without rc_id an empty rows list means no run matched the
+            # population at all. With it, the document names the id that
+            # matched no failed run, and that note is the reason.
+            not_answerable = "; ".join(notes) if rc_id and notes else \
+                f"the failure_hosts document holds no failure_hosts rows in this window"
+    return Answer(
+        question=_population_question("Failure hosts", pop),
+        rows=rows,
+        api_url=api_url,
+        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                     f"?{_grafana_vars(pop)}"),
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
 
 
 TOOLS: list[Tool] = [
@@ -759,11 +911,39 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "failure_causes",
-        "Why runs fail: causes and their counts, per phase of the first failed step.",
+        "Why runs fail: causes and their counts, per phase of the first failed step. Each row"
+        " carries rc_ids, its phase's root-cause fingerprints with their run counts (heaviest"
+        " first): follow one with root_causes for what is failing and since when, or with"
+        " failure_hosts and its rc_id for the machines that one cause lived on.",
         "failures",
         _rows_of("causes"),
         "ci-observe-failures", "ci-observe-e28094-why-runs-fail",
         lambda pop: _population_question("Failure causes", pop),
+    ),
+    Tool(
+        name="failure_hosts",
+        description="Which runner machines the window's failures lived on, one row per host: its"
+                    " failed runs, its pass rate, one count per failure cause, and its share of the"
+                    " window's failures. The host is the machine a fleet runner name points at (the"
+                    " part before '-runner-': osac-13-runner-02 is host osac-13), not the runner"
+                    " instance, because a sick machine shows up whatever runner on it took the job."
+                    " Ask 'did the failures cluster on particular machines' here. An rc_id narrows"
+                    " the rows to the failed runs holding that one root-cause id (from"
+                    " failure_causes' rc_ids or from root_causes). The first row totals the window,"
+                    " and rows with no runner recorded group under the empty host, named in the"
+                    " notes. The Grafana URL opens Why runs fail on the same window, whose Failures by"
+                    " host table shows the same rows.",
+        schema={
+            "type": "object",
+            "properties": {
+                **_population_schema(),
+                "rc_id": {"type": "string", "pattern": RC_ID_RULE,
+                          "description": "Optional: one root-cause id (e.g. rc-2.2-0123456789abcdef);"
+                                         " the rows cover the failed runs holding it only"},
+            },
+            "required": ["suite", "trigger", "repo", "days"],
+        },
+        handler=_failure_hosts,
     ),
     _insight_tool(
         "failure_signatures",
@@ -781,7 +961,8 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "time_to_result",
-        "Time to result (median, p90, mean), the runner wait and runner hours.",
+        "Time to result (median, p90, mean), the runner wait and runner hours. Ask 'how long do runs"
+        " take', 'is the suite slower than last week' or 'how long did the runner wait take' here.",
         "time",
         _rows_of("totals"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -789,7 +970,8 @@ TOOLS: list[Tool] = [
     ),
     _insight_tool(
         "slowest_tests",
-        "The tests that take the most time in the window.",
+        "The tests that take the most time in the window. Ask 'which tests are slowest' or 'what is"
+        " the slowest test of the suite' here.",
         "tests",
         _rows_of("tests"),
         "ci-observe-home", "ci-observe-e28094-overview",
@@ -799,7 +981,8 @@ TOOLS: list[Tool] = [
         "time_phases",
         "Where a run's time goes, phase by phase (queue, setup, cluster, build, install, tests,"
         " teardown): each phase's median and mean per run and its share of the run, from the"
-        " job and step timelines.",
+        " job and step timelines. Ask 'which phase is slow' or 'where does the run spend its"
+        " time' here.",
         "time",
         _rows_of("phases"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -808,7 +991,8 @@ TOOLS: list[Tool] = [
     _insight_tool(
         "waits",
         "What the tests waited on the product for, from the in-test spans: each wait's resource"
-        " kind and what it waited for, how often, and how long in total and per run.",
+        " kind and what it waited for, how often, and how long in total and per run. Ask 'what"
+        " did the tests wait for' or 'what product resource slowed the suite' here.",
         "waits",
         _rows_of("waits"),
         "ci-observe-time", "ci-observe-e28094-where-the-time-goes",
@@ -822,18 +1006,8 @@ def _test_history(config: Config, arguments: dict) -> Answer:
     if not isinstance(test, str) or not test.strip():
         raise ToolError("test is required: a canonical test key"
                         " (tests.e2e.vmaas.sanity.test_vm::TestVm::test_create) or a unique substring")
-    pop = {
-        "suite": _need_str(arguments, "suite", SUITES),
-        "trigger": _need_str(arguments, "trigger", TRIGGERS),
-        "repo": _need_str(arguments, "repo", REPOS),
-        "days": _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS),
-    }
-    pop["end"] = _need_end(arguments, pop["days"], INSIGHT_MAX_DAYS, "the suite-run archive")
-    params = {"days": str(pop["days"]), "suite": pop["suite"], "trigger": pop["trigger"],
-              "repo": pop["repo"], "test": test.strip()}
-    if pop["end"]:
-        params["end"] = pop["end"]
-    status, document = _fetch_document(config, "test", pop, extra={"test": test.strip()})
+    pop = _need_population(arguments)
+    status, document, api_url = _fetch_document(config, "test", pop, extra={"test": test.strip()})
     not_answerable = _refusals(status, document, "test")
     rows = []
     notes = []
@@ -850,9 +1024,9 @@ def _test_history(config: Config, arguments: dict) -> Answer:
         if not rows:
             not_answerable = f"no test matches {test!r} in this window"
     return Answer(
-        question=f"History of one test over the last {pop['days']} days",
+        question=_population_question(f"History of {test.strip()!r}", pop, joiner="in"),
         rows=rows,
-        api_url=f"{config.exporter_url}/api/ci-observe/test?{urllib.parse.urlencode(params)}",
+        api_url=api_url,
         grafana_url=(f"{config.grafana_url}/d/ci-observe-test/ci-observe-e28094-test-history"
                      f"?var-test={urllib.parse.quote(test.strip())}&{_grafana_vars(pop)}"),
         about=(document.get("about") or [None])[0] if isinstance(document, dict) else None,
@@ -911,9 +1085,9 @@ def _run_failed_tests(config: Config, arguments: dict) -> Answer:
 
 
 def _list_runs(config: Config, arguments: dict) -> Answer:
-    suite = _need_str(arguments, "suite", SUITES)
-    result = _need_str(arguments, "result", RESULTS)
-    repo = _need_str(arguments, "repo", REPOS)
+    suite = _need_str(arguments, "suite", POPULATION["suite"])
+    result = _need_str(arguments, "result", ("all", *RESULTS))
+    repo = _need_str(arguments, "repo", POPULATION["repo"])
     days = _need_int(arguments, "days", 1, RUNS_MAX_DAYS)
     end = _need_end(arguments, days, RUNS_MAX_DAYS, "the job history")
     limit = _need_int(arguments, "limit", 1, RUNS_MAX_PAGE) if "limit" in arguments else MAX_ROWS
@@ -921,17 +1095,23 @@ def _list_runs(config: Config, arguments: dict) -> Answer:
     if before is not None and (not isinstance(before, str) or not before.isascii() or not before.isdigit()
                                or len(before) > 20):
         raise ToolError("before must be the next_page.before of the previous answer: a run id, digits only")
-    params = {"days": str(days), "repo": repo, "suite": suite, "result": result, "limit": str(limit)}
+    # All runs names its in-scope suites "core"; "all" there would add
+    # suites ci-observe does not cover.
+    table_suite = "core" if suite == "all" else suite
+    params = {"days": str(days), "repo": repo, "suite": table_suite, "result": result, "limit": str(limit)}
     if before:
         # Keyset paging in the exporter: the runs older than this id, in
         # the same window. A page neither repeats nor skips a run.
         params["before"] = before
-    question = f"{result} runs of the {suite} suite in {repo}, last {days} days"
+    described = (f"{'' if result == 'all' else result + ' '}runs of"
+                 f" {POPULATION_WORDS['suite'] if suite == 'all' else 'the ' + suite + ' suite'}"
+                 f" in {POPULATION_WORDS['repo'] if repo == 'all' else repo}")
+    question = f"{described[0].upper()}{described[1:]}, last {days} days"
     if end:
         # A window ending in the past: the runs of the week a regression
         # started, without paging past everything newer.
         params["end"] = end
-        question = f"{result} runs of the {suite} suite in {repo}, the {days} days before {end}"
+        question = f"{described[0].upper()}{described[1:]}, the {days} days before {end}"
     status, body = fetch_json(config, f"/api/ci-observe/runs?{urllib.parse.urlencode(params)}")
     rows = []
     not_answerable = ""
@@ -955,7 +1135,7 @@ def _list_runs(config: Config, arguments: dict) -> Answer:
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/runs?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-runs-home/ci-observe-e28094-runs"
-                     f"?var-days={days}&var-repo={repo}&var-suite={suite}&var-result={result}"),
+                     f"?var-days={days}&var-repo={repo}&var-suite={table_suite}&var-result={result}"),
         about=None,
         window=None,
         not_answerable=not_answerable,
@@ -970,50 +1150,6 @@ def _dict_rows(value: object) -> list[dict]:
     if isinstance(value, dict):
         return [value]
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
-
-
-def _incidents(config: Config, arguments: dict) -> Answer:
-    """The recorded incidents whose window overlaps the asked window. The
-    records are git-versioned, not telemetry: the answer distinguishes a
-    window no incident overlaps from a file that could not be read."""
-    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
-    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the suite-run archive")
-    params = {"days": str(days)}
-    question = f"Incidents overlapping the last {days} days"
-    if end:
-        params["end"] = end
-        question = f"Incidents overlapping the {days} days before {end}"
-    status, body = fetch_json(config, f"/api/ci-observe/incidents?{urllib.parse.urlencode(params)}")
-    rows: list[dict] = []
-    not_answerable = ""
-    notes: list[str] = []
-    total = 0
-    if status == 200 and isinstance(body, dict):
-        every = [row for row in body.get("incidents") or [] if isinstance(row, dict)]
-        total = len(every)
-        rows, cut = _capped(every, "incidents", "oldest window first")
-        notes = list(body.get("notes") or []) + cut
-        unavailable = body.get("unavailable")
-        if isinstance(unavailable, str) and unavailable:
-            not_answerable = unavailable
-        elif not rows:
-            not_answerable = "no recorded incident overlaps this window"
-    else:
-        not_answerable = f"the exporter answered HTTP {status} for the incidents document"
-    return Answer(
-        question=question,
-        rows=rows,
-        api_url=f"{config.exporter_url}/api/ci-observe/incidents?{urllib.parse.urlencode(params)}",
-        # No page of its own: the link opens Why runs fail over the same
-        # window, the page whose numbers the incidents explain.
-        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
-                     f"?var-days={days}"),
-        about=(body.get("about") or [None])[0] if isinstance(body, dict) else None,
-        window=(body.get("window") or [None])[0] if isinstance(body, dict) else None,
-        not_answerable=not_answerable,
-        notes=notes,
-        rows_total=total,
-    )
 
 
 def _pull_request_stats(config: Config, arguments: dict) -> Answer:
@@ -1120,6 +1256,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
     else:
         not_answerable = f"the exporter answered HTTP {status} for the pull request document"
     keep = ("number", "repo", "title", "author", "state", "opened_at", "merged_at", "closed_at",
+            "merged_via", "merged_by",
             "queue_attempt_count", "ejected_attempt_count", "requeued_attempt_count", "url", "detail_url")
     rows = [{key: row.get(key) for key in keep if row.get(key) is not None} for row in rows]
     return Answer(
@@ -1182,13 +1319,7 @@ TOOLS.extend([
             "properties": {
                 "test": {"type": "string",
                          "description": "The canonical test key, or a substring unique in the window."},
-                "suite": {"type": "string", "enum": list(SUITES)},
-                "trigger": {"type": "string", "enum": list(TRIGGERS)},
-                "repo": {"type": "string", "enum": list(REPOS)},
-                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS},
-                "end": {"type": "string",
-                        "description": "Optional window end, a UTC date (2026-11-01) or time"
-                                       " (2026-11-01T12:00:00Z), inside the archive's 90 days."},
+                **_population_schema(),
             },
             "required": ["test", "suite", "trigger", "repo", "days"],
         },
@@ -1219,9 +1350,10 @@ TOOLS.extend([
         schema={
             "type": "object",
             "properties": {
-                "suite": {"type": "string", "enum": list(SUITES)},
-                "result": {"type": "string", "enum": list(RESULTS)},
-                "repo": {"type": "string", "enum": list(REPOS)},
+                "suite": {"type": "string", "enum": list(POPULATION["suite"]),
+                          "description": "One suite, or all for every in-scope suite (All runs' default)."},
+                "result": {"type": "string", "enum": ["all", *RESULTS]},
+                "repo": {"type": "string", "enum": list(POPULATION["repo"])},
                 "days": {"type": "integer", "minimum": 1, "maximum": RUNS_MAX_DAYS},
                 "end": {"type": "string",
                         "description": "window end: a UTC date (2026-11-07) or time (2026-11-07T12:00:00Z)"},
@@ -1251,7 +1383,8 @@ TOOLS.extend([
     Tool(
         name="pull_requests",
         description="The pull requests of a window as rows, latest first: number, title, author, when"
-                    " it merged, queue attempts and ejections. The change list behind a pass-rate"
+                    " it merged, who merged it and how (merged_via: queue or person, merged_by: the GitHub"
+                    " merger), queue attempts and ejections. The change list behind a pass-rate"
                     " move: ask 'which PRs merged in this window' here, then pull_request_detail on"
                     " the suspects. end moves the window into the past (a UTC date like 2026-11-06"
                     " or time like 2026-11-06T12:00:00Z), so the merges of the week a regression"
@@ -1274,7 +1407,9 @@ TOOLS.extend([
     ),
     Tool(
         name="pull_request_detail",
-        description="One pull request: its stages, queue attempts and how each ended.",
+        description="One pull request: its stages, queue attempts and how each ended, and for a merged"
+                    " pull request who merged it and how (merged_via: queue or person, merged_by: the"
+                    " GitHub merger).",
         schema={
             "type": "object",
             "properties": {
@@ -1285,27 +1420,506 @@ TOOLS.extend([
         },
         handler=_pull_request_detail,
     ),
+])
+
+# -- the fleet tools -----------------------------------------------------------------
+#
+# Three snapshot questions with no arguments: the runner fleet, the machines
+# it runs on, and the queue. They read the exporter's /api/fleet/* documents
+# -- the fleet data no ci-observe page holds (it lives in the central
+# Prometheus, and the CI Fleet dashboards read it through Grafana) -- point
+# their Grafana URLs at the CI Fleet dashboards, and answer "not answerable"
+# with the document's own reason when the exporter could not read Prometheus.
+
+
+def _fleet_document(config: Config, path: str, kind: str) -> tuple[dict, str]:
+    """(document, refusal): the fleet document and why it cannot be trusted
+    when it cannot. The exporter answers 200 even for a Prometheus it could
+    not read; the reason then rides the document's notes."""
+    status, body = fetch_json(config, path)
+    if status != 200 or not isinstance(body, dict):
+        return {}, f"the exporter answered HTTP {status} for the fleet {kind} document"
+    return body, ""
+
+
+def _runner_status(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/runners", "runners")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        runners = [row for row in body.get("runners") or [] if isinstance(row, dict)]
+        totals = body.get("totals")
+        # The headline first, like the test history's summary row: the cut
+        # keeps the totals when the fleet is bigger than a page.
+        every = ([dict(totals, totals=True)] if isinstance(totals, dict) else []) + runners
+        total = len(every)
+        rows, cut = _capped(every, "runner rows", "the totals row, then the runners by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet runners document holds no runners"
+    return Answer(
+        question="GitHub self-hosted runner status",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/runners",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-status/ci-fleet-e28094-runner-status",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _runner_health(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/hosts", "hosts")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        hosts = [row for row in body.get("hosts") or [] if isinstance(row, dict)]
+        total = len(hosts)
+        rows, cut = _capped(hosts, "host rows", "the hosts by name")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet hosts document holds no hosts"
+    return Answer(
+        question="Runner host health",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/hosts",
+        grafana_url=f"{config.grafana_url}/d/osac-runner-health/ci-fleet-e28094-runner-health",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _ci_queue(config: Config, arguments: dict) -> Answer:
+    body, refused = _fleet_document(config, "/api/fleet/queue", "queue")
+    rows: list[dict] = []
+    notes = list(body.get("notes") or [])
+    total = 0
+    not_answerable = refused
+    if not refused:
+        rate_limit = body.get("rate_limit") if isinstance(body.get("rate_limit"), dict) else {}
+        runners = body.get("runners") if isinstance(body.get("runners"), dict) else {}
+        queued_by_repo = body.get("queued_by_repo") if isinstance(body.get("queued_by_repo"), dict) else {}
+        zombie_by_repo = body.get("zombie_by_repo") if isinstance(body.get("zombie_by_repo"), dict) else {}
+        in_progress_by_repo = (body.get("in_progress_by_repo")
+                               if isinstance(body.get("in_progress_by_repo"), dict) else {})
+        headline = {
+            "queued_org": body.get("queued_org"),
+            "zombie_org": body.get("zombie_org"),
+            "in_progress_org": body.get("in_progress_org"),
+            "actions_api_remaining": rate_limit.get("actions_api_remaining"),
+            "runner_api_remaining": rate_limit.get("runner_api_remaining"),
+            "runners_online": runners.get("online"),
+            "runners_busy": runners.get("busy"),
+        }
+        per_repo = [
+            {"repo": repo, "queued": queued_by_repo.get(repo), "zombie": zombie_by_repo.get(repo),
+             "in_progress": in_progress_by_repo.get(repo)}
+            for repo in sorted(set(queued_by_repo) | set(zombie_by_repo) | set(in_progress_by_repo))
+        ]
+        # An all-null headline means the document said why it holds no numbers
+        # (a Prometheus the exporter could not read); seven nulls would read
+        # as an empty -- and healthy -- queue.
+        every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo
+        total = len(every)
+        rows, cut = _capped(every, "rows (the queue headline, then one row per repository)",
+                            "the headline, then the repositories by name")
+        notes += cut
+        zombies = body.get("zombie_org")
+        if isinstance(zombies, int) and zombies > 0:
+            # The one discrepancy an investigator will otherwise hit: this
+            # answer's queued is smaller than GitHub's own status=queued
+            # total, on purpose, and the reason belongs in the answer, not
+            # only in the about row.
+            notes.append(
+                f"{zombies} zombie run(s) are excluded from 'queued': queued on GitHub for over the "
+                "zombie grace with no jobs ever created (outage artifacts that will never run), so "
+                "GitHub's own status=queued total still counts them. See the zombie columns, not a "
+                "contradiction."
+            )
+        if not rows:
+            not_answerable = "; ".join(notes) or "the fleet queue document holds no numbers"
+    return Answer(
+        question="The CI queue and its capacity",
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/fleet/queue",
+        grafana_url=f"{config.grafana_url}/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+        about=(body.get("about") or [None])[0],
+        window=None,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
     Tool(
-        name="incidents",
-        description="The recorded incidents whose window overlaps the asked window: what broke,"
-                    " the root-cause chain, evidence links and follow-ups, from the git-versioned"
-                    " incidents file a person writes after a post-mortem. Ask this when a window"
-                    " looks bad, or when another answer notes it overlaps an incident. The records"
-                    " are not telemetry: a window with no incident answers 'no recorded incident"
-                    " overlaps this window', never 'nothing broke'. The Grafana link opens Why runs"
-                    " fail with the same window, the page whose numbers an incident explains.",
+        name="runner_status",
+        description="The self-hosted runner fleet right now: the online/offline/busy/idle totals, then"
+                    " one row per runner -- its name, os, org labels, online or offline, busy or idle."
+                    " Ask 'is a runner free / are runners down' here; with ci_queue it tells a busy"
+                    " fleet from a stuck queue.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_status,
+    ),
+    Tool(
+        name="runner_health",
+        description="The runner machines right now, one row per host: up state, CPU, memory, load,"
+                    " uptime, the / and /disk1 disks and the systemd services the CI depends on"
+                    " (runner agents, the libvirt daemon, haproxy, podman), keyed by their full unit"
+                    " names. Ask 'is a runner host sick' when runs fail on one machine or everything"
+                    " on one host stalls at once.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_runner_health,
+    ),
+    Tool(
+        name="ci_queue",
+        description="The workflow queue and its capacity right now: queued and in-progress runs"
+                    " org-wide and per repository, the zombie runs queued excludes (stuck queue"
+                    " entries GitHub never created jobs for, which will never run -- so this"
+                    " answer's queued can honestly read less than GitHub's own totals), both"
+                    " GitHub API rate limits, and how many runners are online and busy. Ask"
+                    " 'why is nothing running' here: a deep queue with idle runners, a deep"
+                    " queue with everything busy, zombies making GitHub's queue look deep, and"
+                    " a spent rate limit each mean something different.",
+        schema={"type": "object", "properties": {}, "required": []},
+        handler=_ci_queue,
+    ),
+])
+
+
+# -- the alert record -----------------------------------------------------------------
+#
+# The one tool over the recorded alert episodes: "did an alert fire while
+# this was failing". Prometheus answers only what is firing now, so a
+# short-lived alert is invisible to a query an hour later; the recorder
+# (ci_observe_alerts.py, minute cadence) keeps the episodes, and this tool
+# answers windows from that record -- an episode counts when its lifetime
+# overlaps the window, even when it started before the window opened.
+
+
+def _time_range(days: int, end: str) -> str:
+    """A CI Fleet page's time range for a window of `days` ending at `end`
+    ("" for now)."""
+    if not end:
+        return f"from=now-{days}d&to=now"
+    moment = datetime.strptime(end, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    start = moment - timedelta(days=days)
+    return f"from={int(start.timestamp() * 1000)}&to={int(moment.timestamp() * 1000)}"
+
+
+def _alerts_history(config: Config, arguments: dict) -> Answer:
+    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS)
+    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the alert episode record")
+    params = {"days": str(days)}
+    question = f"Alert episodes overlapping the last {days} days"
+    if end:
+        params["end"] = end
+        question = f"Alert episodes overlapping the {days} days before {end}"
+    status, body = fetch_json(config, f"/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}")
+    rows: list[dict] = []
+    notes: list[str] = []
+    not_answerable = ""
+    total = 0
+    about = None
+    window = None
+    if status == 200 and isinstance(body, dict):
+        about = (body.get("about") or [None])[0]
+        window = (body.get("window") or [None])[0]
+        notes = list(body.get("notes") or [])
+        episodes = [row for row in body.get("episodes") or [] if isinstance(row, dict)]
+        counts = body.get("counts") if isinstance(body.get("counts"), dict) else {}
+        # The headline first, like the runner totals row: the per-alertname
+        # episode counts survive the cut when the window holds more
+        # episodes than a page.
+        every = ([dict(counts, episodes=len(episodes), totals=True)] if episodes else []) + episodes
+        total = len(every)
+        rows, cut = _capped(every, "rows (the episode counts per alert, then the episodes)",
+                            "the counts, then the episodes newest first")
+        notes += cut
+        if not rows:
+            not_answerable = "; ".join(notes) or "no alert episode overlaps this window"
+    else:
+        not_answerable = f"the exporter answered HTTP {status} for the alert history document"
+    return Answer(
+        question=question,
+        rows=rows,
+        api_url=f"{config.exporter_url}/api/ci-observe/alerts-history?{urllib.parse.urlencode(params)}",
+        # The CI Fleet Health Overview lists the same episodes (Alert
+        # episodes) over its time range: the same window, relative when it
+        # ends now, in epoch milliseconds when it ends in the past.
+        grafana_url=f"{config.grafana_url}/d/osac-ci-health/ci-fleet-e28094-health-overview?{_time_range(days, end)}",
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="alerts_history",
+        description="The alert episodes whose lifetime overlaps the window, from the record a"
+                    " minute-cadence recorder keeps of every Prometheus alert the monitoring stack"
+                    " fires (the record keeps 90 days). Each row is one episode: the alert's name,"
+                    " the labels identifying what fired (the machine, the runner, the unit, the"
+                    " severity), the state last observed, and when it was alive -- active_since is"
+                    " when Prometheus saw it start, seen_until is the last poll that saw it alive"
+                    " (not the resolve instant; an episode the last poll still saw reads 'firing"
+                    " since'). Ask this when a window looks bad and you suspect the fleet --"
+                    " 'did DiskAlmostFull or a queue alert fire on those days' -- because live"
+                    " Prometheus cannot answer it: an alert that lives twenty minutes is gone from"
+                    " the live API an hour later, and answering 'no alerts fired' from a coarse"
+                    " query step is a sampling artifact this record exists to prevent. The first"
+                    " row counts the episodes per alert name. The notes say when the recorder last"
+                    " polled, so 'no episodes' never reads as 'recorder not running'. The Grafana"
+                    " link opens Why runs fail over the same window: Grafana shows the window's"
+                    " failures, the record holds the alerts.",
         schema={
             "type": "object",
             "properties": {
                 "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
-                         "description": "The window length in days (the archive keeps 90)."},
+                         "description": "The window length in days (the record keeps 90)."},
                 "end": {"type": "string",
-                        "description": "Optional window end, a UTC date (2026-11-01) or time"
-                                       " (2026-11-01T12:00:00Z). Without it the window ends now."},
+                        "description": "Optional window end, a UTC date (2026-12-11) or time"
+                                       " (2026-12-11T12:00:00Z). Without it the window ends now. An"
+                                       " episode counts when it overlaps the window, whatever its own"
+                                       " start. The window must lie inside the record's 90 days."},
             },
             "required": ["days"],
         },
-        handler=_incidents,
+        handler=_alerts_history,
+    ),
+])
+
+
+# -- the root-cause fingerprint tools -------------------------------------------------
+#
+# Every failed run the logs pass could read carries a root-cause id: a hash
+# over its failing step's phase and name and the error classes read from
+# that step's own job-log lines (rc_fingerprint.py owns the rules). The
+# failures document serves the registry built over the ids -- one row per
+# failure with its counts, first and last seen over the whole store, hosts,
+# the evidence lines and the failing step's log URL -- and the rc_rows
+# lookup that resolves a run, or a commit's failed runs, to the ids they
+# hold, or to why they hold none. root_causes renders the registry;
+# same_root_cause compares two sides' ids and answers same, different or
+# partly only when every failed run on both sides holds one.
+
+
+def _lookup_label(value: str) -> str:
+    """How one comparison side is named in the question and the notes: the
+    run number a GitHub run URL carries, or the commit whose failed runs a
+    SHA stands for."""
+    return f"run {value}" if len(value) <= 20 else f"commit {value[:8]}..."
+
+
+def _registry_rows(document: dict, ids: set[str]) -> tuple[list[dict], list[str]]:
+    """The registry summaries of exactly these ids, in the document's own
+    order (heaviest first), and a note for every id the document's registry
+    holds no row for: that is missing data, so it is said, not skipped."""
+    rows = [row for row in document.get("root_causes") or [] if isinstance(row, dict)]
+    picked = [row for row in rows if row.get("rc_id") in ids]
+    notes = [f"the failures document's registry holds no row for {rc_id}"
+             for rc_id in sorted(ids - {row.get("rc_id") for row in picked})]
+    return picked, notes
+
+
+def _root_causes(config: Config, arguments: dict) -> Answer:
+    """The root-cause registry of one window's failed runs: the failures
+    document's root_causes rows passed through untouched, for the same
+    population every insight tool takes, or picked down to one rc_id. An
+    id of an earlier scheme answers with the ids its runs carry now."""
+    pop = _need_population(arguments)
+    rc_id = _need_rc_id(arguments)
+    status, document, api_url = _fetch_document(config, "failures", pop,
+                                                extra={"rc_id": rc_id} if rc_id else None)
+    not_answerable = _refusals(status, document, "failures")
+    rows: list[dict] = []
+    total = 0
+    about = None
+    window = None
+    notes: list[str] = []
+    if not not_answerable:
+        every = [row for row in document.get("root_causes") or [] if isinstance(row, dict)]
+        notes = list(document.get("notes") or [])
+        if rc_id:
+            wanted = {rc_id}
+            lookup = (document.get("rc_lookup") or [{}])[0]
+            if not lookup.get("current") and lookup.get("replaced_by"):
+                wanted = set(lookup["replaced_by"])
+                notes.append(f"{rc_id} is an earlier scheme's id; the runs it named carry"
+                             f" {', '.join(sorted(wanted))} now")
+            every = [row for row in every if row.get("rc_id") in wanted]
+        total = len(every)
+        rows, cut = _capped(every, "root_causes rows", "heaviest first (the window's failed-run count)")
+        about = (document.get("about") or [None])[0]
+        window = (document.get("window") or [None])[0]
+        notes += cut
+        if not rows:
+            not_answerable = (
+                f"no failed run of this window holds {rc_id}" if rc_id
+                else "no failed run of this window holds a root-cause id; the notes say why"
+            )
+    return Answer(
+        question=_population_question("Root causes", pop),
+        rows=rows,
+        api_url=api_url,
+        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                     f"?{_grafana_vars(pop)}"),
+        about=about,
+        window=window,
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+    )
+
+
+def _verdict(sides: dict[str, list[dict]]) -> tuple[str, list[str]]:
+    """(verdict, notes) of two resolved sides. Every failed run on both
+    sides must hold an id: otherwise the verdict is unknown, and the notes
+    name each run without one and why. With every id known: same when the
+    two sides hold the same ids, different when they share none, partly
+    when they share some -- the notes name the shared and the rest."""
+    unsigned = [(side, row) for side, rows in sides.items() for row in rows if not row.get("rc_id")]
+    ids = {side: {row["rc_id"] for row in rows if row.get("rc_id")} for side, rows in sides.items()}
+    shared = ids["x"] & ids["y"]
+    if unsigned:
+        notes = [f"{side}: run {row.get('run')} ({row.get('suite')}) holds no root-cause id:"
+                 f" {row.get('reason') or row.get('status')}" for side, row in unsigned]
+        if shared:
+            notes.append(f"the runs that hold an id share {', '.join(sorted(shared))}; the verdict waits"
+                         " for the others")
+        return "unknown", notes
+    if ids["x"] == ids["y"]:
+        return "same", []
+    if not shared:
+        return "different", []
+    parts = [f"shared: {', '.join(sorted(shared))}"]
+    parts += [f"only {side}: {', '.join(sorted(ids[side] - shared))}" for side in ("x", "y") if ids[side] - shared]
+    return "partly", ["; ".join(parts)]
+
+
+def _same_root_cause(config: Config, arguments: dict) -> Answer:
+    """Whether two failures are one failure. Each side is a workflow run
+    number or a 40-hex SHA, resolved by the failures document over the
+    archive's 90 days to its failed latest-attempt runs (a SHA: every
+    failed run that tested it, any suite). The verdict compares the ids
+    those runs hold (see _verdict); a side that is no failed run of the
+    archive is unknown, and neither side being one refuses the question."""
+    x = _need_run_or_sha(arguments, "x")
+    y = _need_run_or_sha(arguments, "y")
+    pop = {"suite": "all", "trigger": "all", "repo": "all", "days": INSIGHT_MAX_DAYS, "end": ""}
+    status, document, api_url = _fetch_document(config, "failures", pop, extra={"rc_x": x, "rc_y": y})
+    not_answerable = _refusals(status, document, "failures")
+    sides: dict[str, list[dict]] = {"x": [], "y": []}
+    verdict = ""
+    rows: list[dict] = []
+    total = 0
+    notes: list[str] = []
+    if not not_answerable:
+        notes = list(document.get("notes") or [])
+        if document.get("rc_rows") is None:
+            not_answerable = ("the failures document serves no root-cause lookup (rc_rows): this exporter"
+                              f" predates it, so {_lookup_label(x)} and {_lookup_label(y)} cannot be compared")
+        else:
+            for row in document["rc_rows"]:
+                if isinstance(row, dict) and row.get("lookup") in sides:
+                    sides[row["lookup"]].append(row)
+            if not sides["x"] and not sides["y"]:
+                not_answerable = (f"neither {_lookup_label(x)} nor {_lookup_label(y)} is a failed"
+                                  " latest-attempt run of the archive's 90 days")
+            elif not sides["x"] or not sides["y"]:
+                empty, value = ("x", x) if not sides["x"] else ("y", y)
+                verdict = "unknown"
+                notes.append(f"{empty} ({_lookup_label(value)}) is not a failed latest-attempt run of the"
+                             " archive's 90 days, so it holds no root cause to compare")
+            else:
+                verdict, verdict_notes = _verdict(sides)
+                notes += verdict_notes
+        ids = {row["rc_id"] for side_rows in sides.values() for row in side_rows if row.get("rc_id")}
+        if ids:
+            summaries, missing = _registry_rows(document, ids)
+            notes += missing
+            total = len(summaries)
+            rows, cut = _capped(summaries, "root_causes rows", "the registry's order (heaviest first)")
+            notes += cut
+    return Answer(
+        question=f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root cause",
+        rows=rows,
+        api_url=api_url,
+        grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                     f"?{_grafana_vars(pop)}"),
+        about=(document.get("about") or [None])[0],
+        window=(document.get("window") or [None])[0],
+        not_answerable=not_answerable,
+        notes=notes,
+        rows_total=total,
+        verdict=verdict,
+        sides={side: [{key: row.get(key) for key in ("run", "suite", "rc_id", "status", "reason")}
+                      for row in side_rows] for side, side_rows in sides.items()},
+    )
+
+
+TOOLS.extend([
+    Tool(
+        name="root_causes",
+        description="The root-cause ids of the window's failed runs, one row per distinct failure: its id"
+                    " (rc-<scheme>.<tier>-<hash>), the failing step's phase and name, the error classes"
+                    " and the evidence lines they were read from (the failing step's own job-log lines;"
+                    " source_url opens that log), how many runs hold it in the whole store (count) and"
+                    " in this window (current_count), when it was first and last seen, whether it is"
+                    " still active, the runner hosts it failed on and what runs of the same commits did"
+                    " on other hosts, the bundle signatures most of its runs show (context, not part of"
+                    " the id), example runs and the pull requests it blocked. Ask 'what is failing and"
+                    " since when' here: first_seen and last_seen span the whole store, not the window."
+                    " A failed run whose job log could not be read, or whose failing step reported no"
+                    " error beyond GitHub's exit message, holds no id; the notes count those runs and say"
+                    " why. Same population rules as every insight tool; rc_id picks one id's row (an"
+                    " earlier scheme's id answers with the ids its runs carry now).",
+        schema={
+            "type": "object",
+            "properties": {
+                **_population_schema(),
+                "rc_id": {"type": "string", "pattern": RC_ID_RULE,
+                          "description": "Optional: one root-cause id, e.g. rc-2.2-0123456789abcdef"},
+            },
+            "required": ["suite", "trigger", "repo", "days"],
+        },
+        handler=_root_causes,
+    ),
+    Tool(
+        name="same_root_cause",
+        description="Whether two failures are one failure: x and y are each a workflow run number or"
+                    " a 40-hex commit SHA, and a SHA stands for its failed latest-attempt runs (any"
+                    " suite) in the archive's 90 days. The verdict compares the root-cause ids the"
+                    " sides' failed runs hold: same (the same ids), different (no id shared) or partly"
+                    " (some shared; the notes list them). It is unknown when any failed run on either"
+                    " side holds no id -- not read yet, or its log said nothing to compare -- and the"
+                    " notes name each such run and why: nothing else stands in for a missing id. sides"
+                    " lists every run with its id or its reason; the rows are the ids' registry rows,"
+                    " evidence lines included, so a 'same' answer shows what the shared failure is.",
+        schema={
+            "type": "object",
+            "properties": {
+                "x": {"type": ["string", "integer"],
+                      "description": "One side of the comparison: a workflow run number, or a 40-hex"
+                                     " commit SHA standing for its failed latest-attempt runs."},
+                "y": {"type": ["string", "integer"],
+                      "description": "The other side: a workflow run number or a 40-hex commit SHA."},
+            },
+            "required": ["x", "y"],
+        },
+        handler=_same_root_cause,
     ),
 ])
 
@@ -1349,7 +1963,7 @@ def handle_rpc(config: Config, payload: dict, now: float) -> tuple[HTTPStatus, d
         wanted = params.get("protocolVersion")
         version = wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
         return result({"protocolVersion": version, "capabilities": {"tools": {}},
-                       "serverInfo": SERVER_INFO})
+                       "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS})
     if method == "ping":
         return result({})
     if method == "tools/list":
@@ -1466,12 +2080,50 @@ def take_authorize(nonce: str, now: float) -> dict | None:
 # -- the HTTP server ----------------------------------------------------------------
 
 
+def log_tool_call(login: str, payload: dict, answer: dict | None) -> None:
+    """One line per tool call: who asked which tool with which arguments,
+    and what the answer was (its row count, its verdict, why it was not
+    answerable) -- so an investigation can be traced back to the answers it
+    was built on."""
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    result = (answer or {}).get("result") or {}
+    content = result.get("structuredContent") if isinstance(result.get("structuredContent"), dict) else {}
+    logger.info("tool call %s", json.dumps({
+        "login": login,
+        "tool": params.get("name"),
+        "arguments": params.get("arguments") or {},
+        "rows_total": content.get("rows_total"),
+        "verdict": content.get("verdict", ""),
+        "not_answerable": content.get("not_answerable", ""),
+        "error": bool(result.get("isError")),
+    }, sort_keys=True)[:2000])
+
+
 class McpState:
     """What the handler needs beyond the config. Nothing about clients is
     kept: a client id carries its registration (see mint_client_id)."""
 
     def __init__(self, config: Config):
         self.config = config
+        # login -> (checked at, refusal): the last Grafana admission check
+        # of each logged-in user (see admission).
+        self.admissions: dict[str, tuple[float, str]] = {}
+        self.lock = threading.Lock()
+
+    def admission(self, login: str, now: float) -> str:
+        """Why Grafana does not admit this login now, "" when it does, from
+        a check at most ADMISSION_RECHECK_SECONDS old. A token outlives no
+        Grafana user: disabling or removing the user ends its MCP access
+        within the recheck. Raises AuthError when Grafana cannot answer --
+        an unchecked token is refused, never served."""
+        with self.lock:
+            held = self.admissions.get(login)
+        if held is not None and now - held[0] < ADMISSION_RECHECK_SECONDS:
+            return held[1]
+        refusal = grafana_admission(self.config, login)
+        with self.lock:
+            self.admissions[login] = (now, refusal)
+        return refusal
 
 
 class BodyRefused(Exception):
@@ -1730,11 +2382,27 @@ class McpHandler(BaseHTTPRequestHandler):
         raw = self._body()
         header = self.headers.get("Authorization") or ""
         login = None
+        session = False
         if header.startswith("Bearer "):
             presented = header[len("Bearer "):].strip()
             login = read_token(config.session_secret, presented, now)
+            session = login is not None
             if login is None:
                 login = read_service_token(config, presented)
+        if session:
+            # A login token is a Grafana user's: it serves only while
+            # Grafana still admits the user (see McpState.admission).
+            try:
+                refusal = self.state.admission(login, now)
+            except AuthError as error:
+                logger.error("the Grafana access of %s could not be checked: %s", login, error)
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE,
+                                {"error": f"your Grafana access could not be checked: {error}"})
+                return
+            if refusal:
+                logger.warning("an MCP call of %s was refused: %s", login, refusal)
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": refusal})
+                return
         if login is None:
             logger.warning("an MCP call without a valid token was refused")
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "log in first"},
@@ -1759,6 +2427,8 @@ class McpHandler(BaseHTTPRequestHandler):
             return
         try:
             status, answer = handle_rpc(config, payload, now)
+            if payload.get("method") == "tools/call":
+                log_tool_call(login, payload, answer)
         except JsonRpcError as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": payload.get("id"),
                                                      "error": {"code": error.code,

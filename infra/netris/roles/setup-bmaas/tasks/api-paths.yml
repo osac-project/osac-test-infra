@@ -1,0 +1,30 @@
+---
+# osac#2907 renamed the bare-metal REST paths to bare_metal_*; main still
+# serves the old baremetal_* spelling, release-0.5 serves only that one.
+# Ask the deployed fulfillment-service which one it answers.
+# Needs _fulfillment_api and _sa_token; sets _bm_api.
+- name: Detect the bare-metal REST path spelling
+  no_log: true
+  ansible.builtin.uri:
+    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_templates"
+    headers:
+      Authorization: "Bearer {{ _sa_token.stdout }}"
+    validate_certs: false
+    status_code: [200, 404]
+  register: _bm_path_probe
+  until: _bm_path_probe.status | default(-1) in [200, 404]
+  retries: 10
+  delay: 15
+  failed_when: false
+
+- name: Set the bare-metal API base
+  ansible.builtin.set_fact:
+    _bm_api: >-
+      {{ _fulfillment_api }}/api/private/v1/{{
+         'baremetal' if (_bm_path_probe.status | default(-1)) == 404 else 'bare_metal' }}
+
+- name: Report the bare-metal REST path spelling
+  ansible.builtin.debug:
+    msg: >-
+      Bare-metal REST paths: /api/private/v1/{{ _bm_api | basename }}_*
+      (probe returned HTTP {{ _bm_path_probe.status | default('none') }})

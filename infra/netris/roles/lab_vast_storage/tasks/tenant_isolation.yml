@@ -3,74 +3,70 @@
 # through the SoftGate, and the host forwards that traffic onto br-vast with the
 # tenant's private source address. FR5-02 asserts the opposite (no NATGateway,
 # no storage path), and a storage server should never see a tenant address:
-# only the tenants' SNAT slice may cross into the data bridge. The firewall
-# rules are direct rather than zone-based because br-public and br-vast share
-# the trusted zone with the cluster's CNI bridges.
-- name: Read the firewalld state
-  ansible.builtin.command: systemctl is-active firewalld
-  register: _lab_vast_fw_active
-  changed_when: false
-  failed_when: false
-
-- name: Require an active firewall for the data-bridge isolation
-  ansible.builtin.assert:
-    that:
-      - _lab_vast_fw_active.stdout | trim == 'active'
-    fail_msg: >-
-      firewalld is not active on the lab host, so the data-bridge isolation
-      rules cannot be installed and un-NATed tenant traffic could reach the
-      appliance (FR5-02). Start firewalld (systemctl enable --now firewalld)
-      and rerun make deploy-storage.
-
+# only the tenants' SNAT slice may cross into the data bridge. The rules are not
+# zone-based because br-public and br-vast share the trusted zone with the
+# cluster's CNI bridges.
+#
+# They are plain iptables, like deploy-infra's lab masquerade, and never
+# firewalld direct rules: on an nftables-backend firewalld the first runtime
+# direct rule flushes every built-in iptables table (fw_direct.add_rule ->
+# flush_direct_backends). That erased deploy-infra's MASQUERADE for the lab's
+# public ranges, so the ISP server, and the whole fabric behind it, lost the
+# internet; the SNO's DNS timed out and prepare-suite failed (OSAC-8073).
+# Without direct rules firewalld leaves the iptables tables alone, reloads
+# included.
 - name: Restrict the data bridge to the tenant SNAT slice and the OCP node
-  when: _lab_vast_fw_active.stdout | trim == 'active'
   ansible.builtin.shell: |
     set -e
+    # Retire the direct rules of an earlier deploy: while any exist, a firewalld
+    # reload flushes the iptables tables. Removing one does not flush.
+    if systemctl is-active --quiet firewalld; then
+      for scope in "" --permanent; do
+        firewall-cmd $scope --direct --get-all-rules \
+          | awk '$1=="ipv4" && $4 ~ /^[0-9]+$/ {print $1, $2, $3, $4, substr($0, index($0,$5))}' \
+          | grep -E -- "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} |-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} " \
+          | while read -r family table chain priority rule; do
+              firewall-cmd $scope --direct --remove-rule "$family" "$table" "$chain" "$priority" $rule >/dev/null
+            done
+      done
+    fi
     # Tenant workloads arrive through the fabric's NATGateway, so their source is
     # in the SNAT slice. A VM disk is mounted by the virt-launcher pod on the SNO
     # node, which has no NATGateway: its traffic reaches the host with the OCP
     # VPC's SNAT/DNAT identity (ocp_snat_ip/ocp_dnat_ip). Allow exactly those two
     # addresses so the node can mount the VAST export without opening the bridge
-    # to un-NATed tenant addresses (FR5-02).
-    accepts=(
-      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ lab_vast_nat_slice_cidr }} -j ACCEPT"
-      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ ocp_snat_ip }}/32 -j ACCEPT"
-      "-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -s {{ ocp_dnat_ip }}/32 -j ACCEPT"
-    )
-    drop="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -j DROP"
+    # to un-NATed tenant addresses (FR5-02). The chain is refilled whole, so the
+    # DROP always comes after the accepts.
+    chain={{ lab_vast_isolation_chain }}
+    iptables -N "$chain" 2>/dev/null || iptables -F "$chain"
+    iptables -A "$chain" -s {{ lab_vast_nat_slice_cidr }} -j ACCEPT
+    iptables -A "$chain" -s {{ ocp_snat_ip }}/32 -j ACCEPT
+    iptables -A "$chain" -s {{ ocp_dnat_ip }}/32 -j ACCEPT
+    iptables -A "$chain" -j DROP
+    jump="-i {{ lab_vast_public_bridge }} -o {{ lab_vast_bridge }} -j $chain"
+    iptables -C FORWARD $jump 2>/dev/null || iptables -A FORWARD $jump
     # The appliance's own traffic leaves br-vast for the fabric (NFR-2 probes an
     # exposed workload): the fabric only knows the host's address, so SNAT it.
     masq="-s {{ lab_vast_data_subnet_start }}/{{ lab_vast_data_prefix }} -o {{ lab_vast_public_bridge }} -j MASQUERADE"
-    for mode in runtime permanent; do
-      [ "$mode" = permanent ] && extra=--permanent || extra=
-      current=$(firewall-cmd $extra --direct --get-all-rules)
-      for accept in "${accepts[@]}"; do
-        echo "$current" | grep -qF -- "$accept" \
-          || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 0 $accept >/dev/null
-      done
-      echo "$current" | grep -qF -- "$drop" \
-        || firewall-cmd $extra --direct --add-rule ipv4 filter FORWARD 1 $drop >/dev/null
-      echo "$current" | grep -qF -- "$masq" \
-        || firewall-cmd $extra --direct --add-rule ipv4 nat POSTROUTING 0 $masq >/dev/null
-    done
-    for accept in "${accepts[@]}"; do
-      firewall-cmd --direct --get-all-rules | grep -F -- "$accept" >/dev/null
-    done
-    firewall-cmd --direct --get-all-rules | grep -F -- "$drop" >/dev/null
-    firewall-cmd --direct --get-all-rules | grep -F -- "$masq" >/dev/null
+    iptables -t nat -C POSTROUTING $masq 2>/dev/null || iptables -t nat -A POSTROUTING $masq
   args:
     executable: /bin/bash
   changed_when: false
 
-- name: Require the data-bridge isolation rules
-  when: _lab_vast_fw_active.stdout | trim == 'active'
-  ansible.builtin.command:
-    argv: [firewall-cmd, --direct, --get-all-rules]
+- name: Read the data-bridge isolation rules
+  ansible.builtin.shell: iptables -S; iptables -t nat -S POSTROUTING
   register: _lab_vast_fw_rules
   changed_when: false
-  failed_when: >-
-    _lab_vast_fw_rules.stdout | trim | length == 0
-    or ('-o ' ~ lab_vast_bridge ~ ' -j DROP' not in _lab_vast_fw_rules.stdout)
-    or ('-s ' ~ lab_vast_nat_slice_cidr not in _lab_vast_fw_rules.stdout)
-    or ('-s ' ~ ocp_snat_ip ~ '/32' not in _lab_vast_fw_rules.stdout)
-    or ('-s ' ~ ocp_dnat_ip ~ '/32' not in _lab_vast_fw_rules.stdout)
+
+- name: Require the data-bridge isolation rules
+  ansible.builtin.assert:
+    that:
+      - ('-A FORWARD -i ' ~ lab_vast_public_bridge ~ ' -o ' ~ lab_vast_bridge ~ ' -j ' ~ lab_vast_isolation_chain) in _lab_vast_fw_rules.stdout
+      - ('-A ' ~ lab_vast_isolation_chain ~ ' -s ' ~ lab_vast_nat_slice_cidr ~ ' -j ACCEPT') in _lab_vast_fw_rules.stdout
+      - ('-A ' ~ lab_vast_isolation_chain ~ ' -s ' ~ ocp_snat_ip ~ '/32 -j ACCEPT') in _lab_vast_fw_rules.stdout
+      - ('-A ' ~ lab_vast_isolation_chain ~ ' -s ' ~ ocp_dnat_ip ~ '/32 -j ACCEPT') in _lab_vast_fw_rules.stdout
+      - ('-A ' ~ lab_vast_isolation_chain ~ ' -j DROP') in _lab_vast_fw_rules.stdout
+      - ('-o ' ~ lab_vast_public_bridge ~ ' -j MASQUERADE') in _lab_vast_fw_rules.stdout
+    fail_msg: >-
+      The data-bridge isolation rules are missing: the host would forward any
+      source from {{ lab_vast_public_bridge }} onto {{ lab_vast_bridge }} (FR5-02).

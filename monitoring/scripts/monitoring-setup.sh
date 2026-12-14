@@ -765,11 +765,6 @@ if [[ "${MODE}" == "update-central" ]]; then
     fi
     cp "${MONITORING_REPO_DIR}/config/grafana/datasources.yml" "${MONITORING_HOME}/config/grafana/datasources.yml"
     cp "${MONITORING_REPO_DIR}/config/grafana/dashboards.yml"  "${MONITORING_HOME}/config/grafana/dashboards.yml"
-    # The git-versioned incident records the exporter container bind-mounts;
-    # the restart below is what makes the container see a new revision.
-    mkdir -p "${MONITORING_HOME}/config/ci-observe"
-    cp "${MONITORING_REPO_DIR}/config/ci-observe/incidents.yml" \
-       "${MONITORING_HOME}/config/ci-observe/incidents.yml"
     deploy_tempo210_config
     deploy_caddyfile
     deploy_dashboards
@@ -806,13 +801,13 @@ if [[ "${MODE}" == "update-central" ]]; then
     # and the span rollup the ci-observe-spans timer runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
        "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+    # The root-cause fingerprint core the trends and logs passes import.
+    cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
+       "${MONITORING_HOME}/scripts/rc_fingerprint.py"
     cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
        "${MONITORING_HOME}/scripts/github_credentials.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
        "${MONITORING_HOME}/scripts/ci_observe_insights.py"
-    # The incident records and their rules; ci_observe_insights imports it.
-    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_incidents.py" \
-       "${MONITORING_HOME}/scripts/ci_observe_incidents.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_spans.py" \
        "${MONITORING_HOME}/scripts/ci_observe_spans.py"
     chmod +x "${MONITORING_HOME}/scripts/ci_observe_spans.py"
@@ -821,6 +816,13 @@ if [[ "${MODE}" == "update-central" ]]; then
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
        "${MONITORING_HOME}/scripts/ci_observe_logs.py"
     chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
+    # The alert episode recorder the ci-observe-alerts timer runs: every
+    # firing of the monitoring stack's Prometheus alerts, one row per
+    # episode in trends.db's alerts_history, so a window can be answered
+    # that live Prometheus (which only holds what fires now) cannot.
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+    chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
     # The daily check of the pages against GitHub (ci-observe-audit.timer).
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_audit.py" \
        "${MONITORING_HOME}/scripts/ci_observe_audit.py"
@@ -864,6 +866,10 @@ if [[ "${MODE}" == "update-central" ]]; then
        "${SYSTEMD_USER_DIR}/ci-observe-prs.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-prs.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.timer"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.service" \
        "${SYSTEMD_USER_DIR}/ci-observe-spans.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.timer" \
@@ -872,6 +878,10 @@ if [[ "${MODE}" == "update-central" ]]; then
        "${SYSTEMD_USER_DIR}/ci-observe-audit.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
     # Refresh the tunnel template too (OSAC-2206 added a second -L forward
     # to it) -- this was previously never refreshed by --update-central at
     # all, so a template change would silently never reach production
@@ -913,8 +923,10 @@ if [[ "${MODE}" == "update-central" ]]; then
     systemctl --user enable --now ci-observe-trends.timer
     systemctl --user enable --now ci-observe-logs.timer
     systemctl --user enable --now ci-observe-prs.timer
+    systemctl --user enable --now ci-observe-prs-catchup.timer
     systemctl --user enable --now ci-observe-spans.timer
     systemctl --user enable --now ci-observe-audit.timer
+    systemctl --user enable --now ci-observe-alerts.timer
     # Queue the rollup once now so this deploy starts a trends.db migration
     # and the read of any run not read yet, instead of waiting for the next
     # hourly timer. --no-block returns as soon as the unit is queued; a first
@@ -999,12 +1011,6 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/config/alertmanager.yml" "${MONITORING_HOME}/config/alertmanager.yml"
     cp "${MONITORING_REPO_DIR}/config/grafana/datasources.yml" "${MONITORING_HOME}/config/grafana/datasources.yml"
     cp "${MONITORING_REPO_DIR}/config/grafana/dashboards.yml"  "${MONITORING_HOME}/config/grafana/dashboards.yml"
-    # The git-versioned incident records the exporter container bind-mounts
-    # (workflow-exporter.container). podman refuses a missing mount source,
-    # so an update that skips this would stop the container on restart.
-    mkdir -p "${MONITORING_HOME}/config/ci-observe"
-    cp "${MONITORING_REPO_DIR}/config/ci-observe/incidents.yml" \
-       "${MONITORING_HOME}/config/ci-observe/incidents.yml"
     deploy_tempo210_config
     deploy_caddyfile
 
@@ -1079,6 +1085,13 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_logs.py" \
    "${MONITORING_HOME}/scripts/ci_observe_logs.py"
 chmod +x "${MONITORING_HOME}/scripts/ci_observe_logs.py"
 info "Installed ci_observe_logs.py"
+# The alert episode recorder (ci-observe-alerts.timer). workflow-exporter.container
+# bind-mounts it too, and the ci-observe-alerts timer runs it inside that
+# container: podman exec refuses a missing mount source the same way.
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+chmod +x "${MONITORING_HOME}/scripts/ci_observe_alerts.py"
+info "Installed ci_observe_alerts.py"
 # The ci-observe MCP server module (ci-observe-mcp.container mounts it).
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_mcp.py" \
    "${MONITORING_HOME}/scripts/ci_observe_mcp.py"
@@ -1099,14 +1112,13 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
    "${MONITORING_HOME}/scripts/ci_observe_history.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
    "${MONITORING_HOME}/scripts/ci_observe_phases.py"
+# The root-cause fingerprint core the trends and logs passes import.
+cp "${MONITORING_REPO_DIR}/scripts/rc_fingerprint.py" \
+   "${MONITORING_HOME}/scripts/rc_fingerprint.py"
 cp "${MONITORING_REPO_DIR}/scripts/github_credentials.py" \
    "${MONITORING_HOME}/scripts/github_credentials.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_insights.py" \
    "${MONITORING_HOME}/scripts/ci_observe_insights.py"
-# The incident records and their rules; ci_observe_insights imports it, and
-# the exporter quadlet bind-mounts it.
-cp "${MONITORING_REPO_DIR}/scripts/ci_observe_incidents.py" \
-   "${MONITORING_HOME}/scripts/ci_observe_incidents.py"
 info "Installed workflow-exporter and its ci-observe modules"
 
 ###############################################################################
@@ -1167,6 +1179,11 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-prs.timer"
     info "Installed ci-observe-prs.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-prs-catchup.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-prs-catchup.timer"
+    info "Installed ci-observe-prs-catchup.service + .timer"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.service" \
        "${SYSTEMD_USER_DIR}/ci-observe-spans.service"
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-spans.timer" \
@@ -1177,6 +1194,11 @@ if [[ "${MODE}" == "central" ]]; then
     cp "${MONITORING_REPO_DIR}/systemd/ci-observe-audit.timer" \
        "${SYSTEMD_USER_DIR}/ci-observe-audit.timer"
     info "Installed ci-observe-audit.service + .timer"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.service"
+    cp "${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer" \
+       "${SYSTEMD_USER_DIR}/ci-observe-alerts.timer"
+    info "Installed ci-observe-alerts.service + .timer"
 
     # Install the SSH tunnel template unit
     cp "${MONITORING_REPO_DIR}/systemd/monitoring-tunnel@.service" \
@@ -1190,8 +1212,10 @@ if [[ "${MODE}" == "central" ]]; then
     systemctl --user enable ci-observe-trends.timer
     systemctl --user enable ci-observe-logs.timer
     systemctl --user enable ci-observe-prs.timer
+    systemctl --user enable ci-observe-prs-catchup.timer
     systemctl --user enable ci-observe-spans.timer
     systemctl --user enable ci-observe-audit.timer
+    systemctl --user enable ci-observe-alerts.timer
 fi
 
 ###############################################################################
@@ -1220,8 +1244,10 @@ CENTRAL_SERVICES=(
     "ci-observe-trends.timer"
     "ci-observe-logs.timer"
     "ci-observe-prs.timer"
+    "ci-observe-prs-catchup.timer"
     "ci-observe-spans.timer"
     "ci-observe-audit.timer"
+    "ci-observe-alerts.timer"
 )
 
 for svc in "${COMMON_SERVICES[@]}"; do

@@ -1,18 +1,21 @@
 # Systemd user timer for the ci-observe pull-request backfill.
 # Installed by monitoring-setup.sh to ~/.config/systemd/user/ci-observe-prs.timer
 #
-# Runs hourly, five minutes past the hour, so a pull request merged now is on
-# the Pull requests page within the hour instead of the next day. The random
-# delay spreads the GitHub calls of several machines. Persistent=true means a
-# missed run starts when the machine comes back; the two-hour overlap of each
-# incremental pass means a late run still sees what it missed.
+# Runs every ten minutes, five minutes past each block, so a pull request
+# merged now is on the Pull requests page within minutes. An incremental
+# pass that finds nothing new costs one listing page per repository, so the
+# short cadence is cheap; the once-a-day full pass is unchanged. A short
+# random delay keeps the slots off the same second as the other ci-observe
+# timers. Persistent=true means a missed run starts when the machine comes
+# back; the two-hour overlap of each incremental pass means a late run
+# still sees what it missed.
 
 [Unit]
-Description=Run the ci-observe pull-request backfill hourly
+Description=Run the ci-observe pull-request backfill every ten minutes
 
 [Timer]
-OnCalendar=*-*-* *:05:00
-RandomizedDelaySec=300
+OnCalendar=*-*-* *:5/10:00
+RandomizedDelaySec=60
 Persistent=true
 
 [Install]

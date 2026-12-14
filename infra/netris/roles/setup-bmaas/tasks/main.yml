@@ -695,6 +695,9 @@
   retries: 10
   delay: 15
 
+- name: Detect the bare-metal REST path spelling
+  ansible.builtin.include_tasks: api-paths.yml
+
 - name: Ensure osac CLI config directory exists
   ansible.builtin.file:
     path: /root/.config/osac
@@ -716,7 +719,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_templates/{{ bmaas_bmi_template }}"
+    url: "{{ _bm_api }}_instance_templates/{{ bmaas_bmi_template }}"
     method: GET
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -736,7 +739,7 @@
   ansible.builtin.fail:
     msg: >-
       BMI template {{ bmaas_bmi_template }} was not published: GET
-      /api/private/v1/baremetal_instance_templates/{{ bmaas_bmi_template }}
+      /api/private/v1/{{ _bm_api | basename }}_instance_templates/{{ bmaas_bmi_template }}
       on the fulfillment API (host left out of the log) last returned HTTP {{ _bmi_template.status | default('none') }} after 40 attempts.
       Read the osac-publish-templates AAP job output (aap-jobs in the artifacts):
       "BMaaS service not available (HTTP 404)" there means the execution
@@ -746,7 +749,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
+    url: "{{ _bm_api }}_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"
@@ -776,7 +779,7 @@
   no_log: true
   when: bmaas_create_catalog_items | default(true) | bool
   ansible.builtin.uri:
-    url: "{{ _fulfillment_api }}/api/private/v1/bare_metal_instance_catalog_items"
+    url: "{{ _bm_api }}_instance_catalog_items"
     method: POST
     headers:
       Authorization: "Bearer {{ _sa_token.stdout }}"

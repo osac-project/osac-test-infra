@@ -19,96 +19,20 @@
   register: _lab_vast_golden
   when: lab_vast_use_golden | bool
 
-# A published golden lets a host that has never built one (or a CI runner)
-# skip the one-time artifact: pull it when it is absent locally.
-- name: Pull the published VAST golden image
+- name: Fail when the golden is configured but was never pulled
+  # setup-infra pulls it (see pull-golden.yml); reaching this point without the
+  # file means the deploy was started directly, and a silent fallback would be a
+  # 2.5 h appliance install instead of the clone this run asked for.
   when:
     - lab_vast_use_golden | bool
-    - not (_lab_vast_golden.stat.exists | default(false))
     - lab_vast_golden_ref | length > 0
-  block:
-    - name: Check for oras
-      ansible.builtin.command: oras version
-      register: _lab_vast_oras
-      changed_when: false
-      failed_when: false
-
-    - name: Require oras to pull the published golden
-      ansible.builtin.assert:
-        that:
-          - _lab_vast_oras.rc == 0
-        fail_msg: >-
-          lab_vast_golden_ref is set but oras is not installed. Install it
-          (https://oras.land) or place {{ lab_vast_golden_image }} locally.
-
-    - name: Initialize the pull registry config
-      ansible.builtin.set_fact:
-        _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config }}"
-
-    # The published golden is a private artifact. A CI runner has no docker
-    # login, but the CI secrets stage quay credentials into the backend config,
-    # so build oras' registry config from them instead of requiring a login.
-    - name: Build a registry config from the backend quay credentials
-      when:
-        - lab_vast_golden_registry_config | length == 0
-        - quay_username | default('') | length > 0
-        - quay_password | default('') | length > 0
-      block:
-        - name: Create the registry config directory
-          ansible.builtin.file:
-            path: "{{ lab_vast_golden_registry_config_path | dirname }}"
-            state: directory
-            mode: "0700"
-
-        - name: Write the registry config
-          ansible.builtin.copy:
-            dest: "{{ lab_vast_golden_registry_config_path }}"
-            mode: "0600"
-            content: >-
-              {{ {'auths': {'quay.io': {'auth': ((quay_username ~ ':' ~ quay_password) | b64encode)}}} | to_json }}
-          no_log: true
-
-        - name: Use the written registry config for the pull
-          ansible.builtin.set_fact:
-            _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config_path }}"
-
-    - name: Warn when the golden registry has no credentials
-      when: _lab_vast_pull_registry_config | length == 0
-      ansible.builtin.debug:
-        msg: >-
-          No registry credentials for {{ lab_vast_golden_ref }}: the pull runs
-          anonymously. Set quay_username/quay_password in the backend config (or
-          lab_vast_golden_registry_config) when the artifact is private.
-
-    # A 150+ GiB pull over the internet can end with a transient EOF. Start each
-    # attempt from a clean destination, so a retry is not poisoned by the
-    # truncated qcow2 the previous attempt left behind.
-    - name: Pull the published golden image
-      ansible.builtin.shell: |
-        set -o pipefail
-        rm -f {{ lab_vast_golden_image | quote }}
-        exec oras pull \
-          {{ ('--registry-config ' ~ (_lab_vast_pull_registry_config | quote)) if _lab_vast_pull_registry_config | length > 0 else '' }} \
-          {{ lab_vast_golden_ref | quote }} -o {{ lab_vast_image_dir | quote }}
-      register: _lab_vast_golden_pull
-      changed_when: true
-      until: _lab_vast_golden_pull.rc == 0
-      retries: 3
-      delay: 30
-
-    # Registered under its own name: a skipped task still registers a value, and
-    # re-registering over `_lab_vast_golden` here made a deploy with an existing
-    # golden look like a missing one (full install instead of a clone).
-    - name: Re-stat the pulled golden image
-      ansible.builtin.stat:
-        path: "{{ lab_vast_golden_image }}"
-        get_checksum: false
-      register: _lab_vast_golden_pull_stat
-
-- name: Use the pulled golden image as the local one
-  when: _lab_vast_golden_pull_stat.stat is defined
-  ansible.builtin.set_fact:
-    _lab_vast_golden: "{{ _lab_vast_golden_pull_stat }}"
+    - not (_lab_vast_golden.stat.exists | default(false))
+  ansible.builtin.fail:
+    msg: >-
+      {{ lab_vast_golden_image }} is missing but lab_vast_golden_ref is set
+      ({{ lab_vast_golden_ref }}). The published golden is pulled during
+      setup-infra: run `make setup-infra INFRA=netris ...`, or place the file
+      yourself.
 
 - name: Decide whether this deploy clones the golden image
   ansible.builtin.set_fact:

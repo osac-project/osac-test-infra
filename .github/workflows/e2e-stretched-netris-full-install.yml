@@ -602,7 +602,7 @@ jobs:
       instance-id: ${{ needs.provision.outputs.instance-id }}
       runner-id: ${{ needs.provision.outputs.runner-id }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
-      aws-region: ${{ inputs.aws-region }}
+      aws-region: ${{ needs.provision.outputs.region || inputs.aws-region }}
       test-infra-repository: ${{ inputs.test-infra-repository }}
       test-infra-ref: ${{ inputs.test-infra-ref }}
       test-infra-sha: ${{ inputs.test-infra-sha }}

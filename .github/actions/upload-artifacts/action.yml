@@ -19,6 +19,10 @@ inputs:
       file that does not exist is skipped.
     required: false
     default: ""
+  require-known-secret-files:
+    description: "Fail closed when a listed known-secret file is missing or empty"
+    required: false
+    default: "false"
   known-secret-env:
     description: >-
       Newline-separated names of environment variables whose values are
@@ -279,22 +283,34 @@ runs:
       env:
         ARTIFACT_DIR: ${{ runner.temp }}/osac-artifacts
         KNOWN_SECRET_FILES: ${{ inputs.known-secret-files }}
+        REQUIRE_KNOWN_SECRET_FILES: ${{ inputs.require-known-secret-files }}
         KNOWN_SECRET_ENV: ${{ inputs.known-secret-env }}
         K8S_SECRETS_FILE: ${{ inputs.k8s-secrets-file }}
         FAIL_ON_CENSOR: ${{ inputs.fail-on-censor }}
         MAX_FILE_MBYTES: ${{ inputs.max-file-mbytes }}
       run: |
+        # The inventory is sensitive even if the gate rejects another input.
+        inventory_file="${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}"
+        trap 'rm -f -- "${inventory_file}" "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"' EXIT
         if [[ ! -d "${ARTIFACT_DIR}" ]]; then
           exit 0
         fi
         args=()
         while IFS= read -r secret_file; do
-          [[ -n "${secret_file}" ]] && args+=(--secret-file "${secret_file}")
+          if [[ -n "${secret_file}" ]]; then
+            if [[ "${REQUIRE_KNOWN_SECRET_FILES}" == true &&
+                  ( ! -f "${secret_file}" || ! -s "${secret_file}" || -L "${secret_file}" ) ]]; then
+              echo "::error::Required known-secret file is unavailable; refusing to publish artifacts"
+              rm -rf "${ARTIFACT_DIR}"
+              exit 1
+            fi
+            args+=(--secret-file "${secret_file}")
+          fi
         done <<<"${KNOWN_SECRET_FILES:-${RUNNER_TEMP}/pull-secret.json}"
         while IFS= read -r variable; do
           [[ -n "${variable}" ]] && args+=(--env "${variable}")
         done <<<"${KNOWN_SECRET_ENV}"
-        args+=(--k8s-secrets "${K8S_SECRETS_FILE:-${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json}")
+        args+=(--k8s-secrets "${inventory_file}")
         if [[ "${FAIL_ON_CENSOR}" == "true" ]]; then
           args+=(--fail-on-find)
         fi
@@ -309,7 +325,6 @@ runs:
           "${ARTIFACT_DIR}" --max-file-mbytes "${MAX_FILE_MBYTES}" "${args[@]}" || status=$?
         # The snapshot of the cluster's Secrets has done its job; do not leave it
         # on a runner that outlives this job.
-        rm -f "${RUNNER_TEMP}/osac-secret-inventory/k8s-secrets.json"
         if [[ ${status} -eq 1 ]]; then
           echo "::error::Release gate censored secrets that the collection should not have written"
           exit 1

@@ -782,12 +782,16 @@ class ArtifactFetcher:
 def open_trends_db(path):
     """Open (creating if needed) the rollup DB. Separate file from the
     exporter's, so a slow rollup write can never block the exporter's
-    poller or corrupt its history."""
+    poller or corrupt its history. WAL, set by the writer once: the
+    insight readers open the file read-only while the rollup commits, and
+    without WAL every commit blocks them on the journal instead of
+    milliseconds."""
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_rollup)")}
     for column in ADDED_ROLLUP_COLUMNS:

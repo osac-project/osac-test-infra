@@ -262,4 +262,4 @@ jobs:
       instance-id: ${{ needs.provision.outputs.instance-id }}
       runner-id: ${{ needs.provision.outputs.runner-id }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
-      aws-region: ${{ inputs.aws-region || 'us-east-1' }}
+      aws-region: ${{ needs.provision.outputs.region || inputs.aws-region || 'us-east-1' }}

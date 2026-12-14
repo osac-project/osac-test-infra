@@ -1,0 +1,127 @@
+---
+# Pull the published VAST golden image onto a host that does not have one.
+#
+# This is a one-time host precondition, so setup-infra runs it (gated on storage
+# being enabled, see playbooks/deploy-setup.yml); deploy-storage only asserts
+# that the file is there. Kept as its own task file so it can be run alone:
+#
+#   ansible-playbook playbooks/deploy-setup.yml --tags vast_golden \
+#     -e netris_storage_endpoint_enabled=true -e lab_vast_golden_ref=<ref>
+
+- name: Stat the VAST golden image
+  ansible.builtin.stat:
+    path: "{{ lab_vast_golden_image }}"
+    get_checksum: false
+  register: _lab_vast_golden
+  when: lab_vast_use_golden | bool
+
+# A published golden lets a host that has never built one (or a CI runner)
+# skip the one-time artifact: pull it when it is absent locally.
+- name: Pull the published VAST golden image
+  when:
+    - lab_vast_use_golden | bool
+    - not (_lab_vast_golden.stat.exists | default(false))
+    - lab_vast_golden_ref | length > 0
+  block:
+    - name: Check the pull tooling
+      ansible.builtin.command: >-
+        python3 -c 'import shutil,sys; sys.exit(0 if shutil.which("curl") else 1)'
+      register: _lab_vast_oras
+      changed_when: false
+      failed_when: false
+
+    - name: Require the pull tooling
+      ansible.builtin.assert:
+        that:
+          - _lab_vast_oras.rc == 0
+        fail_msg: >-
+          lab_vast_golden_ref is set but curl is not installed. Install it, or
+          place {{ lab_vast_golden_image }} locally.
+
+    - name: Initialize the pull registry config
+      ansible.builtin.set_fact:
+        _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config }}"
+
+    # The published golden is a private artifact. A CI runner has no docker
+    # login, but the CI secrets stage quay credentials into the backend config,
+    # so build oras' registry config from them instead of requiring a login.
+    - name: Build a registry config from the backend quay credentials
+      when:
+        - lab_vast_golden_registry_config | length == 0
+        - quay_username | default('') | length > 0
+        - quay_password | default('') | length > 0
+      block:
+        - name: Create the registry config directory
+          ansible.builtin.file:
+            path: "{{ lab_vast_golden_registry_config_path | dirname }}"
+            state: directory
+            mode: "0700"
+
+        - name: Write the registry config
+          ansible.builtin.copy:
+            dest: "{{ lab_vast_golden_registry_config_path }}"
+            mode: "0600"
+            content: >-
+              {{ {'auths': {'quay.io': {'auth': ((quay_username ~ ':' ~ quay_password) | b64encode)}}} | to_json }}
+          no_log: true
+
+        - name: Use the written registry config for the pull
+          ansible.builtin.set_fact:
+            _lab_vast_pull_registry_config: "{{ lab_vast_golden_registry_config_path }}"
+
+    - name: Warn when the golden registry has no credentials
+      when: _lab_vast_pull_registry_config | length == 0
+      ansible.builtin.debug:
+        msg: >-
+          No registry credentials for {{ lab_vast_golden_ref }}: the pull runs
+          anonymously. Set quay_username/quay_password in the backend config (or
+          lab_vast_golden_registry_config) when the artifact is private.
+
+    # quay serves a blob through a redirect to its CDN with a pre-signed URL that
+    # lives 600 s (X-Amz-Expires=600). The 108 GiB golden cannot cross that in one
+    # request -- measured: it stops at 601 s with "unexpected EOF" -- and
+    # `oras pull` restarts from byte zero on every retry, so it never finishes.
+    # The script fetches the layer in 2 GiB ranges, each with a fresh redirect,
+    # and verifies the layer's sha256 (see scripts/pull-vast-artifact.sh).
+    - name: Pull the published golden image
+      ansible.builtin.shell: |
+        set -o pipefail
+        exec {{ (role_path ~ '/../../scripts/pull-vast-artifact.sh') | quote }} \
+          --ref {{ lab_vast_golden_ref | quote }} \
+          --dest-dir {{ lab_vast_image_dir | quote }} \
+          --media-type application/vnd.osac.vast-golden.qcow2.part.zstd \
+          --media-type application/vnd.osac.vast-golden.qcow2.part \
+          --media-type application/vnd.osac.vast-golden.qcow2 \
+          --media-type application/vnd.osac.vast-golden.meta \
+          {{ ('--registry-config ' ~ (_lab_vast_pull_registry_config | quote)) if _lab_vast_pull_registry_config | length > 0 else '' }}
+      register: _lab_vast_golden_pull
+      changed_when: true
+      # Not failed here: the message below explains *why* it failed, which a bare
+      # "non-zero return code" does not (an authorization error is the common one).
+      failed_when: false
+      until: _lab_vast_golden_pull.rc == 0
+      retries: 2
+      delay: 30
+
+    - name: Stop with an actionable message when the golden cannot be pulled
+      when: _lab_vast_golden_pull.rc != 0
+      ansible.builtin.fail:
+        msg: >-
+          could not pull {{ lab_vast_golden_ref }}
+          (rc {{ _lab_vast_golden_pull.rc }}):
+          {{ (_lab_vast_golden_pull.stderr | default('') | trim) or 'no error output' }}.
+          {% if 'unauthorized' in ((_lab_vast_golden_pull.stderr | default('')) | lower) %}
+          The registry refused the credentials. The published golden is a private
+          artifact: grant the Quay account the deploy staged (quay_username) read
+          on that repository, or set lab_vast_golden_registry_config to a config
+          that can read it.
+          {% endif %}
+
+    # Registered under its own name: a skipped task still registers a value, and
+    # re-registering over `_lab_vast_golden` here made a deploy with an existing
+    # golden look like a missing one (full install instead of a clone).
+    - name: Re-stat the pulled golden image
+      ansible.builtin.stat:
+        path: "{{ lab_vast_golden_image }}"
+        get_checksum: false
+      register: _lab_vast_golden_pull_stat

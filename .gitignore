@@ -31,3 +31,9 @@ infra/netris/.evpn-values.yaml
 .artifacts/
 .superpowers/
 .idea/
+
+# Default output of scripts/resource-snapshot.sh when no directory is given.
+resource-snapshot-*/
+
+# Scratch credential/registry files from local pull tests
+creds*.json

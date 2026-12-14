@@ -1,15 +1,18 @@
 ---
-# Nightly + on-demand run of the VAST variant of the VMaaS Netris suite.
+# Twice-daily + on-demand run of the VAST variant of the Netris lab.
+#
+# The suite id, the check line and the run name are `netris-vast`; the file keeps
+# its old name for now. A workflow_dispatch target is resolved on the default
+# branch, so a file that only exists on a branch cannot be started by hand --
+# rename it in a follow-up once this one has landed.
 #
 # It is deliberately not triggered by pull requests: the suite is manual-only in
-# .github/e2e-policy.yml until it has a green run, so `vmaas-netris-vast` is
-# requested with `/test vmaas-netris-vast` or its checkbox, and this caller adds
+# .github/e2e-policy.yml until it has a green run, so `netris-vast` is
+# requested with `/test netris-vast` or its checkbox, and this caller adds
 # a periodic run so regressions show up without anyone asking. Scheduled runs
 # pull the published golden image instead of building one.
-name: E2E VMaaS Netris VAST Full Install
-run-name: >-
-  ${{ inputs.pr-number != '' && format('E2E Netris VAST Full Install / PR #{0} @ {1}', inputs.pr-number, inputs.pr-sha) ||
-      'E2E Netris VAST Full Install (periodic)' }}
+name: E2E Netris VAST Full Install
+run-name: "E2E Netris VAST Full Install${{ (inputs.pr-number || github.event.pull_request.number) != '' && format(' / PR #{0} @ {1}', inputs.pr-number || github.event.pull_request.number, inputs.pr-sha || github.event.pull_request.head.sha) || '' }}"
 
 permissions:
   contents: read
@@ -17,9 +20,10 @@ permissions:
 
 on:
   schedule:
-    # Once a night, offset from the plain vmaas-netris slots (which run ten
-    # times a day) so the two suites do not compete for metal boxes.
-    - cron: "12 6 * * *"
+    # Twice a day, offset from the plain vmaas-netris slots (which run ten
+    # times a day) and the bmaas-netris ones, so the suites do not compete for
+    # metal boxes: 54 min after the bmaas pair and 36 min before the plain one.
+    - cron: "12 6,18 * * *"
   workflow_dispatch:
     inputs:
       vast-golden-ref:
@@ -28,10 +32,13 @@ on:
         type: string
         default: ""
       instance-type:
-        description: "EC2 instance type"
+        description: >-
+          EC2 instance type. The storage variant configures ~275 GiB (fabric 80 +
+          OCP SNO 64 + appliance 128), so it needs m5n.metal (384 GiB), not the
+          192 GiB c5n.metal the plain suites use. The workflow refuses c5n.metal.
         required: false
         type: string
-        default: "c5n.metal"
+        default: "m5n.metal"
       aws-region:
         description: "AWS region to launch into"
         required: false
@@ -47,6 +54,15 @@ on:
         required: false
         type: string
         default: ""
+      run-tests:
+        description: >-
+          Run the pytest suites after the deployment. false deploys the endpoint
+          and runs verify-storage only, which needs no osac branch: use it to
+          prove the infrastructure (and to run against osac main) while the
+          storage tests still live on osac#2933.
+        required: false
+        type: boolean
+        default: false
       pr-number:
         description: "PR number to report against (optional)"
         required: false
@@ -59,13 +75,13 @@ on:
         default: ""
 
 concurrency:
-  # One VMaaS Netris run at a time across the plain and VAST suites: both hold
-  # a metal host for ~2h15m and their nightly slots can overlap. A run-id group
-  # cannot serialize separate runs, so the group is fixed and a queued run waits
-  # instead of cancelling the active one. Superseded PR runs are cancelled by
-  # the e2e relay, not here.
-  group: netris-vmaas-metal-hosts
-  cancel-in-progress: false
+  # Same shape as the plain caller: a pull request's runs supersede each other
+  # and a scheduled or manual run gets a group of its own, so no run has to wait
+  # in a shared queue and be cancelled while pending. The group is separate from
+  # the plain suite's: the two are different labs, and sharing a group dropped
+  # this suite behind the ten-a-day plain schedule.
+  group: netris-vast-${{ inputs.pr-number || github.run_id }}
+  cancel-in-progress: ${{ inputs.pr-number != '' }}
 
 jobs:
   e2e:
@@ -76,8 +92,13 @@ jobs:
     with:
       deploy-suite: vmaas
       storage-enabled: true
+      # A hand dispatch checks the infrastructure by default; the scheduled runs
+      # keep running the suites, which is their point.
+      run-tests: ${{ github.event_name == 'schedule' || inputs.run-tests }}
+      # Periodic failures page the on-call; a run asked for by hand does not.
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
       vast-golden-ref: ${{ inputs.vast-golden-ref || vars.VAST_GOLDEN_REF || 'quay.io/osac-project/osac-vast-golden:latest' }}
-      instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
+      instance-type: ${{ inputs.instance-type || 'm5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       osac-repo: ${{ inputs.osac-repo || '' }}
       osac-branch: ${{ inputs.osac-branch || '' }}

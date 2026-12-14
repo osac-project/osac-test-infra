@@ -8,22 +8,13 @@ a note in the document, never an error):
                                phases, per suite and per day
     /api/ci-observe/time       phases, steps, runner wait, per day
     /api/ci-observe/failures   causes, failing steps, failed runs, failing
-                               and flaky tests, error messages
+                               and flaky tests, error messages, root causes
     /api/ci-observe/tests      every test: runs, failures, flakiness,
                                duration, share of test time, trend
     /api/ci-observe/test       one test: every run, its trend, where its time
                                goes and what it waits for
     /api/ci-observe/waits      what the tests wait for in the product, by
                                resource kind and by wait, and shared fixtures
-    /api/ci-observe/incidents  the recorded incidents whose window overlaps
-                               the asked window, from the git-versioned
-                               incidents file; each record that claims to
-                               be ongoing is cross-checked with the run
-                               archive (a week without degradation in its
-                               suites says so), and the health and
-                               failures documents carry a one-line note for
-                               each incident their window overlaps that
-                               covers the suites and repositories they count
 
 Common parameters: days (7 by default, at most KEEP_DAYS), suite (all,
 vmaas, caas, bmaas, it-fulfillment, it-operator, it-bmf, it-caas), repo (all, osac, osac-test-infra), trigger (all, pr,
@@ -75,9 +66,9 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ci_observe_incidents as incidents
 import ci_observe_phases as phases
 import ci_observe_spans
+import rc_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +87,25 @@ CACHE_SECONDS = 120
 # per suite and trigger) parsed some 20,000 runs thirteen times at once and
 # timed out at the exporter's 120 s. The parsed runs of a window are shared
 # for this long, and each document filters its own population from them.
-FACTS_CACHE_SECONDS = 60
+# The key is aligned to the FACTS_CACHE_GRID below, so a shelf that
+# outlived only the first minute of its own key made every fan-out pay the
+# whole parse again once a minute: on 2026-12-12 seven concurrent suite
+# documents each re-paid ~15 s of parsing a minute apart. Five minutes
+# spans any fan-out's spread while keeping the newest runs at most one
+# grid step old.
+FACTS_CACHE_SECONDS = 5 * 60
+FACTS_CACHE_GRID_MINUTES = 5
 # A window's facts take about 6 KB a run (a 30-day page reads 60 days, some
-# 80,000 runs): at most this many windows are kept, the newest.
+# 80,000 runs): at most this many windows are kept, the newest -- the live
+# grid step and the one before it.
 FACTS_CACHE_ENTRIES = 2
+# The test_runs scan and the in-scope suite-run id set _test_rows filters
+# in Python are suite-independent, so they are shared per window too
+# (see _test_rows): a fan-out of one document per suite pays them once.
+# Retries and small column sets make a few live keys at once; none is
+# anywhere near the facts' memory. Same shelf life as the facts.
+SCAN_CACHE_SECONDS = 5 * 60
+SCAN_CACHE_ENTRIES = 4
 CACHE_MAX_ENTRIES = 64
 # How old a source may be before the page says its numbers stop early. The
 # rollups run hourly. The exporter stores every workflow run it polls, and
@@ -107,6 +113,32 @@ CACHE_MAX_ENTRIES = 64
 ROLLUP_STALE_HOURS = 3
 RUNS_STALE_HOURS = 12
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+# A root-cause id: rc-<scheme>.<tier>-<16 hex> (rc_fingerprint.py).
+RC_ID_RE = re.compile(r"^rc-(\d+)\.(\d+)-[0-9a-f]{16}$")
+# A commit SHA as the rc_x/rc_y lookups accept it: 40 lowercase hex. A
+# value that is neither that nor a run number is a note naming it, the
+# filters' style, and the lookup is ignored.
+RC_SHA_RE = re.compile(r"[0-9a-f]{40}")
+# A root cause whose newest failure is older than this many hours is no
+# longer active.
+RC_ACTIVE_HOURS = 6
+# Why a failed run holds no current root-cause id, by its status.
+RC_STATUS_REASONS = {
+    "fingerprinted": "",
+    "not_read": "the hourly logs pass has not read its job log yet",
+    "older_scheme": "it holds only an earlier scheme's id, which the logs pass replaces",
+    **{outcome: text for outcome, text in rc_fingerprint.LANE_OUTCOMES.items()},
+}
+# How many failed runs' job logs the hourly logs pass reads (its
+# RC_STEPLOG_RUNS_PER_PASS), for the coverage note.
+RC_LANE_RUNS_PER_PASS = int(os.getenv("RC_STEPLOG_RUNS_PER_PASS", "30"))
+# The run-store columns the root-cause registry reads on its own: identity,
+# outcome, host, commit and pull request -- neither the step nor the
+# timeline blobs, which the window parse already paid for.
+RUN_LIGHT_COLUMNS = (
+    "id", "run_id", "repo", "workflow", "pr_display", "conclusion", "event", "failure_reason",
+    "created_at", "run_attempt", "head_sha", "runner_name",
+)
 
 RUN_PAGE = phases.RUN_PAGE
 TEST_PAGE = phases.TEST_PAGE
@@ -138,6 +170,19 @@ def percentile(values, fraction):
 def mean(values):
     values = [value for value in values if value is not None]
     return round(sum(values) / len(values), 3) if values else None
+
+
+def grid_align(moment, step_minutes, up=False):
+    """The moment moved to a grid-step boundary: floor by default, ceil when
+    up. The shared caches below key on aligned windows so the value one
+    document produced is reused by every other document of the same grid
+    step, instead of being keyed to the minute each request happened to
+    arrive and expiring a minute later (see FACTS_CACHE_SECONDS)."""
+    base = moment.replace(second=0, microsecond=0)
+    minutes = base.hour * 60 + base.minute
+    carry, offset = divmod(minutes, step_minutes)
+    aligned = (carry + (1 if up and offset else 0)) * step_minutes
+    return base.replace(hour=0, minute=0) + timedelta(minutes=aligned)
 
 
 def ratio(part, whole):
@@ -191,12 +236,216 @@ def time_parts(row):
     return setup, row.get("wait_s"), actions, teardown
 
 
-def test_url(test_key, days, suite="all"):
-    return phases.link_to_test(test_key, days, suite)
+def runner_hosts(runner_name: str) -> list[str]:
+    """The machine names a stored runner name stands for, in order, each
+    once. A fleet runner is named "<host>-runner-<number>"
+    (osac-13-runner-02), so the host is the part before the first literal
+    "-runner-" -- split on that, not on a pattern, because host names
+    contain hyphens and numbers of their own. A name that does not match
+    (the seeded "box-1", a future naming scheme) stays verbatim: the row
+    names what the data says, never a guess. A row can carry several names,
+    comma-joined, when several jobs of one run ran on several machines; the
+    run then counts once on each named host. An empty runner name answers
+    no host at all: the caller groups such runs under the empty host and
+    says so, instead of hiding them."""
+    hosts = []
+    for name in (runner_name or "").split(", "):
+        name = name.strip()
+        if not name:
+            continue
+        host = name.split("-runner-")[0] if "-runner-" in name else name
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _run_number(run_id):
+    """A run id as the registry's frozen row shape shows it: a number when
+    it is digits (GitHub's run ids are), the stored text otherwise."""
+    value = str(run_id or "")
+    return int(value) if value.isdigit() else value
+
+
+def _rc_attempt(value):
+    """A stored fingerprint attempt as the comparable key the registry
+    matches a run's own attempt with: digits without their padding, an
+    absent value as the first attempt."""
+    value = str(value or "").strip()
+    if value.isdigit():
+        return str(int(value))
+    return value or "1"
+
+
+def _rc_number(row, name):
+    """A fingerprint row's numeric column, or a StoreReadError naming the
+    run: a value that is not a number is writer corruption the page must
+    name, never a tier or scheme guessed at and displayed."""
+    try:
+        return int(row[name])
+    except (TypeError, ValueError) as error:
+        raise StoreReadError(
+            f"run {row.get('run_id')} holds a root-cause {name} that is not a number:"
+            f" {row.get(name)!r}") from error
+
+
+def _rc_json(row, column, kind):
+    """A current-scheme fingerprint row's JSON column as `kind`. The writer
+    fills every one of them: an empty column, or text that is not that
+    JSON, is writer corruption, and a StoreReadError names the run -- never
+    a guess displayed."""
+    text = row.get(column)
+    if text is None or not str(text).strip():
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause row holds no {column}")
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError) as error:
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause {column} is not JSON: {error}") from error
+    if not isinstance(value, kind):
+        raise StoreReadError(f"run {row.get('run_id')}'s root-cause {column} is not a JSON {kind.__name__}")
+    return value
+
+
+def _rc_facts(rows):
+    """{fact: {"true", "false", "unknown"}}: how many of an id's failed runs
+    each fact is true, false or unknown for. The facts are stored beside
+    the ids, never hashed, so one id's runs can differ in them."""
+    summary = {key: {"true": 0, "false": 0, "unknown": 0} for key in rc_fingerprint.FACT_KEYS}
+    for row in rows:
+        facts = _rc_json(row, "flags", dict)
+        for key in rc_fingerprint.FACT_KEYS:
+            value = facts.get(key)
+            summary[key]["unknown" if value is None else ("true" if value else "false")] += 1
+    return summary
+
+
+def _host_bound(failed_hosts, window_hosts, same_commit):
+    """The host facet of one root cause: on how many of the window's hosts
+    it failed, and what runs of the same commits did on the other hosts.
+
+    pass_elsewhere is True when such a run passed on a host the id never
+    failed on, False when such runs exist and none passed, None when the
+    commits ran on no other host -- the comparison did not happen, and the
+    summary says so rather than "no pass elsewhere"."""
+    elsewhere = [info for info in same_commit
+                 if set(runner_hosts(info["runner_name"]) or [""]) - set(failed_hosts)]
+    passing = sorted((info for info in elsewhere if info["result"] == "passed"),
+                     key=lambda info: (info["created_at"] or "", info["run_id"]), reverse=True)
+    other_hosts = sorted({host for info in elsewhere
+                          for host in (runner_hosts(info["runner_name"]) or [""])} - set(failed_hosts))
+    count = f"{len(failed_hosts)}/{len(window_hosts)} hosts"
+    if len(failed_hosts) == len(window_hosts):
+        count += " (every host that ran in the window)"
+    if passing:
+        pass_elsewhere = True
+        summary = f"{count}; its commit passed on another host"
+    elif elsewhere:
+        pass_elsewhere = False
+        summary = f"{count}; its commit ran on {len(other_hosts)} other host(s) and passed on none"
+    else:
+        pass_elsewhere = None
+        summary = f"{count}; its commit ran on no other host, so not compared"
+    return {
+        "failed_hosts": len(failed_hosts),
+        "window_hosts": len(window_hosts),
+        "other_hosts": len(other_hosts),
+        "pass_elsewhere": pass_elsewhere,
+        "summary": summary,
+        "example_pass": passing[0] if passing else None,
+    }
+
+
+def _bundle_context_summary(context, members):
+    """The top bundle signature of an id's runs as one line, "" when their
+    bundles hold none."""
+    if not context:
+        return ""
+    top = context[0]
+    return f"{top['signature']} (in {top['runs']} of {members} runs' bundles)"
+
+
+def _rc_coverage(failed, status):
+    """How many of the window's failed runs hold a current id, and why the
+    rest do not."""
+    counts = defaultdict(int)
+    for fact in failed:
+        counts[status.get((fact["run_id"], fact["suite"]), "not_read")] += 1
+    return {
+        "failed": len(failed),
+        "fingerprinted": counts["fingerprinted"],
+        "unclassified": sum(counts[outcome] for outcome in rc_fingerprint.LANE_OUTCOMES),
+        "older_scheme": counts["older_scheme"],
+        "not_read": counts["not_read"],
+        "reasons": {outcome: counts[outcome] for outcome in rc_fingerprint.LANE_OUTCOMES if counts[outcome]},
+    }
+
+
+def _rc_coverage_notes(coverage):
+    """The coverage line the page and the MCP show when some failed runs of
+    the window hold no current id: the count, and each reason."""
+    if not coverage["failed"] or coverage["fingerprinted"] == coverage["failed"]:
+        return []
+    parts = []
+    if coverage["not_read"]:
+        parts.append(f"{coverage['not_read']} not read yet (the hourly logs pass reads"
+                     f" {RC_LANE_RUNS_PER_PASS} failed runs' job logs a pass)")
+    if coverage["older_scheme"]:
+        parts.append(f"{coverage['older_scheme']} hold only an earlier scheme's id (the logs pass replaces"
+                     " them; --refingerprint does it at once)")
+    for outcome, count in coverage["reasons"].items():
+        parts.append(f"{count} without an id because {rc_fingerprint.LANE_OUTCOMES[outcome]}")
+    return [f"root-cause fingerprints cover {coverage['fingerprinted']} of {coverage['failed']} failed runs"
+            f" in the window: " + "; ".join(parts)]
+
+
+def _run_unit_info(row):
+    """One run-store row as the registry reads it: the (run id, suite)
+    unit it belongs to, its outcome, host, tested commit and pull request
+    at the row's attempt. None for a row outside the population (no
+    suite, or a gate row) -- the registry counts what the pages count."""
+    workflow = row.get("workflow") or ""
+    if (row.get("failure_reason") or "").lower() == "gate" or workflow.lower().endswith("-gate"):
+        return None
+    suite = phases.suite_key(workflow)
+    if not suite:
+        return None
+    attempt = str(row.get("run_attempt") or "").strip()
+    return {
+        "run_id": str(row.get("run_id") or row.get("id") or ""),
+        "suite": suite,
+        "result": phases.result_key(row.get("conclusion")),
+        "created_at": row.get("created_at") or "",
+        "attempt": int(attempt) if attempt.isdigit() else 1,
+        "runner_name": row.get("runner_name") or "",
+        "sha": phases.tested_sha(workflow, row.get("head_sha")),
+        "head_sha": (row.get("head_sha") or "").strip(),
+        "pr": phases.pr_number(row.get("pr_display"), workflow),
+    }
+
+
+def _fact_unit_info(fact):
+    """A window fact in the registry's own shape: the sibling check reads
+    the window's runs with the facts' own attempt and tested-commit
+    reading, which the raw store rows cannot give for every case."""
+    attempt = str(fact.get("attempt") or "").strip()
+    return {
+        "run_id": fact["run_id"],
+        "suite": fact["suite"],
+        "result": fact["result"],
+        "created_at": fact["created_at"],
+        "attempt": int(attempt) if attempt.isdigit() else 1,
+        "runner_name": fact.get("runner_name") or "",
+        "sha": fact.get("sha") or "",
+        "head_sha": "",
+        "pr": fact["pr"] or "",
+    }
+
+
+def test_url(test_key, filters, suite="all"):
+    return phases.link_to_test(test_key, filters.days, suite, filters.end)
 
 
 def suite_page(page, suite, filters):
-    return phases.link_to_suite(page, suite, filters.days, filters.repo, filters.trigger)
+    return phases.link_to_suite(page, suite, filters.days, filters.repo, filters.trigger, filters.end)
 
 
 def _param(params, name, default=""):
@@ -219,57 +468,73 @@ def _parse_end(value):
 
 # -- filters -------------------------------------------------------------------
 
+class FilterRefused(ValueError):
+    """A filter value that names no window or population the stores can
+    answer. The API answers HTTP 400 with its message: a document for a
+    window or population the caller did not ask for would pass for the one
+    they did."""
+
+
 class Filters:
-    """The common parameters, validated. An unknown value is ignored with a
-    note, never an error."""
+    """The common parameters, validated: an absent parameter takes its
+    default, a value that cannot be answered as asked raises FilterRefused."""
 
     TRIGGERS = ("pr", "merge_queue", "scheduled", "manual", "push", "flake", "other")
 
     def __init__(self, params, now):
         self.notes = []
-        try:
-            days = int(_param(params, "days", str(DEFAULT_DAYS)))
-        except (TypeError, ValueError):
-            days = DEFAULT_DAYS
-        self.days = max(1, min(days, KEEP_DAYS))
+        days = _param(params, "days", str(DEFAULT_DAYS)).strip()
+        if not days.isdigit() or not 1 <= int(days) <= KEEP_DAYS:
+            raise FilterRefused(f"days must be a whole number from 1 to {KEEP_DAYS} (the archive keeps"
+                                f" {KEEP_DAYS} days); got {days!r}")
+        self.days = int(days)
         suite = _param(params, "suite", "all").strip().lower()
         # The runs list names the whole ci-observe population "core".
         if suite == "core":
             suite = "all"
         if suite not in ("all", *phases.SUITES):
-            self.notes.append(f"suite {suite!r} is not one of the seven ci-observe suites; showing all of them")
-            suite = "all"
+            raise FilterRefused(f"suite {suite!r} is not one of the seven ci-observe suites"
+                                f" ({', '.join(phases.SUITES)}) or all")
         self.suite = suite
         repo = _param(params, "repo", "all").strip()
         if repo.lower() == "all" or not repo:
             repo = ""
         elif not REPO_NAME_RE.match(repo):
-            self.notes.append(f"repository {repo!r} is not a repository name; the filter was ignored")
-            repo = ""
+            raise FilterRefused(f"repository {repo!r} is not a repository name")
         self.repo = repo
         trigger = _param(params, "trigger", "all").strip().lower()
         if trigger not in ("all", *self.TRIGGERS):
-            self.notes.append(f"trigger {trigger!r} is unknown; the filter was ignored")
-            trigger = "all"
+            raise FilterRefused(f"trigger {trigger!r} is not one of all, {', '.join(self.TRIGGERS)}")
         self.trigger = trigger
+        if trigger == "merge_queue":
+            # Verifiable on any failed merge-queue run: GitHub marks the run
+            # itself cancelled once the queue cancels the rest after a failed
+            # check, while the failed gate job reads failure. ci-observe
+            # counts the job's own conclusion -- the suite run's -- so an
+            # audit that reads run-level conclusions finds fewer failed
+            # merge-group runs than the failed suite runs these pages show.
+            self.notes.append(
+                "merge-queue runs read cancelled at GitHub's run level while the failed gate job reads "
+                "failure; these numbers count the job's own conclusion, so GitHub's run list shows "
+                "fewer failed merge-group runs than the failed suite runs here"
+            )
         self.now = now
-        # The end of the window. Without `end` it is now, so the dashboards'
-        # fixed windows are unchanged; with it, the window is the `days`
-        # before that moment. A value in the future is clamped to now with a
-        # note: the stores hold nothing beyond the present.
+        # The end of the window. Without `end` (or with the pages' empty Ends
+        # box) it is now; with it, the window is the `days` before that
+        # moment. A moment in the future is refused: its days would read as
+        # days without failures, not as days not yet lived.
         end = _param(params, "end", "").strip()
         window_to = now
         self.end = ""
         if end:
             parsed = _parse_end(end)
             if parsed is None:
-                self.notes.append(f"end {end!r} is neither a date (2026-11-01) nor a UTC time"
-                                  " (2026-11-01T12:00:00Z); the window ends now")
-            elif parsed > now:
-                self.notes.append(f"end {end!r} is in the future; the window ends now")
-            else:
-                window_to = parsed
-                self.end = iso(parsed)
+                raise FilterRefused(f"end {end!r} is neither a date (2026-11-01) nor a UTC time"
+                                    " (2026-11-01T12:00:00Z)")
+            if parsed > now:
+                raise FilterRefused(f"end {end!r} is in the future; leave Ends empty for a window ending now")
+            window_to = parsed
+            self.end = iso(parsed)
         self.window_to = window_to
         self.window_from = window_to - timedelta(days=self.days)
         self.previous_from = window_to - timedelta(days=2 * self.days)
@@ -526,6 +791,94 @@ class Stores:
         finally:
             conn.close()
 
+    def root_cause_rows(self):
+        """(rows, aliases, markers, notes): every root-cause fingerprint
+        row, every alias and every job-log lane marker the trends store
+        holds. A store or table that is not there reads as no rows with a
+        note -- a trends.db from before the fingerprints must not read as a
+        store that holds none -- and a table that exists but cannot be read
+        raises StoreReadError naming SQLite's reason: a broken read is
+        never 'no fingerprints'."""
+        conn = self._open(self.trends_db)
+        if conn is None:
+            return [], [], [], ["the trends store is not readable, so no failed run carries a root-cause id yet"]
+        try:
+            tables = self._tables(conn)
+            if "run_root_causes" not in tables:
+                return [], [], [], ["the trends store holds no root-cause fingerprint tables yet,"
+                                    " so no failed run carries a root-cause id"]
+            # A table the logs pass has not migrated yet lacks scheme 2's
+            # columns; its rows are all scheme 1, which the registry counts
+            # as earlier-scheme runs and never reads as evidence.
+            available = self._columns(conn, "run_root_causes")
+            columns = ", ".join(name if name in available else f"NULL AS {name}" for name in (
+                "run_id", "suite", "attempt", "rc_tier", "rc_scheme", "rc_id", "phase", "step", "classes",
+                "flags", "evidence", "computed_at", "evidence_lines", "source_url"))
+            rows = [dict(row) for row in conn.execute(f"SELECT {columns} FROM run_root_causes")]
+            aliases = []
+            if "rc_aliases" in tables:
+                aliases = [dict(row) for row in conn.execute(
+                    "SELECT old_id, new_id, reason, at FROM rc_aliases")]
+            markers = []
+            if "rc_lane_markers" in tables:
+                markers = [dict(row) for row in conn.execute(
+                    "SELECT run_id, suite, attempt, outcome, at FROM rc_lane_markers")]
+            return rows, aliases, markers, []
+        except sqlite3.Error as error:
+            raise StoreReadError(str(error)) from error
+        finally:
+            conn.close()
+
+    def _light_rows(self, column, values):
+        """(rows, notes): the light run rows (RUN_LIGHT_COLUMNS) whose
+        `column` holds one of `values`, from the live job history and the
+        archive, dropping the archive's copy of a row the exporter still
+        holds (by row id, as suite_run_rows does). A store or table that
+        is not there is skipped; one that cannot be read is a note naming
+        SQLite's reason, never a silent skip."""
+        values = sorted({str(value) for value in values if str(value or "").strip()})
+        rows, notes, live_ids = [], [], set()
+        if not values:
+            return rows, notes
+        for path, table in ((self.jobs_db, "jobs"), (self.trends_db, "suite_runs")):
+            conn = self._open(path)
+            if conn is None:
+                continue
+            try:
+                if table not in self._tables(conn):
+                    continue
+                columns = self._columns(conn, table)
+                select = ", ".join(
+                    name if name in columns else f"NULL AS {name}" for name in RUN_LIGHT_COLUMNS)
+                for start in range(0, len(values), 400):
+                    chunk = values[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    where = f"{column} IN ({marks})" + (" AND category = 'e2e'" if table == "jobs" else "")
+                    for row in conn.execute(f"SELECT {select} FROM {table} WHERE {where}", chunk):
+                        if table == "jobs":
+                            live_ids.add(str(row["id"]))
+                            rows.append(dict(row))
+                        elif str(row["id"]) not in live_ids:
+                            rows.append(dict(row))
+            except sqlite3.Error as error:
+                notes.append(f"the {'job history' if table == 'jobs' else 'run archive'}"
+                             f" could not be read: {error}")
+            finally:
+                conn.close()
+        return rows, notes
+
+    def run_rows_for(self, run_ids):
+        """(rows, notes): the light run rows of the given GitHub run ids,
+        from both run stores -- the whole-store side of the root-cause
+        registry, which must see runs outside the queried window."""
+        return self._light_rows("run_id", run_ids)
+
+    def run_rows_for_shas(self, shas):
+        """(rows, notes): the light run rows that tested any of the given
+        commits (matched on the stored head SHA), for the registry's
+        same-SHA sibling check."""
+        return self._light_rows("head_sha", shas)
+
     def artifact_signatures(self, units):
         """The artifact-log rollup's record of the given suite runs: (indexed,
         rows). `units` maps each (run id, suite) of the window to
@@ -670,6 +1023,7 @@ def suite_run_fact(row, captures):
         "result": phases.result_key(conclusion),
         "total_s": total,
         "queue_s": timing["queue_s"],
+        "runner_name": row.get("runner_name") or "",
         "phases": timing["phases"] if timing["measured"] else None,
         "timing_source": timing["source"] if timing["measured"] else "",
         "cause": cause["cause"],
@@ -710,19 +1064,20 @@ class CIObserveInsights:
     """The insights endpoints. Built once per exporter; reads the stores on
     every uncached request."""
 
-    KINDS = ("health", "time", "failures", "tests", "test", "waits", "incidents")
+    # "failure_hosts" answers "which machines did the failures live on",
+    # one row per host derived from the runner names (see runner_hosts).
+    KINDS = ("health", "time", "failures", "tests", "test", "waits", "failure_hosts")
 
-    def __init__(self, jobs_db, trends_db, clock=None, incidents_file=None):
+    def __init__(self, jobs_db, trends_db, clock=None):
         self.stores = Stores(jobs_db, trends_db)
-        # The git-versioned incident records, read where the documents that
-        # need them are built (see _incident_notes and _incidents).
-        self.incidents_file = incidents_file or incidents.incidents_file()
         self._clock = clock or (lambda: datetime.now(UTC))
         self._cache = {}
         self._inflight = {}
         self._lock = threading.Lock()
         self._facts_cache = {}
         self._facts_inflight = {}
+        self._scan_cache = {}
+        self._scan_inflight = {}
 
     # -- cache -------------------------------------------------------------
     def get_json(self, kind, params):
@@ -731,7 +1086,8 @@ class CIObserveInsights:
         now = self._clock()
         filters = Filters(params, now)
         extra = tuple(sorted(
-            (name, _param(params, name)) for name in ("test", "q", "sort", "limit") if _param(params, name)
+            (name, _param(params, name)) for name in ("test", "q", "sort", "limit", "rc_id", "rc_x", "rc_y")
+            if _param(params, name)
         ))
         key = (kind, filters.key(), extra)
         while True:
@@ -748,22 +1104,12 @@ class CIObserveInsights:
                 event.wait(timeout=60)
                 continue
             try:
-                if kind != "incidents":
-                    # The incidents document reads the run stores only for
-                    # its staleness cross-check, which says itself when it
-                    # cannot answer: the runs' coverage and freshness are
-                    # not its concern.
-                    self._limit_to_stored_history(filters)
+                self._limit_to_stored_history(filters)
                 document = getattr(self, f"_{kind}")(filters, params)
                 document.setdefault("notes", [])
-                if kind == "incidents":
-                    sources = f"Incidents: {self.incidents_file} (git-versioned)"
-                    stale = []
-                else:
-                    sources, stale = self._freshness(now)
+                sources, stale = self._freshness(now)
                 document["notes"] = (filters.notes + document["notes"] + stale
-                                     + self._test_history_notes(kind, filters)
-                                     + self._incident_notes(kind, filters))
+                                     + self._test_history_notes(kind, filters))
                 document["window"] = [filters.window()]
                 document["generated_at"] = iso(now)
                 # The one row a page's "About these numbers" panel reads: what
@@ -838,30 +1184,6 @@ class CIObserveInsights:
             return []
         return [f"test results are stored from {first}: the test numbers do not cover {start} to {first}"]
 
-    # The documents whose MCP tools answer "why did runs break": the Overview's
-    # health (suite_health) and Why runs fail (failure_causes,
-    # failure_signatures). A window that overlaps a recorded incident says so
-    # in one line, because the numbers it shows are that incident's work --
-    # without the line, a 30% install failure rate reads as a mystery every
-    # time it is asked about again. The line stays advisory: the numbers are
-    # computed from telemetry whatever it says, and it fires only for an
-    # incident that covers the suites and repositories the query counts --
-    # a CaaS incident is not a VMaaS question's story.
-    INCIDENT_KINDS = ("health", "failures")
-
-    def _incident_notes(self, kind, filters):
-        if kind not in self.INCIDENT_KINDS:
-            return []
-        records, notes, unavailable = incidents.load_incidents(self.incidents_file)
-        if unavailable:
-            return [f"{unavailable}, so no incident context is noted"]
-        return notes + [
-            incidents.note_line(record)
-            for record in records
-            if incidents.overlaps(record, filters.window_from, filters.window_to)
-            and incidents.scope_matches(record, filters.suite, filters.repo)
-        ]
-
     # -- freshness ---------------------------------------------------------
     def _freshness(self, now):
         """(text, notes): when each source was last written, and a note for
@@ -916,51 +1238,74 @@ class CIObserveInsights:
         return " · ".join(parts), notes
 
     # -- facts -------------------------------------------------------------
-    def _window_facts(self, since, until):
-        """(facts, notes): every suite run created in [since, until), parsed
-        once per minute-aligned window for FACTS_CACHE_SECONDS and shared by
-        every document and population (see FACTS_CACHE_SECONDS). The facts
-        are read-only to their readers. Concurrent askers of one window wait
-        for the first one's parse instead of parsing it again."""
-        start = since.replace(second=0, microsecond=0)
-        end = until.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        key = (start, end)
+    def _shared_entry(self, cache, inflight, key, produce, ttl, keep):
+        """One value per key, produced once: concurrent askers of one key
+        wait for the first one's produce() instead of each producing their
+        own (a fan-out of documents for one window must not pay the
+        window's parse per document). A produce() that returns None -- a
+        read that failed -- is not cached, and the next asker produces
+        again, which also gives a follower whose leader failed its own
+        turn."""
         while True:
             with self._lock:
                 now = time.monotonic()
-                for stale in [k for k, (expires, _) in self._facts_cache.items() if expires <= now]:
-                    del self._facts_cache[stale]
-                entry = self._facts_cache.get(key)
+                for stale in [k for k, (expires, _) in cache.items() if expires <= now]:
+                    del cache[stale]
+                entry = cache.get(key)
                 if entry:
-                    value = entry[1]
-                    break
-                event = self._facts_inflight.get(key)
+                    return entry[1]
+                event = inflight.get(key)
                 leader = event is None
                 if leader:
                     event = threading.Event()
-                    self._facts_inflight[key] = event
+                    inflight[key] = event
             if not leader:
                 event.wait(timeout=60)
                 continue
             try:
-                rows, notes = self.stores.suite_run_rows(start, end)
-                captures = self.stores.captures()
-                facts = latest_attempt_facts(
-                    [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None])
-                value = (facts, notes)
-                with self._lock:
-                    self._facts_cache[key] = (time.monotonic() + FACTS_CACHE_SECONDS, value)
-                    while len(self._facts_cache) > FACTS_CACHE_ENTRIES:
-                        oldest = min(self._facts_cache, key=lambda k: self._facts_cache[k][0])
-                        del self._facts_cache[oldest]
+                value = produce()
+                if value is not None:
+                    with self._lock:
+                        cache[key] = (time.monotonic() + ttl, value)
+                        while len(cache) > keep:
+                            oldest = min(cache, key=lambda k: cache[k][0])
+                            del cache[oldest]
             finally:
                 with self._lock:
-                    self._facts_inflight.pop(key, None)
+                    inflight.pop(key, None)
                 event.set()
-            break
-        facts, notes = value
+            # One produce per leader, whatever came back: a leader whose read
+            # failed returns the failure now -- only a follower that waited
+            # gets its own turn at producing. Falling through to the loop's
+            # top instead would make the leader re-produce forever on a
+            # store that cannot be read.
+            return value
+
+    def _window_facts(self, since, until):
+        """(facts, notes): every suite run created in [since, until), parsed
+        once per grid-aligned window (aligned outward, so every document of
+        one grid step shares one parse, whatever its population; see
+        FACTS_CACHE_SECONDS and FACTS_CACHE_GRID_MINUTES). The facts are
+        read-only to their readers. Concurrent askers of one window wait
+        for the first one's parse instead of parsing it again."""
+        key = (grid_align(since, FACTS_CACHE_GRID_MINUTES),
+               grid_align(until, FACTS_CACHE_GRID_MINUTES, up=True))
+        facts, notes = self._shared_entry(
+            self._facts_cache, self._facts_inflight, key,
+            lambda: self._parse_window_facts(*key),
+            FACTS_CACHE_SECONDS, FACTS_CACHE_ENTRIES,
+        )
         low, high = iso(since), iso(until)
         return [fact for fact in facts if low <= fact["created_at"] < high], list(notes)
+
+    def _parse_window_facts(self, start, end):
+        """The parse one window's facts shelf holds: every suite run created
+        in the aligned [start, end), as facts, with the stores' own notes."""
+        rows, notes = self.stores.suite_run_rows(start, end)
+        captures = self.stores.captures()
+        facts = latest_attempt_facts(
+            [fact for fact in (suite_run_fact(row, captures) for row in rows) if fact is not None])
+        return facts, notes
 
     def _facts(self, filters, since=None, until=None):
         since = since or filters.previous_from
@@ -1005,6 +1350,20 @@ class CIObserveInsights:
             "queue_measured": sum(1 for fact in facts if fact["queue_s"] is not None),
         }
 
+    def _scan_test_rows(self, since, window_to, columns):
+        """The suite-independent reads _test_rows filters in Python, shared
+        per window: the raw test_runs rows from the day `since` falls on,
+        and the id set of the suite runs in scope around [since, window_to].
+        A fan-out of one document per suite pays this once, not once per
+        document. None -- a read that failed -- is not cached."""
+        rows = self.stores.trends_rows("test_runs", "day >= ?", [since.strftime("%Y-%m-%d")], columns)
+        if rows is None:
+            return None
+        in_scope = self.stores.suite_run_ids(since - timedelta(days=1), window_to + timedelta(days=1))
+        if in_scope is None:
+            return None
+        return {"rows": list(rows), "in_scope": frozenset(in_scope)}
+
     def _test_rows(self, filters, since=None, columns="*"):
         """test_runs rows in the window (and the previous one), filtered.
 
@@ -1012,19 +1371,30 @@ class CIObserveInsights:
         job reads the JUnit of every E2E run and files a row under the suite
         its artifact names: Staging, Production and Chart Packaging Smoke call
         the VMaaS full-install workflow, so without this their tests would
-        count as VMaaS on the test pages while the run pages leave them out."""
+        count as VMaaS on the test pages while the run rows leave them out.
+
+        The scan behind the filters is shared by every document of the same
+        window (see _scan_test_rows); the rows a document filters are its
+        own copies, because the loop below writes into each row."""
         since = since or filters.previous_from
-        where = "day >= ?"
-        args = [since.strftime("%Y-%m-%d")]
         if columns != "*" and "run_id" not in columns:
             columns = (*columns, "run_id")
-        rows = self.stores.trends_rows("test_runs", where, args, columns)
-        if rows is None:
+        key = (
+            grid_align(since, FACTS_CACHE_GRID_MINUTES),
+            grid_align(filters.window_to, FACTS_CACHE_GRID_MINUTES, up=True),
+            "*" if columns == "*" else tuple(columns),
+        )
+        shared = self._shared_entry(
+            self._scan_cache, self._scan_inflight, key,
+            lambda: self._scan_test_rows(since, filters.window_to, columns),
+            SCAN_CACHE_SECONDS, SCAN_CACHE_ENTRIES,
+        )
+        if shared is None:
             return None
-        in_scope = self.stores.suite_run_ids(since - timedelta(days=1), filters.window_to + timedelta(days=1))
+        in_scope = shared["in_scope"]
         out = []
-        for row in rows:
-            if in_scope is not None and str(row.get("run_id") or "") not in in_scope:
+        for row in (dict(row) for row in shared["rows"]):
+            if str(row.get("run_id") or "") not in in_scope:
                 continue
             suite = row.get("suite_key") or phases.suite_key(row.get("workflow")) or ""
             if suite not in filters.suites:
@@ -1380,6 +1750,47 @@ class CIObserveInsights:
         finished = self._finished(current)
         failed = [fact for fact in finished if fact["result"] == "failed"]
         previous_failed = [fact for fact in self._finished(previous) if fact["result"] == "failed"]
+        rc_ids, root_causes, rc_status, rc_coverage, rc_notes = self._root_cause_view(failed, finished, filters)
+        notes.extend(rc_notes)
+        # The drilldown under each phase label: which root causes this
+        # window's failures of that phase were, the top three by count.
+        rc_counts = defaultdict(lambda: defaultdict(int))
+        for fact in failed:
+            rc_id = rc_ids.get((fact["run_id"], fact["suite"]))
+            if rc_id:
+                rc_counts[fact["cause"]][rc_id] += 1
+        # same_root_cause's two sides resolve here: rc_x/rc_y each name a
+        # commit (every failed run of the window that tested it) or one
+        # workflow run. Each resolved failed run is one row with its current
+        # id, or none and the reason (its status): a side whose runs hold no
+        # id is data -- the MCP layer turns it into its verdict -- and a
+        # value that is neither a number nor a SHA is a note, the filters'
+        # style.
+        rc_rows = []
+        for lookup, value in (("x", _param(params, "rc_x").strip()),
+                              ("y", _param(params, "rc_y").strip())):
+            if not value:
+                continue
+            if RC_SHA_RE.fullmatch(value):
+                resolved = [fact for fact in failed if fact["sha"] == value]
+            elif value.isdigit():
+                resolved = [fact for fact in failed if fact["run_id"] == value]
+            else:
+                notes.append(f"rc_{lookup} {value!r} is neither a workflow run number nor a"
+                             " 40-hex commit; the lookup was ignored")
+                continue
+            for fact in resolved:
+                unit = (fact["run_id"], fact["suite"])
+                status = rc_status.get(unit, "not_read")
+                rc_rows.append({
+                    "lookup": lookup,
+                    "run": _run_number(fact["run_id"]),
+                    "suite": fact["suite"],
+                    "rc_id": rc_ids.get(unit),
+                    "status": status,
+                    "reason": RC_STATUS_REASONS.get(status, ""),
+                })
+        rc_asked = bool(_param(params, "rc_x").strip() or _param(params, "rc_y").strip())
         test_rows = self._test_rows(filters) or []
         window_day = filters.window_from.strftime("%Y-%m-%d")
         current_tests = [row for row in test_rows if row["day"] >= window_day]
@@ -1394,6 +1805,7 @@ class CIObserveInsights:
         for fact in failed:
             by_area[fact["area"]] += 1
         causes = []
+        rc_rows_by_id = {row["rc_id"]: row for row in root_causes}
         for cause in phases.CAUSE_KEYS:
             count = sum(1 for fact in failed if fact["cause"] == cause)
             before = sum(1 for fact in previous_failed if fact["cause"] == cause)
@@ -1407,6 +1819,11 @@ class CIObserveInsights:
                 "share": ratio(count, len(failed)),
                 "previous": before if filters.has_previous else None,
                 "delta": count - before if filters.has_previous else None,
+                "rc_ids": [
+                    {"rc_id": rc_id, "count": rc_count, "auto": rc_rows_by_id[rc_id]["auto"]}
+                    for rc_id, rc_count in sorted(
+                        rc_counts.get(cause, {}).items(), key=lambda item: (-item[1], item[0]))[:3]
+                ],
             })
         causes.sort(key=lambda row: -row["failures"])
         daily = []
@@ -1483,7 +1900,7 @@ class CIObserveInsights:
             notes.append("no per-test rollup is stored for this window, so failing tests and messages are empty")
         signature_rows, signature_notes = self._artifact_signature_rows(finished, filters)
         notes.extend(signature_notes)
-        return {
+        document = {
             "population": (
                 f"failed VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs in the"
                 f" last {filters.days} days; a run's cause is the "
@@ -1495,6 +1912,8 @@ class CIObserveInsights:
             "causes": causes,
             "steps": step_rows,
             "signatures": signature_rows,
+            "root_causes": root_causes,
+            "root_cause_coverage": [rc_coverage] if rc_coverage else [],
             "runs": self._failed_runs(failed, limit=100, test_failures=failures_by_run),
             "tests": failing[:100],
             "flaky": sorted(
@@ -1502,6 +1921,118 @@ class CIObserveInsights:
                 key=lambda row: (-row["flaky_shas"], -row["failed"], row["test"]),
             )[:100],
             "messages": message_rows[:50],
+            "notes": notes,
+        }
+        if rc_asked:
+            document["rc_rows"] = rc_rows
+        asked_id = _param(params, "rc_id").strip()
+        if asked_id:
+            document["rc_lookup"] = [self._rc_lookup(asked_id, root_causes)]
+        return document
+
+    def _rc_lookup(self, rc_id, root_causes):
+        """What one asked id is: an id of the current registry, or the
+        current ids the runs it named carry now (an earlier scheme's id,
+        through rc_aliases), or neither."""
+        if any(row["rc_id"] == rc_id for row in root_causes):
+            return {"rc_id": rc_id, "current": True, "replaced_by": []}
+        try:
+            _rows, aliases, _markers, _notes = self.stores.root_cause_rows()
+        except StoreReadError:
+            aliases = []
+        replaced_by = sorted({row["new_id"] for row in aliases if row["old_id"] == rc_id})
+        return {"rc_id": rc_id, "current": False, "replaced_by": replaced_by}
+
+    # -- failure hosts -------------------------------------------------------
+    #
+    # Why this document: the December 9-12 build failures lived on exactly
+    # six of the fifteen runner hosts, and finding that took a day of log
+    # forensics. It must be one question. The rows are HOST level -- the
+    # part of a fleet runner name before the first "-runner-" (see
+    # runner_hosts) -- not the runner instance, because a host is the
+    # thing one machine's sickness shows up on, whatever runner on it ran
+    # the job; the pass rate next to the failures says whether the host
+    # was broken or merely busy.
+
+    def _failure_hosts(self, filters, params):
+        current, previous, notes = self._facts(filters)
+        finished = self._finished(current)
+        failed = [fact for fact in finished if fact["result"] == "failed"]
+        population = (
+            f"VMaaS, CaaS, BMaaS, IT fulfillment, IT operator, IT BMF and IT CaaS suite runs in the"
+            f" last {filters.days} days, grouped by the host their runner names come from (the part"
+            f" before '-runner-'); {FLAKE_POPULATION_NOTE}; GitHub owns pass or fail"
+        )
+        rc_id = _param(params, "rc_id").strip()
+        if rc_id:
+            # The drilldown from a registry row's host-bound facet: only the
+            # runs holding one root cause. The store's own notes say when
+            # ids cannot be read at all; a readable store whose window holds
+            # no run under the id owes the note naming the id -- a filter
+            # that matches nothing is a note, never an empty answer that
+            # looks like "no failures".
+            held_ids, registry, _status, _coverage, rc_notes = self._root_cause_view(failed, finished, filters)
+            notes.extend(rc_notes)
+            wanted = {rc_id}
+            lookup = self._rc_lookup(rc_id, registry)
+            if not lookup["current"] and lookup["replaced_by"]:
+                wanted = set(lookup["replaced_by"])
+                notes.append(f"{rc_id} is an earlier scheme's id; its runs now carry"
+                             f" {', '.join(lookup['replaced_by'])}")
+            finished = [fact for fact in finished
+                        if held_ids.get((fact["run_id"], fact["suite"])) in wanted]
+            if not finished:
+                notes.append(f"root cause {rc_id!r} is held by no failed run in this window")
+            population += f", narrowed to the runs holding root cause {rc_id}"
+        groups = defaultdict(list)
+        unnamed = 0
+        for fact in finished:
+            hosts = runner_hosts(fact.get("runner_name") or "")
+            if not hosts:
+                # A run with no runner recorded (stored before runner names
+                # were, or never claimed a runner) is missing data, not a
+                # zero: it still belongs to the window, under a row that
+                # names what it is.
+                unnamed += 1
+                hosts = [""]
+            for host in hosts:
+                groups[host].append(fact)
+        if unnamed:
+            notes.append(f"{unnamed} of {len(finished)} finished runs have no runner recorded;"
+                         " they are grouped under the empty host")
+        multi = sum(1 for fact in finished if len(runner_hosts(fact.get("runner_name") or "")) > 1)
+        if multi:
+            notes.append(f"{multi} run(s) carried jobs on several hosts (several runner names); each"
+                         " counts once on every host it ran on, so the host rows can sum to more than"
+                         " the window's runs")
+        rows = []
+        for host, group in sorted(groups.items()):
+            rates = self._rates(group)
+            group_failed = [fact for fact in group if fact["result"] == "failed"]
+            # The cause and area columns _health's cause table carries, one
+            # count per top-level cause (a failed run has exactly one).
+            row = {
+                "host": host,
+                "failed": rates["failed"],
+                "runs": rates["runs"],
+                "pass_rate": rates["pass_rate"],
+                "share_of_failures": ratio(rates["failed"], len(failed)),
+            }
+            for cause in phases.CAUSE_KEYS:
+                row[cause] = sum(1 for fact in group_failed if fact["cause"] == cause)
+            for area, key in phases.AREA_KEYS.items():
+                row[key] = sum(1 for fact in group_failed if fact["area"] == area)
+            rows.append(row)
+        rows.sort(key=lambda row: (-row["failed"], row["host"]))
+        return {
+            "population": population,
+            "totals": {
+                "hosts": len(rows),
+                "runs": len(finished),
+                "failed": sum(1 for fact in finished if fact["result"] == "failed"),
+                "cancelled": sum(1 for fact in finished if fact["result"] == "cancelled"),
+            },
+            "hosts": rows,
             "notes": notes,
         }
 
@@ -1605,6 +2136,272 @@ class CIObserveInsights:
                                    -row["failed_runs"], row["signature"]))
         return rows[:limit], notes
 
+    # -- root-cause fingerprints ---------------------------------------------
+    #
+    # The logs pass fingerprints every failed run from its failing step's
+    # own job log (rc_fingerprint.py writes the ids); this half reads them:
+    # the same failure is the same id, and the registry says since when, on
+    # which machines, whether the same commit passed elsewhere, and what
+    # lines the id was read from. Only ids of the current scheme count: a
+    # run still holding an id of an earlier scheme, or none, is counted
+    # with the reason, never shown under another id.
+
+    def _root_cause_view(self, failed, finished, filters):
+        """(ids, rows, status, coverage, notes): each window failed run's
+        current id (None when it holds none), the registry rows of the ids
+        this window's failures hold, each failed run's status
+        ("fingerprinted", an rc_fingerprint.LANE_OUTCOMES key,
+        "older_scheme" or "not_read"), the coverage counts, and the notes
+        the reads owe. A store or table that is not there is no rows with a
+        note; a read that fails is a note naming the reason, never a guess
+        displayed as an answer."""
+        notes = []
+        try:
+            stored, _aliases, markers, read_notes = self.stores.root_cause_rows()
+            notes.extend(read_notes)
+            current = [row for row in stored
+                       if _rc_number(row, "rc_scheme") == rc_fingerprint.SCHEME
+                       and _rc_number(row, "rc_tier") == rc_fingerprint.TIER]
+            ids, status = self._root_cause_status(failed, stored, current, markers)
+            coverage = _rc_coverage(failed, status)
+            notes.extend(_rc_coverage_notes(coverage))
+            if not current:
+                return ids, [], status, coverage, notes
+            rows, own = self._root_cause_registry(failed, finished, filters, current, ids)
+            return ids, rows, status, coverage, notes + own
+        except StoreReadError as error:
+            return {}, [], {}, None, notes + [
+                f"the root-cause fingerprints could not be read ({error}), so which failures share"
+                " a root cause is unknown"]
+
+    def run_root_causes(self, run_id, attempt, suites):
+        """The root cause of one failed run's attempt, per suite: its
+        current id with the failing step, the error classes, the lines they
+        were read from and the failing step's log URL -- or, with no id,
+        the status and the reason, the same reading Why runs fail counts
+        (see _root_cause_status). (rows, notes); a read that fails is a
+        note naming SQLite's reason, never "no root cause"."""
+        failed = [{"run_id": str(run_id), "suite": suite, "attempt": str(attempt)} for suite in suites]
+        try:
+            stored, _aliases, markers, notes = self.stores.root_cause_rows()
+            current = [row for row in stored
+                       if _rc_number(row, "rc_scheme") == rc_fingerprint.SCHEME
+                       and _rc_number(row, "rc_tier") == rc_fingerprint.TIER]
+            ids, status = self._root_cause_status(failed, stored, current, markers)
+            by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
+            rows = []
+            for fact in failed:
+                unit = (fact["run_id"], fact["suite"])
+                row = by_unit.get((*unit, _rc_attempt(attempt))) if ids[unit] else None
+                lines = _rc_json(row, "evidence_lines", list) if row else []
+                rows.append({
+                    "suite": fact["suite"],
+                    "rc_id": ids[unit] or "",
+                    "status": status[unit],
+                    "reason": RC_STATUS_REASONS[status[unit]],
+                    "step": row["step"] if row else "",
+                    "classes": ", ".join(_rc_json(row, "classes", list)) if row else "",
+                    "evidence": lines[0] if lines else "",
+                    "source_url": (row.get("source_url") or "") if row else "",
+                })
+            return rows, notes
+        except StoreReadError as error:
+            return [], [f"the root-cause fingerprints could not be read ({error}), so this run's root cause"
+                        " is unknown"]
+
+    @staticmethod
+    def _root_cause_status(failed, stored, current, markers):
+        """(ids, status) of the window's failed runs at their own attempt."""
+        current_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row["rc_id"]
+                           for row in current}
+        any_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])) for row in stored}
+        marker_by_unit = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row["outcome"]
+                          for row in markers}
+        ids, status = {}, {}
+        for fact in failed:
+            unit = (fact["run_id"], fact["suite"])
+            key = (*unit, _rc_attempt(fact["attempt"]))
+            ids[unit] = current_by_unit.get(key)
+            if ids[unit]:
+                status[unit] = "fingerprinted"
+            elif marker_by_unit.get(key) in rc_fingerprint.LANE_OUTCOMES:
+                status[unit] = marker_by_unit[key]
+            elif key in any_by_unit:
+                status[unit] = "older_scheme"
+            else:
+                status[unit] = "not_read"
+        return ids, status
+
+    def _root_cause_registry(self, failed, finished, filters, current, ids):
+        """(rows, notes) over the current-scheme rows; see _root_cause_view.
+        Raises StoreReadError when a row this answer leans on is not what
+        its DDL promises."""
+        notes = []
+        window_ids = sorted({rc_id for rc_id in ids.values() if rc_id})
+        rows_by_id, units_by_id = defaultdict(list), defaultdict(set)
+        for row in current:
+            unit = (str(row["run_id"]), str(row["suite"]))
+            rows_by_id[row["rc_id"]].append(row)
+            units_by_id[row["rc_id"]].add(unit)
+        if not window_ids:
+            return [], notes
+
+        # The whole-store side: the run rows of every unit the window's ids
+        # touch, read light (RUN_LIGHT_COLUMNS) from both stores, so a run
+        # outside the queried window still counts toward the id's
+        # first_seen and counts.
+        scan = sorted({unit[0] for rc_id in window_ids for unit in units_by_id[rc_id]})
+        light_rows, light_notes = self.stores.run_rows_for(scan)
+        notes.extend(light_notes)
+        unit_info = {}
+        for row in light_rows:
+            info = _run_unit_info(row)
+            if info is None:
+                continue
+            unit = (info["run_id"], info["suite"])
+            held = unit_info.get(unit)
+            if held is None or (info["attempt"], info["created_at"]) > (held["attempt"], held["created_at"]):
+                unit_info[unit] = info
+        row_of = {(str(row["run_id"]), str(row["suite"]), _rc_attempt(row["attempt"])): row for row in current}
+        members_by_id, orphans = {}, 0
+        for rc_id in window_ids:
+            members = []
+            for unit in sorted(units_by_id[rc_id]):
+                info = unit_info.get(unit)
+                if info is None:
+                    # The run stores no longer hold the run a fingerprint
+                    # names: missing is said, never silently skipped.
+                    orphans += 1
+                    continue
+                if info["result"] != "failed":
+                    continue  # a re-run that passed owns no id now
+                row = row_of.get((*unit, str(info["attempt"])))
+                if row is None or row["rc_id"] != rc_id:
+                    continue
+                members.append((info, row))
+            members_by_id[rc_id] = members
+        if orphans:
+            notes.append(f"{orphans} root-cause fingerprint row(s) name runs the run stores"
+                         " no longer hold; they are left out of the registry")
+
+        # The same-commit sibling pool: every run that tested a commit one
+        # of the ids failed on -- from the stores, plus the window's own
+        # facts (their tested commit is the parsed one, not the stored head).
+        shas_by_id, scan_shas = {}, set()
+        for rc_id in window_ids:
+            shas = {info["sha"] for info, _ in members_by_id[rc_id] if info["sha"]}
+            shas |= {info["head_sha"] for info, _ in members_by_id[rc_id] if info["head_sha"]}
+            shas_by_id[rc_id] = shas
+            scan_shas |= shas
+        sibling_rows, sibling_notes = self.stores.run_rows_for_shas(scan_shas)
+        notes.extend(sibling_notes)
+        siblings = {}
+        for fact in finished:
+            info = _fact_unit_info(fact)
+            siblings.setdefault((info["run_id"], info["suite"]), info)
+        for row in sibling_rows:
+            info = _run_unit_info(row)
+            if info is None:
+                continue
+            unit = (info["run_id"], info["suite"])
+            held = siblings.get(unit)
+            if held is None or (info["attempt"], info["created_at"]) > (held["attempt"], held["created_at"]):
+                siblings[unit] = info
+        # The hosts that ran any suite run in the window: what "every
+        # host" means for an id seen in it.
+        window_hosts = {host for fact in finished for host in (runner_hosts(fact.get("runner_name") or "") or [""])}
+        facts_by_unit = {(fact["run_id"], fact["suite"]): fact for fact in failed}
+        bundle_context = self._bundle_context(members_by_id)
+
+        rows = []
+        for rc_id in window_ids:
+            members = members_by_id[rc_id]
+            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
+            failed_hosts = sorted({host for info, _ in members
+                                   for host in (runner_hosts(info["runner_name"]) or [""])})
+            same_commit = [info for info in siblings.values()
+                           if (info["run_id"], info["suite"]) not in member_units
+                           and (info["sha"] in shas_by_id[rc_id] or info["head_sha"] in shas_by_id[rc_id])]
+            host_bound = _host_bound(failed_hosts, sorted(window_hosts | set(failed_hosts)), same_commit)
+            newest = max((info for info, _ in members),
+                         key=lambda info: (info["created_at"] or "", info["run_id"]), default=None)
+            example_fact = facts_by_unit.get((newest["run_id"], newest["suite"])) if newest else None
+            example_pass = host_bound.pop("example_pass")
+            representative = max(rows_by_id[rc_id], key=lambda row: (row["computed_at"] or "",
+                                                                    str(row["run_id"]), str(row["suite"])))
+            classes = _rc_json(representative, "classes", list)
+            evidence_lines = _rc_json(representative, "evidence_lines", list)
+            newest_row = dict(members[[info for info, _ in members].index(newest)][1]) if newest else {}
+            created = sorted({info["created_at"] for info, _ in members if info["created_at"]})
+            last_seen = created[-1] if created else ""
+            last = phases.parse_time(last_seen)
+            hosts, suites, prs = defaultdict(int), defaultdict(int), set()
+            for info, _row in members:
+                for host in (runner_hosts(info["runner_name"]) or [""]):
+                    hosts[host] += 1
+                suites[info["suite"]] += 1
+                if info["pr"]:
+                    prs.add(int(info["pr"]))
+            rows.append({
+                "rc_id": rc_id,
+                "tier": rc_fingerprint.TIER,
+                "scheme": rc_fingerprint.SCHEME,
+                "auto": any(str(token).startswith("auto.") for token in classes),
+                "phase": representative["phase"] or "",
+                "step": representative["step"] or "",
+                "classes": classes,
+                "evidence_lines": evidence_lines,
+                "evidence": evidence_lines[0] if evidence_lines else "",
+                "facts": _rc_facts([row for _info, row in members]),
+                "count": len(members),
+                "current_count": sum(1 for fact in failed
+                                     if ids.get((fact["run_id"], fact["suite"])) == rc_id),
+                "first_seen": created[0] if created else "",
+                "last_seen": last_seen,
+                "still_active": last is not None and last >= filters.now - timedelta(hours=RC_ACTIVE_HOURS),
+                "hosts": {host: hosts[host] for host in sorted(hosts)},
+                "host_bound": host_bound,
+                "host_bound_summary": host_bound["summary"],
+                "bundle_context": bundle_context.get(rc_id, []),
+                "bundle_context_summary": _bundle_context_summary(bundle_context.get(rc_id, []), len(members)),
+                "example_runs": {
+                    "failed": [_run_number(newest["run_id"])] if newest else [],
+                    "passed_same_sha": [_run_number(example_pass["run_id"])] if example_pass else [],
+                },
+                "run": _run_number(newest["run_id"]) if newest else None,
+                "details_url": example_fact["details_url"] if example_fact else None,
+                "source_url": newest_row.get("source_url") or "",
+                "affected_prs": sorted(prs),
+                "suites": {suite: suites[suite] for suite in sorted(suites)},
+            })
+        rows.sort(key=lambda row: (-row["current_count"], row["rc_id"]))
+        return rows, notes
+
+    def _bundle_context(self, members_by_id):
+        """{rc_id: [{signature, runs}]}: the artifact-bundle signatures most
+        of an id's failed runs show, the top three by how many of them do.
+        Context beside the id, never part of it: a bundle is the cluster's
+        view and holds what every cluster logs. A bundle store that cannot
+        be read leaves the context empty; the signature table's own notes
+        say why."""
+        units = {(info["run_id"], info["suite"]): ("failed", str(info["attempt"]))
+                 for members in members_by_id.values() for info, _ in members}
+        try:
+            _indexed, rows = self.stores.artifact_signatures(units)
+        except StoreReadError:
+            return {}
+        runs_by_unit_signature = defaultdict(set)
+        for signature, _kind, _phase, run_id, suite, _lines in rows:
+            runs_by_unit_signature[signature].add((run_id, suite))
+        context = {}
+        for rc_id, members in members_by_id.items():
+            member_units = {(info["run_id"], info["suite"]) for info, _ in members}
+            counts = sorted(((len(units_ & member_units), signature)
+                             for signature, units_ in runs_by_unit_signature.items()
+                             if units_ & member_units), key=lambda item: (-item[0], item[1]))
+            context[rc_id] = [{"signature": signature, "runs": count} for count, signature in counts[:3]]
+        return context
+
     # -- tests -------------------------------------------------------------
     def _test_summaries(self, rows, filters):
         """One row per (suite, test) over the window, with the previous
@@ -1652,7 +2449,7 @@ class CIObserveInsights:
                 "delta": change(median, previous_median) if filters.has_previous else None,
                 "last_failed_at": (last_failure or {}).get("created_at") or "",
                 "last_message": (last_failure or {}).get("message") or "",
-                "test_url": test_url(key, filters.days, suite),
+                "test_url": test_url(key, filters, suite),
             })
         return summaries
 
@@ -2049,91 +2846,3 @@ class CIObserveInsights:
             for index, part in enumerate(("setup", "waits", "actions", "teardown")):
                 rows[-1][f"{part}_share"] = ratio(sum(known(index)), total)
         return rows
-
-    # -- incidents -----------------------------------------------------------
-    # The staleness cross-check of the incidents document: how many days the
-    # archive must show a record's suites un-degraded before the record is
-    # asked to close. A diagnosis that outlives its incident is noise -- it
-    # explains pass rates that are no longer its work.
-    INCIDENT_GATE_DAYS = 7
-
-    def _incidents(self, filters, params):
-        """The recorded incidents whose window overlaps this window: the
-        root-cause answers behind a bad-looking pass rate. `unavailable`
-        says why the records could not be read, so an answer of no rows
-        never reads as "nothing ever broke" over a file that was not there.
-        Each served record that claims to be ongoing is cross-checked with
-        the run archive (see _stale_ongoing_notes): a diagnosis is a claim
-        about telemetry, and the archive gets to disagree."""
-        records, notes, unavailable = incidents.load_incidents(self.incidents_file)
-        served = [
-            record
-            for record in records
-            if incidents.overlaps(record, filters.window_from, filters.window_to)
-        ]
-        rows = [incidents.row(record) for record in served]
-        notes = notes + self._stale_ongoing_notes(served, filters)
-        end = f" ending {filters.end}" if filters.end else ""
-        if unavailable:
-            notes = [*notes, unavailable]
-        document = {
-            "population": (
-                f"recorded CI incidents whose window overlaps the last {filters.days} days{end},"
-                " from the git-versioned incidents file"
-            ),
-            "incidents": rows,
-            "notes": notes,
-        }
-        if unavailable:
-            document["unavailable"] = unavailable
-        return document
-
-    def _stale_ongoing_notes(self, records, filters):
-        """One note per served record that claims to be ongoing (window.to
-        open, status identified or ongoing) while the archive shows its
-        suites healthy. The last INCIDENT_GATE_DAYS days are compared with
-        the INCIDENT_GATE_DAYS before them, suite by suite, the same
-        "vs before" the health document computes: a suite at or above its
-        previous-window pass rate has not degraded, and every suite
-        un-degraded asks the record to close or re-verify. A suite the
-        archive cannot rate is missing data, never a healthy zero, so the
-        note says the archive cannot answer instead. It is advisory: the
-        record is served as it is, and it never touches a number."""
-        checked = [
-            record
-            for record in records
-            if record["_to"] is None and record["status"] in incidents.ONGOING_STATUSES
-            and record["suites"]
-        ]
-        if not checked:
-            return []
-        gate_to = filters.window_to
-        gate_from = gate_to - timedelta(days=self.INCIDENT_GATE_DAYS)
-        before_from = gate_to - timedelta(days=2 * self.INCIDENT_GATE_DAYS)
-        facts, _notes = self._window_facts(before_from, gate_to)
-        notes = []
-        for record in checked:
-            missing: list[str] = []
-            degraded = False
-            for suite in record["suites"]:
-                of_suite = [fact for fact in facts if fact["created"] and fact["suite"] == suite]
-                current = self._rates(self._finished(
-                    [fact for fact in of_suite if gate_from <= fact["created"] < gate_to]))["pass_rate"]
-                before = self._rates(self._finished(
-                    [fact for fact in of_suite if before_from <= fact["created"] < gate_from]))["pass_rate"]
-                if current is None or before is None:
-                    missing.append(suite)
-                elif current < before:
-                    degraded = True
-            if degraded:
-                continue
-            if missing:
-                notes.append(
-                    f"incident {record['id']} claims ongoing, but the archive cannot say whether its"
-                    f" suites still degrade: no pass rate for {', '.join(missing)} to compare (the last"
-                    f" {self.INCIDENT_GATE_DAYS} days against the {self.INCIDENT_GATE_DAYS} before them)")
-            else:
-                notes.append(
-                    f"record {record['id']} claims ongoing, but its suites have shown no degradation"
-                    f" since {gate_from:%Y-%m-%d} — close it or re-verify")
-        return notes

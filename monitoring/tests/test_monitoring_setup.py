@@ -132,22 +132,6 @@ def test_every_script_a_container_mounts_is_copied_by_both_central_modes():
             assert source in full, f"--central does not copy {script} ({quadlet.name} mounts it)"
 
 
-def test_the_incidents_file_reaches_the_exporter_container():
-    """The incidents layer is a config file the exporter reads, not a script:
-    the quadlet mounts it (podman refuses a missing source, so a mode that
-    does not copy it stops the exporter on restart) and points the reader at
-    it, and the image carries the YAML parser it reads with."""
-    quadlet = (QUADLETS / "workflow-exporter.container").read_text()
-    assert "config/ci-observe/incidents.yml:/app/incidents.yml:ro,Z" in quadlet
-    assert "Environment=CI_OBSERVE_INCIDENTS_FILE=/app/incidents.yml" in quadlet
-    copy = 'cp "${MONITORING_REPO_DIR}/config/ci-observe/incidents.yml"'
-    for name, block in (("--update-central", update_central_block()),
-                        ("--central", full_install_block())):
-        assert copy in block, f"{name} does not copy the incidents file"
-    containerfile = (MONITORING / "containers" / "Containerfile.workflow-exporter").read_text()
-    assert "pyyaml" in containerfile, "the exporter reads YAML incidents records"
-
-
 def test_both_central_modes_install_the_same_containers():
     update = update_central_block()
     loop = re.search(r"(?ms)for unit in (.*?); do", update).group(1)
@@ -165,6 +149,24 @@ def test_every_ci_observe_timer_runs_after_both_central_modes():
     for timer in sorted(path.name for path in TIMERS.glob("ci-observe-*.timer")):
         assert f"systemctl --user enable --now {timer}" in update, f"--update-central does not enable {timer}"
         assert timer in started, f"--central does not start and enable {timer}"
+
+
+def test_the_alert_recorder_is_deployed_like_the_rollups():
+    """The alert episode recorder runs inside the exporter container (the
+    /data volume where trends.db lives, the host loopback to reach
+    Prometheus), so its script and both its units must be installed by
+    each central mode -- and its service must exec the mounted script the
+    way the spans and logs rollups do, at the minute cadence a 10-20
+    minute alert episode needs to be sampled more than once."""
+    service = (TIMERS / "ci-observe-alerts.service").read_text()
+    timer = (TIMERS / "ci-observe-alerts.timer").read_text()
+    assert "ExecStart=/usr/bin/podman exec workflow-exporter python3 /app/ci_observe_alerts.py" in service
+    assert "After=workflow-exporter.service" in service
+    assert "OnUnitActiveSec=60s" in timer
+    for block, name in ((update_central_block(), "--update-central"), (full_install_block(), "--central")):
+        assert '"${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py"' in block, name
+        assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service"' in block, name
+        assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer"' in block, name
 
 
 def test_every_container_of_the_exporter_image_runs_its_own_program():

@@ -131,7 +131,7 @@ The ci-observe pages were redesigned around four across-runs pages. Built and ch
 - The workflow exporter stores each E2E job's timeline (runner wait, step start and end). `ci_observe_phases.py` maps every step to a phase and every failure to a cause.
 - `ci-observe-trends.timer` runs hourly and reads only runs it has not read; it also archives the suite runs for 90 days. `ci-observe-spans.timer` rolls each recorded run's trace up once into per-test setup, waits, actions and teardown.
 - **Pull requests** gained the window's medians, rebases, reviews, queue ejections and E2E reruns above the one-pull-request detail. `prs.db` keeps 90 days.
-- **Pull requests** gained each pull request's lifecycle: every event (`pr_timeline`), the stretches it spent in each state, review rounds, re-approvals, files changed and the working groups that had to approve; Author and Working groups filters; and the across-pull-request views (every merged pull request as a dot, time to merge per week, where the time goes by working groups and by files, the slowest pull requests stretch by stretch). The backfill reads them with one GraphQL query per pull request on top of the REST calls; GraphQL has its own hourly budget, and the pass stops when fewer than 100 points remain. The working groups need a token that may read the organization's teams (classic: `read:org`; fine-grained: organization permission Members, read-only). Without that, the pass logs one warning, stores everything else, shows the working groups as not measured, and reads those pull requests again once the token can. Rows stored before are read again 100 per pass. To read them all at once, run the one-time catch-up on the central host (re-run it if it stops on the rate limit; it resumes):
+- **Pull requests** gained each pull request's lifecycle: every event (`pr_timeline`), the stretches it spent in each state, review rounds, re-approvals, files changed and the working groups that had to approve; Author and Working groups filters; and the across-pull-request views (every merged pull request as a dot, time to merge per week, where the time goes by working groups and by files, the slowest pull requests stretch by stretch). The backfill reads them with one GraphQL query per pull request on top of the REST calls; GraphQL has its own hourly budget, and the pass stops when fewer than 100 points remain. The working groups need a token that may read the organization's teams (classic: `read:org`; fine-grained: organization permission Members, read-only). Without that, the pass logs one warning, stores everything else, shows the working groups as not measured, and reads those pull requests again once the token can. The timer fires every ten minutes; rows stored before the current record format are read again 15 per repository per pass, straight from the database (an incremental listing cannot see them, and the full pass's 100-per-pass refetch budget is spent newest-first, which would starve the smaller repository for days). To read them all at once, run the one-time catch-up on the central host (re-run it if it stops on the rate limit; it resumes):
 
   ```bash
   podman exec workflow-exporter python3 /app/ci_observe_prs.py --days 90 --refresh-old
@@ -461,6 +461,160 @@ Sync failures fail the workflow. A silent broken sync is worse than a red
 schedule. Cached artifact ZIPs and extracted captures older than 14 days are
 pruned after each run: the data already lives in the backend, and the sync
 window is 24 hours, so nothing a sync still matches is ever deleted.
+
+## The MCP's fleet tools
+
+Three tools answer the fleet questions an investigation needs first, and
+they take no arguments: each is one instant snapshot. `runner_status`
+returns the online/offline/busy/idle totals followed by one row per
+self-hosted runner; `runner_health` returns one row per machine the central
+Prometheus scrapes with node-exporter (up state, CPU, memory, load, uptime,
+the `/` and `/disk1` disks, and the systemd services the CI depends on,
+keyed by their full unit names); `ci_queue` returns the queued and
+in-progress runs org-wide and per repository, both GitHub API rate limits,
+and the runner online/busy totals. The exporter serves them from
+`/api/fleet/runners`, `/api/fleet/hosts` and `/api/fleet/queue`, reading
+the central Prometheus (`CI_OBSERVE_PROMETHEUS_URL`, default
+`http://127.0.0.1:9091`) with pinned instant queries cached for thirty
+seconds. None of this data is in the ci-observe stores — fleet health
+belongs to the CI Fleet folder, and the tools' Grafana URLs open the CI
+Fleet dashboards. A Prometheus the exporter cannot read is a 200 whose
+notes name every query that failed; the tools answer "not answerable" with
+that reason, and a field the query did not answer is null, never zero.
+
+## The alert record, and the windowed answer it exists for
+
+Prometheus only answers what is firing *now*: its `/api/v1/alerts` holds
+the pending and firing alerts and nothing else. During the December 9-12
+CI storm, DiskAlmostFull fired three times on the monitoring host for
+10-20 minute windows, and a later investigation querying the ALERTS series
+with a one-hour step concluded "no alerts fired" — a sampling artifact:
+the alerts were real, but nothing between the steps survived the query. So
+the fleet's alerts are now recorded as they happen.
+
+The recorder is `ci_observe_alerts.py`, run by the `ci-observe-alerts`
+systemd timer about once a minute inside the workflow-exporter container
+(the same arrangement the spans and logs rollups use). Each poll reads
+`/api/v1/alerts` and writes one row per alert *episode* into trends.db's
+`alerts_history`: an alert the next poll still sees refreshes its
+episode's `seen_until` and `state`; a poll that stops seeing it closes the
+episode by silence; a re-firing with a new `activeAt` opens a new one. The
+honest semantics are in the table: `active_since` is Prometheus's own
+`activeAt` — when the alert became active, not when the recorder first
+saw it — and `seen_until` is the last poll that saw it alive, *not* the
+resolve instant (a minutely recorder resolves an episode to within about a
+minute; the row says what was observed, never a guess). The fingerprint is
+the alertname plus the sorted labels that identify what fired (instance,
+job, role, name, unit, store, org, kind, owner, severity, mountpoint); the
+per-series noise (id, os, busy, status, fstype, device) is dropped. A poll
+that could not read Prometheus writes nothing, exits non-zero and records
+no pass — a failed poll must never read as a minute without alerts.
+
+The read side is the exporter's `/api/ci-observe/alerts-history?days=<n>`
+(with the `end` the other windows take), or `?from=<UTC time>&to=<UTC
+time>` -- the CI Fleet pages' time range -- one row per episode whose
+lifetime *overlaps* the window, plus the episode counts per alertname.
+Episodes pruned after the ci-observe retention (90 days). A window the
+record cannot answer as asked (days outside 1 to 90, an unreadable end, a
+window starting before the 90 days, from not before to) is a 400 naming
+why, never answered for another window. Otherwise the document is
+always 200 and always says the recorder's health: a missing table is a
+loud note ("the recorder has never written an episode"), a last poll older
+than its minute cadence allows is a stale note, and a window with no
+episode says since when the record holds episodes and when the recorder
+last polled — so "no alerts fired here" stays distinguishable from "the
+recorder is not running".
+
+The MCP tool `alerts_history` (arguments: `days`, optional `end`) answers
+the same record: the first row counts the episodes per alert name, the
+rest are the episodes newest first. Alerts are fleet health, so the record
+is on the CI Fleet Health Overview: its Alert episodes table reads the
+document over the page's time range, beside the record's own notes, and
+the tool's Grafana URL opens that page over the same window.
+
+## Which hosts the failures lived on
+
+The December 9-12 build failures lived on exactly six of the fifteen
+runner hosts, and finding that took a day of log forensics. It is one
+question now: the `failure_hosts` insight document
+(`/api/ci-observe/failure_hosts`, one of the `CIObserveInsights.KINDS`,
+so it takes the same Window, Suite, Started by and Repository filters as
+the other insight windows) groups a window's finished suite runs by the
+machine they ran on — the host is the part of a fleet runner name before
+the literal `-runner-` (`osac-13-runner-02` is host `osac-13`); a name
+that does not match stays verbatim, and a run with no runner recorded is
+grouped under the empty host with a note saying how many, because missing
+is shown as missing. One row per host: its failed runs, its runs, its
+pass rate (the comparison that tells a broken host from a busy one), one
+count column per failure cause — the same cause and area columns the
+health page's cause table carries — and its share of the window's
+failures, ordered by failing weight. A run whose jobs ran on several
+machines (several comma-joined runner names) counts once on every host it
+ran on, and the notes say when that makes the host rows sum past the
+window's runs.
+
+The facts the documents are built from now carry the runner name the runs
+tables already held (`suite_run_fact.runner_name`); the per-window facts
+cache is keyed by the window alone and lives inside one exporter process,
+so the writer and the reader of the new field always deploy together.
+
+The MCP tool `failure_hosts` takes the same required population as
+`failure_causes` (suite, trigger, repository, days). Its first row totals
+the window, then come the host rows, capped like every list. Why runs fail
+shows the same rows in its Failures by host table, and the tool's Grafana
+URL opens that page over the same population and window.
+
+## Root-cause fingerprints: the same failure, the same id
+
+The question is "do these two failures share the same root cause?", and the
+answer must be checkable. Every failed suite run gets one root-cause id,
+`rc-2.2-<16 hex>`, read from one source: the failed suite-leg job's log on
+GitHub, as GitHub serves it (every line stamped, the workflow's errors
+annotated `##[error]`, each step behind a `##[group]Run` header). The logs
+pass finds the failing step -- the step holding the log's first error
+annotation -- and reads its error classes from that step's own lines: the
+last 40 output lines before the annotations and the specific annotations
+themselves. A curated class wins when one matches (a missing Go module, no
+cluster nodes, a missing namespace or resource, a failed AAP project
+update); otherwise each error line becomes an auto class, the hash of its
+scrubbed text, so a failure nobody has named yet still groups with itself.
+The id is the hash of the failing step's phase, its name and the sorted
+classes, and nothing else: GitHub's own exit messages name nothing, and the
+facts beside the id (fast fail, install attempted, timeout, runner lost,
+build cache served) are stored, counted true, false or unknown, and never
+hashed. The log bundle is context, never the id: the registry shows the
+signature most of an id's runs' bundles hold beside it.
+
+A run whose failing step said nothing beyond GitHub's exit message, whose
+log holds no error annotation, whose listing holds no failed job of its
+suite leg, whose log passed the read bound, or whose stored facts name no
+failed step holds no id, and a marker in `rc_lane_markers` says why. The
+hourly logs pass reads at most 30 failed runs' job logs, newest first; the
+transient outcomes are retried after a day, the final ones only by the
+`--refingerprint` sweep, which reads every failed run of the window without
+a current id. Rows of the earlier scheme (#962's bundle-first ids with their
+tier-1 fallback) are replaced as the pass reaches their runs, and every id
+a run held under it is aliased to the new one in `rc_aliases`, so an old id
+still resolves.
+
+The registry is the `root_causes` block of the failures document, the Root
+causes table on Why runs fail: per id, the failing step, the classes, the
+line the first class was read from with the failing step's log URL, counts
+over the whole store and in the window, first and last seen over the whole
+store, the hosts it failed on and what runs of the same commits did on the
+other hosts ("6/15 hosts; its commit passed on another host", "...ran on 2
+other host(s) and passed on none", "...ran on no other host, so not
+compared"), the bundle context, an example run and the pull requests it
+blocked. Root-cause coverage above it counts the window's failed runs with
+an id, not read yet, read without an id and holding only an earlier
+scheme's id; About these numbers names each reason. The E2E run page shows
+the run's own root cause on its first screen.
+
+same_root_cause resolves each side -- a run number, or a commit's failed
+latest-attempt runs -- to the id each run holds or its reason, and answers
+same, different or partly only when every run on both sides holds an id;
+otherwise unknown, naming each run without one and why. Its answer lists
+both sides' runs and the ids' registry rows, evidence lines included.
 
 ## Acceptance checkpoints
 
