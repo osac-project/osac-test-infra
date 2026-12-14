@@ -43,6 +43,9 @@
       argv: [oc, --request-timeout=15s, get, frrconfigurations.frrk8s.metallb.io, -n, openshift-frr-k8s, -o, yaml]
     - file: bgp-session-states.yaml
       argv: [oc, --request-timeout=15s, get, bgpsessionstates.frrk8s.metallb.io, -n, openshift-frr-k8s, -o, yaml]
+    # Pod and container start times, to compare with when NMState configured the uplink.
+    - file: frr-k8s-pods.yaml
+      argv: [oc, --request-timeout=15s, get, pods, -n, openshift-frr-k8s, -o, yaml]
     # Running interfaces and routes (kernel routes included), to check the uplink address and the
     # connected route to the BGP peer after the NNCP applied.
     - file: node-network-states.yaml
@@ -81,7 +84,10 @@
                 print("<PRIVATE KEY REDACTED>")
                 private_key = "-----END " not in line
                 continue
-            match = key_value.match(line)
+            # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
+            # such a line holds no key, so skip the match. Before this, the FRR
+            # summary redaction ran into the gather step's 10-minute timeout.
+            match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()
                 print(match.group(1) + "<REDACTED>")
@@ -239,7 +245,10 @@
                 print("<PRIVATE KEY REDACTED>")
                 private_key = "-----END " not in line
                 continue
-            match = key_value.match(line)
+            # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
+            # such a line holds no key, so skip the match. Before this, the FRR
+            # summary redaction ran into the gather step's 10-minute timeout.
+            match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()
                 print(match.group(1) + "<REDACTED>")
@@ -334,12 +343,27 @@
         echo "=== pod/$pod: show ip route ==="
         oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show ip route' 2>&1 || true
         echo
+        # zebra's own view of each interface and its addresses: an uplink address missing here
+        # means zebra never learned it, so it holds the prefix only as a kernel (K) route.
+        echo "=== pod/$pod: show interface ==="
+        oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- vtysh -c 'show interface' 2>&1 || true
+        echo
         # frr-k8s runs with host networking, so these are the node's addresses, routes and neighbors.
-        for cmd in 'ip -br link' 'ip -br addr' 'ip route show table all' 'ip neigh'; do
+        # The full address listing keeps flags such as noprefixroute, which decide whether
+        # zebra holds an uplink prefix as connected (C) or only as a kernel route (K).
+        for cmd in 'ip -br link' 'ip -br addr' 'ip addr show' 'ip route show table all' 'ip neigh'; do
           echo "=== pod/$pod (host network): $cmd ==="
           oc --request-timeout=15s exec -n openshift-frr-k8s "$pod" -c frr -- $cmd 2>&1 || true
           echo
         done
+      done
+      # NetworkManager's record of when it configured each interface, to compare with the
+      # FRR pod start (frr-k8s-pods.yaml). Lines about pod veths are left out.
+      for node in $(oc --request-timeout=15s get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        echo "=== node/$node: NetworkManager journal (last 3000 lines, veths left out) ==="
+        timeout 60 oc adm node-logs "$node" -u NetworkManager 2>&1 \
+          | grep -v -E 'device \((veth|[0-9a-f]{15})' | tail -n 3000 || true
+        echo
       done
   environment:
     KUBECONFIG: "{{ kubeconfig_path | default('/root/.kube/config') }}"
@@ -377,7 +401,10 @@
                 print("<PRIVATE KEY REDACTED>")
                 private_key = "-----END " not in line
                 continue
-            match = key_value.match(line)
+            # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
+            # such a line holds no key, so skip the match. Before this, the FRR
+            # summary redaction ran into the gather step's 10-minute timeout.
+            match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()
                 print(match.group(1) + "<REDACTED>")
