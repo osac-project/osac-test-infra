@@ -175,10 +175,11 @@ for i in "${!HOST_VMS[@]}"; do
 
     if ! ip link show "$br" &>/dev/null; then
         sudo ip link add "$br" type bridge
-        sudo ip link set "$br" up
     fi
-    # destroy-caas can keep a bridge while BMaaS uses it, then destroy-fabric
-    # may remove the CaaS veth. Reattach it every run, and fail if it is missing.
+    # BMaaS teardown can leave this bridge down, and destroy-fabric can remove
+    # its CaaS uplink. Bring the reused bridge up and reattach the veth before
+    # the running-VM shortcut so a rerun repairs the existing fabric path.
+    sudo ip link set "$br" up
     sudo ip link set "$veth" master "$br"
 
     if virsh domstate "$vm" 2>/dev/null | grep -q "running"; then

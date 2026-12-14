@@ -97,6 +97,44 @@ ensure_bridge_state_file() {
     rm -f "$state_tmp"
 }
 
+# Atomically replace the ledger with a root-owned 0600 file. Writing through
+# tee -a can recreate a removed ledger with the runner's broader default umask.
+publish_bridge_state_contents() {
+    local contents="$1" state_tmp staging
+    state_tmp="$(mktemp)" || {
+        echo "ERROR: could not create a temporary bridge ledger." >&2
+        return 1
+    }
+    if ! printf '%s\n' "$contents" >"$state_tmp"; then
+        rm -f "$state_tmp"
+        echo "ERROR: could not write the temporary bridge ledger." >&2
+        return 1
+    fi
+    staging="${BRIDGE_STATE_FILE}.pending.$$"
+    if sudo test -L "$staging"; then
+        rm -f "$state_tmp"
+        echo "ERROR: ${staging} is a symlink; refusing to publish the bridge ledger." >&2
+        return 1
+    fi
+    if sudo test -e "$staging" && ! sudo rm -f "$staging"; then
+        rm -f "$state_tmp"
+        echo "ERROR: could not remove stale ledger staging file ${staging}." >&2
+        return 1
+    fi
+    if ! sudo install -m 600 -o root -g root "$state_tmp" "$staging"; then
+        rm -f "$state_tmp"
+        sudo rm -f "$staging" || true
+        echo "ERROR: could not stage a private bridge ledger." >&2
+        return 1
+    fi
+    rm -f "$state_tmp"
+    if ! sudo mv -f "$staging" "$BRIDGE_STATE_FILE"; then
+        sudo rm -f "$staging" || true
+        echo "ERROR: could not atomically publish ${BRIDGE_STATE_FILE}." >&2
+        return 1
+    fi
+}
+
 bridge_alias() {
     local bridge="$1" alias_file="/sys/class/net/${1}/ifalias"
     if ! sudo test -r "$alias_file"; then
@@ -137,7 +175,8 @@ bridge_recorded_alias() {
 }
 
 record_created_bridge() {
-    local bridge="$1" owner_alias="$2" recorded_alias record_status
+    local bridge="$1" owner_alias="$2" recorded_alias record_status replace_existing=0
+    local contents filtered updated
     ensure_bridge_state_file || return 1
     bridge_state_file_is_trusted || return 1
     if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
@@ -155,11 +194,9 @@ record_created_bridge() {
             return 0
         fi
         # The live alias proves this is a new or recovered lab bridge instance.
-        # Retire stale name-only or old-alias rows before recording it.
-        if ! retire_bridge_record "$bridge"; then
-            echo "ERROR: could not replace the stale ownership record for ${bridge}." >&2
-            return 1
-        fi
+        # Replace its stale row in one atomic publish so a failed write keeps
+        # the previous ownership ledger available for cleanup.
+        replace_existing=1
     else
         record_status=$?
         if [[ "$record_status" -ne 1 ]]; then
@@ -167,14 +204,28 @@ record_created_bridge() {
             return 1
         fi
     fi
-    if ! printf '%s|%s\n' "$bridge" "$owner_alias" | sudo tee -a "$BRIDGE_STATE_FILE" >/dev/null; then
-        echo "ERROR: could not record ownership of ${bridge}." >&2
+    if ! contents="$(sudo cat "$BRIDGE_STATE_FILE")"; then
+        echo "ERROR: could not read ${BRIDGE_STATE_FILE}; keeping its ownership records." >&2
         return 1
     fi
+    if [[ "$replace_existing" == 1 ]]; then
+        if ! filtered="$(printf '%s\n' "$contents" | awk -F'|' -v name="$bridge" '$1 != name')"; then
+            echo "ERROR: could not filter the stale ownership row for ${bridge}." >&2
+            return 1
+        fi
+    else
+        filtered="$contents"
+    fi
+    if [[ -n "$filtered" ]]; then
+        updated="${filtered}"$'\n'"${bridge}|${owner_alias}"
+    else
+        updated="${bridge}|${owner_alias}"
+    fi
+    publish_bridge_state_contents "$updated"
 }
 
 retire_bridge_record() {
-    local bridge="$1" contents filtered staging
+    local bridge="$1" contents filtered
     if ! sudo test -e "$BRIDGE_STATE_FILE" && ! sudo test -L "$BRIDGE_STATE_FILE"; then
         return 0
     fi
@@ -194,29 +245,34 @@ retire_bridge_record() {
         fi
         return 0
     fi
-    staging="${BRIDGE_STATE_FILE}.pending.$$"
-    if sudo test -L "$staging"; then
-        echo "ERROR: ${staging} is a symlink; refusing to rewrite the bridge ledger." >&2
-        return 1
+    publish_bridge_state_contents "$filtered"
+}
+
+link_output_contains() {
+    local links="$1" wanted="$2"
+    awk -F': ' -v wanted="$wanted" '
+        {
+            name = $2
+            sub(/:.*/, "", name)
+            sub(/@.*/, "", name)
+            if (name == wanted) found = 1
+        }
+        END { exit !found }
+    ' <<<"$links"
+}
+
+# Return 0 when present, 1 when a successful complete link listing confirms
+# absence, and 2 when the host cannot provide a trustworthy listing.
+bridge_is_present() {
+    local bridge="$1" links
+    if ! links="$(ip -o link show 2>/dev/null)"; then
+        return 2
     fi
-    if sudo test -e "$staging" && ! sudo rm -f "$staging"; then
-        echo "ERROR: could not remove stale ledger staging file ${staging}." >&2
-        return 1
-    fi
-    if ! printf '%s\n' "$filtered" | sudo tee "$staging" >/dev/null; then
-        sudo rm -f "$staging" || true
-        echo "ERROR: could not stage removal of ${bridge} from the bridge ledger." >&2
-        return 1
-    fi
-    if ! sudo chmod 600 "$staging" || ! sudo mv -f "$staging" "$BRIDGE_STATE_FILE"; then
-        sudo rm -f "$staging" || true
-        echo "ERROR: could not publish removal of ${bridge} from the bridge ledger." >&2
-        return 1
-    fi
+    link_output_contains "$links" "$bridge"
 }
 
 remove_created_bridges() {
-    local bridge veth members owner_alias verified_alias links cleanup_failed=0
+    local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status
     local ledger_exists=0 contents=""
     BRIDGE_CLEANUP_ACTIVE=1
     if ! command -v ip >/dev/null 2>&1; then
@@ -229,15 +285,7 @@ remove_created_bridges() {
         return 1
     fi
     for veth in "${VETHS[@]}"; do
-        if awk -F': ' -v wanted="$veth" '
-            {
-                name = $2
-                sub(/:.*/, "", name)
-                sub(/@.*/, "", name)
-                if (name == wanted) found = 1
-            }
-            END { exit !found }
-        ' <<< "$links"; then
+        if link_output_contains "$links" "$veth"; then
             echo "ERROR: ${veth} still exists; leaving host bridges and sysctls for the active fabric." >&2
             return 1
         fi
@@ -267,7 +315,12 @@ remove_created_bridges() {
     fi
 
     for bridge in "${BRIDGES[@]}"; do
-        if ! ip link show "$bridge" >/dev/null 2>&1; then
+        if bridge_is_present "$bridge"; then
+            bridge_status=0
+        else
+            bridge_status=$?
+        fi
+        if [[ "$bridge_status" -eq 1 ]]; then
             if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
                 if ! retire_bridge_record "$bridge"; then
                     cleanup_failed=1
@@ -275,6 +328,11 @@ remove_created_bridges() {
                 fi
                 info "The recorded lab bridge ${bridge} is already absent."
             fi
+            continue
+        fi
+        if [[ "$bridge_status" -ne 0 ]]; then
+            echo "ERROR: could not confirm whether ${bridge} is absent; keeping its ownership record." >&2
+            cleanup_failed=1
             continue
         fi
         if ! owner_alias="$(bridge_alias "$bridge")"; then
@@ -325,11 +383,15 @@ remove_created_bridges() {
         fi
         if [[ "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
             if ! sudo ip link delete "$bridge"; then
-                if ip link show "$bridge" >/dev/null 2>&1; then
+                if bridge_is_present "$bridge"; then
                     echo "ERROR: could not remove lab-created bridge ${bridge}; keeping its owner alias and ledger record for retry." >&2
                     cleanup_failed=1
                 else
-                    if ! retire_bridge_record "$bridge"; then
+                    bridge_status=$?
+                    if [[ "$bridge_status" -ne 1 ]]; then
+                        echo "ERROR: could not confirm whether ${bridge} was removed; keeping its ownership record." >&2
+                        cleanup_failed=1
+                    elif ! retire_bridge_record "$bridge"; then
                         cleanup_failed=1
                     else
                         info "${bridge} was already absent after the delete command failed."
@@ -337,8 +399,15 @@ remove_created_bridges() {
                 fi
                 continue
             fi
-            if ip link show "$bridge" >/dev/null 2>&1; then
+            if bridge_is_present "$bridge"; then
                 echo "ERROR: ${bridge} remains after the delete command; keeping its ledger record for retry." >&2
+                cleanup_failed=1
+                continue
+            else
+                bridge_status=$?
+            fi
+            if [[ "$bridge_status" -ne 1 ]]; then
+                echo "ERROR: could not confirm ${bridge} was removed; keeping its ownership record." >&2
                 cleanup_failed=1
                 continue
             fi
@@ -604,10 +673,8 @@ restore_host_bridge_sysctls() {
         fi
         return 1
     fi
-    if ! sudo -n true; then
-        echo "ERROR: cannot inspect ${STATE_FILE}; sudo is required." >&2
-        return 1
-    fi
+    # Do not probe sudo with `true`: scoped runners grant named commands only.
+    # The first privileged operation below reports the specific access failure.
     local has_sysctl_state=0 bridge_cleanup_status=0
     if [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]]; then
         has_sysctl_state=1

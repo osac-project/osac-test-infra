@@ -59,7 +59,7 @@ done
 [[ -n "$FULFILLMENT_HOST" ]] \
     || die "The Fulfillment internal API route did not become available in ${OSAC_NAMESPACE}."
 API_BASE="https://${FULFILLMENT_HOST}/api/private/v1"
-tls_status="$(curl --cacert "$FULFILLMENT_CA_FILE" --connect-timeout 5 --max-time 10 \
+tls_status="$(curl --disable --cacert "$FULFILLMENT_CA_FILE" --connect-timeout 5 --max-time 10 \
     --silent --show-error --output /dev/null --write-out '%{http_code}' \
     "${API_BASE}/external_ip_pools")" \
     || die "TLS verification failed for the Fulfillment internal API route."
@@ -74,7 +74,8 @@ unset api_token
 # Return the HTTP status and write each response to a private temporary file.
 api_request() {
     local method="$1" path="$2" response_file="$3" body="${4:-}"
-    local -a args=(--config "$AUTH_CONFIG" --cacert "$FULFILLMENT_CA_FILE"
+    # --disable must be first so a runner's .curlrc cannot weaken TLS checks.
+    local -a args=(--disable --config "$AUTH_CONFIG" --cacert "$FULFILLMENT_CA_FILE"
         --connect-timeout 5 --max-time 30 --silent --show-error
         --output "$response_file" --write-out '%{http_code}' --request "$method"
         --header 'Accept: application/json')
@@ -87,10 +88,11 @@ api_request() {
 # Reuse an existing pool by name, or choose a non-overlapping /24 from the
 # reserved benchmarking range. An explicit CIDR can be supplied for a lab.
 info "Checking for the shared BMaaS bootstrap ExternalIPPool..."
-# Fetch bounded pages until every pool reported by the API is collected. Advance
-# by the number of records actually returned so a server-side cap cannot leave
-# gaps; fail if a short page is followed by a missing page or a changed total.
-POOL_ITEMS="[]"
+# Fetch bounded pages into a private file until every pool reported by the API
+# is collected. Keeping the combined list on disk avoids shell argument and
+# environment size limits as the number of pools grows.
+POOL_ITEMS_FILE="${TMP_DIR}/external-ip-pools-all.json"
+printf '[]\n' >"$POOL_ITEMS_FILE"
 POOL_TOTAL=""
 pool_offset=0
 pool_page=0
@@ -102,9 +104,8 @@ while :; do
         || die "Could not list ExternalIPPools at offset ${pool_offset}."
     [[ "$http_code" == 200 ]] \
         || die "ExternalIPPool lookup at offset ${pool_offset} returned HTTP ${http_code}."
-    page_items="$(jq -ce '.items // [] | select(type == "array")' "$POOL_LIST_FILE")" \
+    page_count="$(jq -er '.items // [] | select(type == "array") | length' "$POOL_LIST_FILE")" \
         || die "Fulfillment returned an invalid ExternalIPPool page."
-    page_count="$(jq -er 'length' <<<"$page_items")"
     page_total="$(jq -er '.total | numbers' "$POOL_LIST_FILE")" \
         || die "Fulfillment omitted the ExternalIPPool total count."
     if [[ -z "$POOL_TOTAL" ]]; then
@@ -114,37 +115,40 @@ while :; do
     fi
     ((page_count > 0 || pool_offset >= POOL_TOTAL)) \
         || die "ExternalIPPool page at offset ${pool_offset} was empty before total ${POOL_TOTAL}."
-    POOL_ITEMS="$(jq -cn --argjson current "$POOL_ITEMS" --argjson next "$page_items" '$current + $next')"
+    merged_pool_file="${TMP_DIR}/external-ip-pools-merged.json"
+    jq -s '.[0] + .[1].items' "$POOL_ITEMS_FILE" "$POOL_LIST_FILE" >"$merged_pool_file" \
+        || die "Could not add ExternalIPPool page ${pool_page} to the collected list."
+    mv "$merged_pool_file" "$POOL_ITEMS_FILE" \
+        || die "Could not publish the collected ExternalIPPool page ${pool_page}."
     pool_offset=$((pool_offset + page_count))
     ((pool_offset >= POOL_TOTAL)) && break
 done
 [[ "$pool_offset" == "$POOL_TOTAL" ]] \
     || die "Collected ${pool_offset} ExternalIPPools, but the API reports ${POOL_TOTAL}."
-POOL_MATCHES="$(jq -ce --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)]' <<<"$POOL_ITEMS")"
-POOL_COUNT="$(jq -er 'length' <<<"$POOL_MATCHES")"
+POOL_COUNT="$(jq -er --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)] | length' "$POOL_ITEMS_FILE")"
 ((POOL_COUNT <= 1)) || die "More than one pool is named ${POOL_NAME}."
 
 # Validate an explicit override before either the reuse or create path. Ignore
 # the named pool itself here so a matching existing CIDR can be reused below.
 VALIDATED_REQUESTED_POOL_CIDR=""
 if [[ -n "$REQUESTED_POOL_CIDR" ]]; then
-    if ! VALIDATED_REQUESTED_POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" \
-        python3 - "$REQUESTED_POOL_CIDR" "$POOL_NAME" <<'PY'
+    if ! VALIDATED_REQUESTED_POOL_CIDR="$(python3 - "$REQUESTED_POOL_CIDR" "$POOL_NAME" "$POOL_ITEMS_FILE" <<'PY'
 import ipaddress
 import json
-import os
 import sys
 
 # Require a canonical IPv4 /24 and reject overlaps with every other pool before
 # reusing or creating the named shared bootstrap pool.
-requested, pool_name = sys.argv[1:]
+requested, pool_name, pool_items_file = sys.argv[1:]
 try:
     candidate = ipaddress.ip_network(requested, strict=True)
 except ValueError as error:
     raise SystemExit(f"AGENTLESS_NET_BOOTSTRAP_POOL_CIDR is invalid: {error}") from error
 if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 24:
     raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR must be an IPv4 /24")
-for pool in json.loads(os.environ["POOL_LIST_JSON"]):
+with open(pool_items_file, encoding="utf-8") as pool_file:
+    pools = json.load(pool_file)
+for pool in pools:
     if pool.get("metadata", {}).get("name") == pool_name:
         continue
     cidrs = pool.get("spec", {}).get("cidrs")
@@ -166,27 +170,33 @@ PY
 fi
 
 if ((POOL_COUNT == 1)); then
-    jq -e '.[0].metadata.tenant == "shared" and
-        (.[0].spec.cidrs | type == "array" and length == 1) and
-        (.[0].spec.ipFamily == "IP_FAMILY_IPV4" or .[0].spec.ipFamily == "IPv4" or
-         .[0].spec.ip_family == "IP_FAMILY_IPV4")' <<<"$POOL_MATCHES" >/dev/null \
+    jq -e --arg name "$POOL_NAME" '
+        [.[] | select(.metadata.name == $name)] as $matches |
+        ($matches | length == 1) and
+        $matches[0].metadata.tenant == "shared" and
+        ($matches[0].spec.cidrs | type == "array" and length == 1) and
+        ($matches[0].spec.ipFamily == "IP_FAMILY_IPV4" or
+         $matches[0].spec.ipFamily == "IPv4" or
+         $matches[0].spec.ip_family == "IP_FAMILY_IPV4")' "$POOL_ITEMS_FILE" >/dev/null \
         || die "Existing pool ${POOL_NAME} is not a single-CIDR shared IPv4 pool."
-    POOL_CIDR="$(jq -er '.[0].spec.cidrs[0]' <<<"$POOL_MATCHES")"
-    POOL_ID="$(jq -er '.[0].id' <<<"$POOL_MATCHES")"
+    POOL_CIDR="$(jq -er --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)][0].spec.cidrs[0]' "$POOL_ITEMS_FILE")"
+    POOL_ID="$(jq -er --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)][0].id' "$POOL_ITEMS_FILE")"
     if [[ -n "$VALIDATED_REQUESTED_POOL_CIDR" && "$POOL_CIDR" != "$VALIDATED_REQUESTED_POOL_CIDR" ]]; then
         die "Existing pool ${POOL_NAME} uses ${POOL_CIDR}, not the requested ${VALIDATED_REQUESTED_POOL_CIDR}."
     fi
 else
     if [[ -n "$VALIDATED_REQUESTED_POOL_CIDR" ]]; then
         POOL_CIDR="$VALIDATED_REQUESTED_POOL_CIDR"
-    elif ! POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" python3 - <<'PY'
+    elif ! POOL_CIDR="$(python3 - "$POOL_ITEMS_FILE" <<'PY'
 import ipaddress
 import json
-import os
+import sys
 
 # Reserve all existing pool ranges before choosing the lab's /24.
 reserved = []
-for pool in json.loads(os.environ["POOL_LIST_JSON"]):
+with open(sys.argv[1], encoding="utf-8") as pool_file:
+    pools = json.load(pool_file)
+for pool in pools:
     cidrs = pool.get("spec", {}).get("cidrs")
     if not isinstance(cidrs, list):
         raise SystemExit(
@@ -230,14 +240,27 @@ for ((attempt = 1; attempt <= 60; attempt++)); do
     POOL_STATUS_FILE="${TMP_DIR}/external-ip-pool-status.json"
     http_code="$(api_request GET "/external_ip_pools/${POOL_ID}" "$POOL_STATUS_FILE")" \
         || die "Could not read ExternalIPPool ${POOL_ID} status."
-    if [[ "$http_code" == 200 ]]; then
-        pool_state="$(jq -r '.status.state // .object.status.state // ""' "$POOL_STATUS_FILE")"
-        case "$pool_state" in
-            EXTERNAL_IP_POOL_STATE_READY|Ready) POOL_READY=true; break ;;
-            EXTERNAL_IP_POOL_STATE_FAILED|EXTERNAL_IP_POOL_STATE_DELETE_FAILED)
-                die "ExternalIPPool ${POOL_ID} entered failure state ${pool_state}." ;;
-        esac
-    fi
+    case "$http_code" in
+        200)
+            pool_state="$(jq -r '.status.state // .object.status.state // ""' "$POOL_STATUS_FILE")"
+            case "$pool_state" in
+                EXTERNAL_IP_POOL_STATE_READY|Ready) POOL_READY=true; break ;;
+                EXTERNAL_IP_POOL_STATE_FAILED|EXTERNAL_IP_POOL_STATE_DELETE_FAILED)
+                    die "ExternalIPPool ${POOL_ID} entered failure state ${pool_state}." ;;
+            esac
+            ;;
+        408|429|5??)
+            if ((attempt % 6 == 0)); then
+                info "ExternalIPPool status returned transient HTTP ${http_code}; retrying."
+            fi
+            sleep 10
+            continue
+            ;;
+        4??)
+            die "ExternalIPPool ${POOL_ID} status lookup returned non-retryable HTTP ${http_code}." ;;
+        *)
+            die "ExternalIPPool ${POOL_ID} status lookup returned unexpected HTTP ${http_code}." ;;
+    esac
     if ((attempt % 6 == 0)); then
         info "ExternalIPPool is still provisioning (attempt ${attempt}/60)."
     fi
