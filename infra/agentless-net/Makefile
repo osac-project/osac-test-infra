@@ -63,6 +63,11 @@ deploy-fabric:
 	@echo "=== Deploying containerlab topology, configuring switches, BGP ==="
 	$(SCRIPTS)/deploy-fabric.sh
 
+# Prepare provider networking after the fabric and its AAP inventory are ready.
+prepare-bmaas-networking:
+	@echo "=== Ensuring the shared pool and BMaaS tenant default networking are ready ==="
+	$(SCRIPTS)/prepare-bmaas-networking.sh
+
 setup-caas:
 	@echo "=== Registering host type, creating InfraEnv, booting VMs, approving agents ==="
 	$(SCRIPTS)/setup-caas.sh
@@ -99,7 +104,7 @@ gather-e2e:
 
 # ─── .PHONY ────────────────────────────────────────────────────────
 
-.PHONY: setup-infra deploy-ocp deploy-osac deploy-fabric \
+.PHONY: setup-infra deploy-ocp deploy-osac deploy-fabric prepare-bmaas-networking \
         setup-caas test-e2e \
         destroy-osac destroy-ocp destroy-fabric destroy-caas \
         gather-infra gather-e2e

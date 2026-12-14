@@ -19,11 +19,15 @@ order -- `setup-infra`, `deploy-ocp` (SNO from the cached snapshot),
 `build-osac-images` (the four OSAC components built at this commit and loaded
 onto the node), `deploy-osac` (the `bmaas-ci` profile plus
 `values-bmaas-overlay.yaml`, so OSAC and the bare-metal fulfillment operator
-run), `deploy-fabric` (the containerlab topology, the host bridges and the
-net-node DHCP supervisor) -- then it confirms OSAC, the `bmf` deployment and
-all four fabric containers are up, and tears the runner down. Each stage is its
-own step with its own time limit, and its output is kept, so a failed run shows
-which stage stopped it and why.
+run), `deploy-fabric` (the containerlab topology, host bridges, net-node DHCP
+supervisor, and password-free AAP inventory and SSH credential in
+`network-fulfillment-ig`), and `prepare-bmaas-networking` (a shared
+ExternalIPPool and the installation tenant's `DefaultNetworkingReady`
+condition) -- then it confirms OSAC, the `bmf` deployment and all four fabric
+containers are up, and tears the runner down. Setup installs and verifies the
+OpenShift client, Helm, and the pinned `cluster-tool` release before booting
+SNO. Each stage is its own step with its own time limit, and its output is
+kept, so a failed run shows which stage stopped it and why.
 
 The lab it leaves behind is one bare-metal host:
 
@@ -38,3 +42,8 @@ The lab it leaves behind is one bare-metal host:
 
 It creates no virtual BMH and no BMI yet. Those steps are added on top, and
 this file grows with them.
+
+The host bootstrap is shared: both variants need `cluster-tool`, `oc`, and
+Helm to boot SNO and install OSAC. Go, grpcurl and uv are installed only for
+the BMaaS flow; CaaS-specific setup and teardown scripts are unchanged by this
+deployment step.

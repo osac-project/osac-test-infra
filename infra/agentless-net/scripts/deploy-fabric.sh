@@ -38,6 +38,165 @@ BGP_UPSTREAM_AS=65000
 
 info() { echo "==> $*"; }
 
+# AAP networking jobs read their password-free host inventory from this
+# ConfigMap and their SSH private key from the matching Secret. The
+# agentless-net-inventory ConfigMap below is only used by this lab's scripts.
+configure_aap_network_fulfillment() (
+    set -euo pipefail
+    umask 077
+
+    local temp_dir secret_json private_key_file public_key_file private_key_b64 public_key
+    local key_type key_data secret_patch inventory_json configmap_patch current_configmap
+    local switch switch_key_state pending_diff attempt
+    local aap_secret_name="network-fulfillment-ig"
+    local aap_inventory_key="AGENTLESS_NET_VN_INVENTORY"
+    local aap_ssh_key_name="AGENTLESS_NET_SSH_PRIVATE_KEY"
+    local switch_key_id="osac_agentless_net_aap"
+
+    temp_dir="$(mktemp -d)"
+    trap 'rm -rf "$temp_dir"' EXIT
+    private_key_file="${temp_dir}/agentless-net-aap"
+    public_key_file="${private_key_file}.pub"
+
+    # Helm creates the instance-group settings and secrets with the BMaaS profile.
+    secret_json=""
+    for ((attempt = 1; attempt <= 60; attempt++)); do
+        if secret_json="$(oc get secret "$aap_secret_name" -n "$OSAC_NAMESPACE" -o json 2>/dev/null)" \
+            && oc get configmap "$aap_secret_name" -n "$OSAC_NAMESPACE" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 5
+    done
+    [[ -n "$secret_json" ]] \
+        || { echo "ERROR: OSAC did not create network-fulfillment-ig AAP settings and secrets." >&2; exit 1; }
+
+    # Reuse a valid key on redeploy; create one only when the chart's Secret has no key yet.
+    private_key_b64="$(jq -r --arg name "$aap_ssh_key_name" '.data[$name] // ""' <<<"$secret_json")"
+    if [[ -n "$private_key_b64" ]]; then
+        if ! printf '%s' "$private_key_b64" | base64 -d >"$private_key_file" \
+            || ! ssh-keygen -y -f "$private_key_file" >"$public_key_file" 2>/dev/null; then
+            echo "ERROR: network-fulfillment-ig contains an invalid AgentlessNet SSH key; refusing to replace it." >&2
+            exit 1
+        fi
+        info "Reusing the existing AAP AgentlessNet SSH key."
+    else
+        info "Creating an SSH key for password-free AAP access to the AgentlessNet network node and switches..."
+        ssh-keygen -q -t ed25519 -N '' -C osac-agentless-net-aap -f "$private_key_file"
+        chmod 0600 "$private_key_file" "$public_key_file"
+        private_key_b64="$(base64 -w0 "$private_key_file")"
+        secret_patch="${temp_dir}/network-fulfillment-secret-patch.json"
+        jq -n --arg key "$aap_ssh_key_name" --arg value "$private_key_b64" \
+            '{data:{($key):$value}}' >"$secret_patch"
+        oc patch secret "$aap_secret_name" -n "$OSAC_NAMESPACE" \
+            --type=merge --patch-file="$secret_patch" >/dev/null
+        secret_json="$(oc get secret "$aap_secret_name" -n "$OSAC_NAMESPACE" -o json)"
+        jq -e --arg key "$aap_ssh_key_name" --arg expected "$private_key_b64" \
+            '.data[$key] == $expected' <<<"$secret_json" >/dev/null \
+            || { echo "ERROR: network-fulfillment-ig did not retain the AgentlessNet SSH key." >&2; exit 1; }
+    fi
+    chmod 0600 "$private_key_file" "$public_key_file"
+    public_key="$(<"$public_key_file")"
+    read -r key_type key_data _ <"$public_key_file" \
+        || { echo "ERROR: could not read the generated AAP SSH public key." >&2; exit 1; }
+
+    # Install the public half on the Linux network node; keep the private half in the AAP Secret.
+    docker exec "$NET_NODE" sh -c '
+        set -eu
+        public_key=$1
+        mkdir -p /root/.ssh
+        chmod 0700 /root/.ssh
+        touch /root/.ssh/authorized_keys
+        grep -Fqx "$public_key" /root/.ssh/authorized_keys \
+            || printf "%s\n" "$public_key" >> /root/.ssh/authorized_keys
+        chmod 0600 /root/.ssh/authorized_keys
+    ' sh "$public_key"
+
+    # NVUE owns the Cumulus SSH key configuration; writing authorized_keys directly
+    # would be lost when a later switch configuration is applied.
+    for switch in "${SWITCHES[@]}"; do
+        switch_key_state="$(docker exec "$switch" nv show system aaa user cumulus ssh authorized-key --output json)" \
+            || { echo "ERROR: could not inspect the SSH keys on ${switch}." >&2; exit 1; }
+        if jq -e --arg id "$switch_key_id" 'has($id)' <<<"$switch_key_state" >/dev/null; then
+            jq -e --arg id "$switch_key_id" --arg key "$key_data" --arg type "$key_type" \
+                '.[$id].key == $key and .[$id].type == $type' \
+                <<<"$switch_key_state" >/dev/null \
+                || { echo "ERROR: ${switch} already has a different AAP SSH key with ID ${switch_key_id}; preserving it." >&2; exit 1; }
+            continue
+        fi
+
+        pending_diff="$(docker exec "$switch" nv config diff --output commands)" \
+            || { echo "ERROR: could not inspect pending NVUE changes on ${switch}." >&2; exit 1; }
+        [[ -z "$pending_diff" ]] \
+            || { echo "ERROR: ${switch} has pending NVUE changes; refusing to apply the AAP SSH key with them." >&2; exit 1; }
+        docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
+            "$switch_key_id" key "$key_data"
+        docker exec "$switch" nv set system aaa user cumulus ssh authorized-key \
+            "$switch_key_id" type "$key_type"
+        docker exec "$switch" nv config apply --assume-yes
+        switch_key_state="$(docker exec "$switch" nv show system aaa user cumulus ssh authorized-key --output json)"
+        jq -e --arg id "$switch_key_id" --arg key "$key_data" --arg type "$key_type" \
+            '.[$id].key == $key and .[$id].type == $type' \
+            <<<"$switch_key_state" >/dev/null \
+            || { echo "ERROR: ${switch} did not retain the AAP SSH key." >&2; exit 1; }
+    done
+
+    # The JSON inventory is valid YAML for Ansible and contains connection details only.
+    inventory_json="$(jq -cn \
+        --arg node "clab-agentless-net-lab-net-node" --arg node_ip "${MGMT_PREFIX}.30" \
+        --arg leaf1 "clab-agentless-net-lab-leaf-1" --arg leaf1_ip "${MGMT_PREFIX}.11" \
+        --arg leaf2 "clab-agentless-net-lab-leaf-2" --arg leaf2_ip "${MGMT_PREFIX}.12" '
+        {
+          all: {
+            vars: {ansible_ssh_common_args:"-o StrictHostKeyChecking=accept-new"},
+            children: {
+              net_nodes: {hosts: {($node): {
+                ansible_host:$node_ip, ansible_user:"root", ansible_port:22
+              }}},
+              switches: {hosts: {
+                ($leaf1): {
+                  ansible_host:$leaf1_ip, ansible_user:"cumulus",
+                  ansible_network_os:"cumulus", trunk_ports:["swp1","swp3","swp4"]
+                },
+                ($leaf2): {
+                  ansible_host:$leaf2_ip, ansible_user:"cumulus",
+                  ansible_network_os:"cumulus", trunk_ports:["swp1"]
+                }
+              }}
+            }
+          }
+        }')" \
+        || { echo "ERROR: could not build the password-free AAP inventory." >&2; exit 1; }
+    configmap_patch="${temp_dir}/network-fulfillment-configmap-patch.json"
+    jq -n --arg key "$aap_inventory_key" --arg value "$inventory_json" \
+        '{data:{($key):$value}}' >"$configmap_patch"
+    oc patch configmap "$aap_secret_name" -n "$OSAC_NAMESPACE" \
+        --type=merge --patch-file="$configmap_patch" >/dev/null
+    current_configmap="$(oc get configmap "$aap_secret_name" -n "$OSAC_NAMESPACE" -o json)"
+    jq -e --arg key "$aap_inventory_key" --arg expected "$inventory_json" \
+        '.data[$key] == $expected' <<<"$current_configmap" >/dev/null \
+        || { echo "ERROR: network-fulfillment-ig did not retain the AgentlessNet inventory." >&2; exit 1; }
+
+    # Confirm the worker credential opens SSH to every host named in that inventory.
+    for switch in "${SWITCHES[@]}"; do
+        local switch_ip
+        if [[ "$switch" == *leaf-1 ]]; then
+            switch_ip="${MGMT_PREFIX}.11"
+        else
+            switch_ip="${MGMT_PREFIX}.12"
+        fi
+        ssh -i "$private_key_file" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=${temp_dir}/known_hosts" \
+            -o ConnectTimeout=5 "cumulus@${switch_ip}" true \
+            || { echo "ERROR: the AAP SSH key cannot connect to ${switch}." >&2; exit 1; }
+    done
+    ssh -i "$private_key_file" -o BatchMode=yes -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=${temp_dir}/known_hosts" \
+        -o ConnectTimeout=5 "root@${MGMT_PREFIX}.30" true \
+        || { echo "ERROR: the AAP SSH key cannot connect to the AgentlessNet network node." >&2; exit 1; }
+
+    info "AAP network-fulfillment-ig now has a password-free AgentlessNet inventory and working SSH credential."
+)
+
 prepare_bridge_pid=""
 forward_prepare_signal() {
     local signal="$1" status="$2" child_pid="${prepare_bridge_pid:-$!}"
@@ -297,6 +456,12 @@ KUBECONFIG="$KUBECONFIG" oc create configmap agentless-net-inventory \
     --dry-run=client -o yaml | \
     KUBECONFIG="$KUBECONFIG" oc apply -f -
 rm -f "$RESOLVED_INVENTORY"
+
+# BMaaS AAP networking workers read their inventory and SSH key from
+# network-fulfillment-ig. Configure that contract only for this BMaaS lab.
+if [[ "${DEPLOY_SUITE:-caas}" == "bmaas" ]]; then
+    configure_aap_network_fulfillment
+fi
 
 # Host bridges are needed by a later virtual BMH step, not by this fabric
 # deployment. Prepare them last so an earlier switch, route, or inventory error

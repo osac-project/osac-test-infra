@@ -342,9 +342,11 @@ jobs:
       - name: Install agentless-net prerequisites
         timeout-minutes: 30
         shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
         run: |
           set -euo pipefail
-          # Install host tools and cache the SNO image used by the next step.
+          # Install common host tools, BMaaS-only reference tools, and cache the SNO image.
           if ! make -C infra/agentless-net setup-infra 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::setup-infra failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
@@ -363,10 +365,11 @@ jobs:
             exit 1
           fi
 
-      # The BMaaS profile installs OSAC from the component images built at this
-      # commit, not from published tags. The script resolves the ref once, so
-      # the images and the chart are the same commit even if the branch moves
-      # during the run, and writes the four image names for the next step.
+      # Before Helm, deploy-osac enables Ironic to watch all namespaces and
+      # waits for the Metal3 pods and BMH webhook. It then installs the BMaaS
+      # profile from images built at this commit, not from published tags.
+      # The script resolves the source ref once and writes the image names for
+      # the install, so the chart and images cannot drift during the run.
       - name: Build and load OSAC component images
         id: images
         timeout-minutes: 30
@@ -426,6 +429,24 @@ jobs:
           # Configure the AgentlessNet switches, host bridges, and net-node DHCP service.
           if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::deploy-fabric failed. Last lines of its output:"
+            tail -n 60 "$DEPLOY_LOG" || true
+            exit 1
+          fi
+
+      # Tenant onboarding needs a Ready shared pool. Wait for its provider job
+      # and DefaultNetworkingReady before declaring the BMaaS lab ready.
+      - name: Prepare BMaaS default networking
+        timeout-minutes: 60
+        shell: bash
+        env:
+          DEPLOY_SUITE: bmaas
+          OSAC_NAMESPACE: osac-e2e-ci
+          OSAC_TENANT: osac-e2e-ci
+        run: |
+          set -euo pipefail
+          # Create or reuse the shared bootstrap pool, then wait for tenant networking readiness.
+          if ! make -C infra/agentless-net prepare-bmaas-networking 2>&1 | tee "$DEPLOY_LOG"; then
+            echo "::error::BMaaS default networking preparation failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true
             exit 1
           fi

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+#
+# Create the shared pool required by the BMaaS installation tenant, then wait
+# for its default network. The BMI flow is a later PR; this prepares only the
+# networking prerequisites for that flow.
+#
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INFRA_DIR="${SCRIPT_DIR}/.."
+OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
+OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}"
+POOL_NAME="${AGENTLESS_NET_BOOTSTRAP_POOL_NAME:-agentless-network-bootstrap}"
+REQUESTED_POOL_CIDR="${AGENTLESS_NET_BOOTSTRAP_POOL_CIDR:-}"
+
+info() { printf '==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ "${DEPLOY_SUITE:-}" == "bmaas" ]] \
+    || die "prepare-bmaas-networking is only valid for DEPLOY_SUITE=bmaas."
+
+# Use the kubeconfig recorded for the SNO this workflow has just deployed.
+# shellcheck source=use-kubeconfig.sh
+source "${SCRIPT_DIR}/use-kubeconfig.sh"
+use_kubeconfig "${INFRA_DIR}/.mgmt-network"
+require_recorded_cluster
+
+for tool in curl jq python3 oc; do
+    command -v "$tool" >/dev/null 2>&1 || die "Required networking tool '${tool}' is missing."
+done
+[[ "$OSAC_TENANT" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
+    || die "OSAC_TENANT must be a Kubernetes-style name."
+[[ "$POOL_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
+    || die "AGENTLESS_NET_BOOTSTRAP_POOL_NAME must be a Kubernetes-style name."
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+AUTH_CONFIG="${TMP_DIR}/curl-auth.conf"
+
+# The internal API route uses the cluster's private certificate chain. Keep
+# the service-account token in a mode-0600 curl config file, away from argv.
+FULFILLMENT_HOST=""
+for ((attempt = 1; attempt <= 60; attempt++)); do
+    FULFILLMENT_HOST="$(KUBECONFIG="$KUBECONFIG" oc get route fulfillment-internal-api \
+        -n "$OSAC_NAMESPACE" -o jsonpath='{.status.ingress[0].host}' 2>/dev/null || true)"
+    [[ -n "$FULFILLMENT_HOST" ]] && break
+    sleep 5
+done
+[[ -n "$FULFILLMENT_HOST" ]] \
+    || die "The Fulfillment internal API route did not become available in ${OSAC_NAMESPACE}."
+
+api_token="$(KUBECONFIG="$KUBECONFIG" oc create token admin -n "$OSAC_NAMESPACE" --duration=1h)" \
+    || die "Could not create a short-lived token for the private Fulfillment API."
+printf 'header = "Authorization: Bearer %s"\n' "$api_token" >"$AUTH_CONFIG"
+chmod 0600 "$AUTH_CONFIG"
+unset api_token
+API_BASE="https://${FULFILLMENT_HOST}/api/private/v1"
+
+# Return the HTTP status and write each response to a private temporary file.
+api_request() {
+    local method="$1" path="$2" response_file="$3" body="${4:-}"
+    local -a args=(--config "$AUTH_CONFIG" --silent --show-error --insecure
+        --output "$response_file" --write-out '%{http_code}' --request "$method"
+        --header 'Accept: application/json')
+    if [[ -n "$body" ]]; then
+        args+=(--header 'Content-Type: application/json' --data-binary "$body")
+    fi
+    curl "${args[@]}" "${API_BASE}${path}"
+}
+
+# Reuse an existing pool by name, or choose a non-overlapping /24 from the
+# reserved benchmarking range. An explicit CIDR can be supplied for a lab.
+info "Checking for the shared BMaaS bootstrap ExternalIPPool..."
+POOL_LIST_FILE="${TMP_DIR}/external-ip-pools.json"
+http_code="$(api_request GET /external_ip_pools "$POOL_LIST_FILE")" \
+    || die "Could not list ExternalIPPools."
+[[ "$http_code" == 200 ]] || die "ExternalIPPool lookup returned HTTP ${http_code}."
+POOL_ITEMS="$(jq -ce '.items // []' "$POOL_LIST_FILE")" \
+    || die "Fulfillment returned an invalid ExternalIPPool list."
+POOL_MATCHES="$(jq -ce --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)]' <<<"$POOL_ITEMS")"
+POOL_COUNT="$(jq -er 'length' <<<"$POOL_MATCHES")"
+((POOL_COUNT <= 1)) || die "More than one pool is named ${POOL_NAME}."
+
+if ((POOL_COUNT == 1)); then
+    jq -e '.[0].metadata.tenant == "shared" and
+        (.[0].spec.cidrs | type == "array" and length == 1) and
+        (.[0].spec.ipFamily == "IP_FAMILY_IPV4" or .[0].spec.ipFamily == "IPv4" or
+         .[0].spec.ip_family == "IP_FAMILY_IPV4")' <<<"$POOL_MATCHES" >/dev/null \
+        || die "Existing pool ${POOL_NAME} is not a single-CIDR shared IPv4 pool."
+    POOL_CIDR="$(jq -er '.[0].spec.cidrs[0]' <<<"$POOL_MATCHES")"
+    POOL_ID="$(jq -er '.[0].id' <<<"$POOL_MATCHES")"
+else
+    if ! POOL_CIDR="$(POOL_LIST_JSON="$POOL_ITEMS" python3 - "$REQUESTED_POOL_CIDR" <<'PY'
+import ipaddress
+import json
+import os
+import sys
+
+requested = sys.argv[1]
+reserved = []
+for pool in json.loads(os.environ["POOL_LIST_JSON"]):
+    for value in pool.get("spec", {}).get("cidrs", []):
+        reserved.append(ipaddress.ip_network(value, strict=True))
+
+if requested:
+    try:
+        candidate = ipaddress.ip_network(requested, strict=True)
+    except ValueError as error:
+        raise SystemExit(f"AGENTLESS_NET_BOOTSTRAP_POOL_CIDR is invalid: {error}") from error
+    if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 24:
+        raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR must be an IPv4 /24")
+    if any(candidate.overlaps(network) for network in reserved):
+        raise SystemExit("AGENTLESS_NET_BOOTSTRAP_POOL_CIDR overlaps an existing ExternalIPPool")
+else:
+    candidate = next(
+        (network for network in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=24)
+         if not any(network.overlaps(existing) for existing in reserved)),
+        None,
+    )
+    if candidate is None:
+        raise SystemExit("No unused /24 remains in the reserved 198.18.0.0/15 range")
+print(candidate)
+PY
+    )"; then
+        die "Could not select a non-overlapping bootstrap pool CIDR."
+    fi
+
+    POOL_CREATE_BODY="$(jq -cn --arg name "$POOL_NAME" --arg cidr "$POOL_CIDR" \
+        '{metadata:{name:$name,tenant:"shared"},spec:{cidrs:[$cidr],ipFamily:"IP_FAMILY_IPV4"}}')"
+    POOL_CREATE_FILE="${TMP_DIR}/external-ip-pool-create.json"
+    http_code="$(api_request POST /external_ip_pools "$POOL_CREATE_FILE" "$POOL_CREATE_BODY")" \
+        || die "Could not create shared ExternalIPPool ${POOL_NAME}."
+    [[ "$http_code" == 200 || "$http_code" == 201 ]] \
+        || die "ExternalIPPool creation returned HTTP ${http_code}."
+    POOL_ID="$(jq -er '.id // .object.id' "$POOL_CREATE_FILE")" \
+        || die "ExternalIPPool creation returned no resource ID."
+fi
+[[ "$POOL_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+    || die "ExternalIPPool lookup returned an invalid resource ID."
+
+# A pool that exists but is still provisioning cannot unblock tenant onboarding.
+info "Waiting for shared pool ${POOL_NAME} (${POOL_CIDR}) to become Ready..."
+POOL_READY=false
+for ((attempt = 1; attempt <= 60; attempt++)); do
+    POOL_STATUS_FILE="${TMP_DIR}/external-ip-pool-status.json"
+    http_code="$(api_request GET "/external_ip_pools/${POOL_ID}" "$POOL_STATUS_FILE")" \
+        || die "Could not read ExternalIPPool ${POOL_ID} status."
+    if [[ "$http_code" == 200 ]]; then
+        pool_state="$(jq -r '.status.state // .object.status.state // ""' "$POOL_STATUS_FILE")"
+        case "$pool_state" in
+            EXTERNAL_IP_POOL_STATE_READY|Ready) POOL_READY=true; break ;;
+            EXTERNAL_IP_POOL_STATE_FAILED|EXTERNAL_IP_POOL_STATE_DELETE_FAILED)
+                die "ExternalIPPool ${POOL_ID} entered failure state ${pool_state}." ;;
+        esac
+    fi
+    if ((attempt % 6 == 0)); then
+        info "ExternalIPPool is still provisioning (attempt ${attempt}/60)."
+    fi
+    sleep 10
+done
+[[ "$POOL_READY" == true ]] || die "Timed out waiting for ExternalIPPool ${POOL_ID} to become Ready."
+
+# The BMaaS profile may not have created the E2E tenant yet. Create it only
+# when missing, then wait for OSAC's explicit default-network readiness condition.
+TENANT_FILE="${TMP_DIR}/tenant.json"
+http_code="$(api_request GET "/tenants/${OSAC_TENANT}" "$TENANT_FILE")" \
+    || die "Could not look up tenant ${OSAC_TENANT}."
+if [[ "$http_code" == 404 ]]; then
+    TENANT_CREATE_BODY="$(jq -cn --arg name "$OSAC_TENANT" '{metadata:{name:$name}}')"
+    http_code="$(api_request POST /tenants "${TMP_DIR}/tenant-create.json" "$TENANT_CREATE_BODY")" \
+        || die "Could not create tenant ${OSAC_TENANT}."
+    [[ "$http_code" == 200 || "$http_code" == 201 || "$http_code" == 409 ]] \
+        || die "Tenant creation returned HTTP ${http_code}."
+fi
+
+info "Waiting for tenant ${OSAC_TENANT} DefaultNetworkingReady..."
+TENANT_READY=false
+for ((attempt = 1; attempt <= 180; attempt++)); do
+    http_code="$(api_request GET "/tenants/${OSAC_TENANT}" "$TENANT_FILE")" \
+        || die "Could not read tenant ${OSAC_TENANT} status."
+    [[ "$http_code" == 200 ]] || die "Tenant status lookup returned HTTP ${http_code}."
+    if jq -e 'any((.status.conditions // .object.status.conditions // [])[]?;
+        .type == "TENANT_CONDITION_TYPE_DEFAULT_NETWORKING_READY" and
+        .status == "CONDITION_STATUS_TRUE")' "$TENANT_FILE" >/dev/null; then
+        TENANT_READY=true
+        break
+    fi
+    tenant_condition="$(jq -c '[(.status.conditions // .object.status.conditions // [])[] |
+        select(.type == "TENANT_CONDITION_TYPE_DEFAULT_NETWORKING_READY")] | last // {}' "$TENANT_FILE")"
+    tenant_state="$(jq -r '.status.state // .object.status.state // ""' "$TENANT_FILE")"
+    tenant_reason="$(jq -r '.reason // ""' <<<"$tenant_condition")"
+    tenant_message="$(jq -r '.message // ""' <<<"$tenant_condition")"
+    if [[ "$tenant_state" == TENANT_STATE_FAILED || "$tenant_reason" == ResourceFailed ]]; then
+        die "Tenant ${OSAC_TENANT} default networking failed: ${tenant_message:-${tenant_state}}."
+    fi
+    if ((attempt % 6 == 0)); then
+        info "Tenant default networking is still pending: ${tenant_message:-${tenant_reason:-waiting for OSAC}}."
+    fi
+    sleep 10
+done
+[[ "$TENANT_READY" == true ]] \
+    || die "Timed out waiting for tenant ${OSAC_TENANT} DefaultNetworkingReady."
+info "BMaaS default networking is ready: ${POOL_CIDR} is shared and tenant ${OSAC_TENANT} is Ready."

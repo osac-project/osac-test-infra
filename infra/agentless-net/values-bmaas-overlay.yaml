@@ -14,3 +14,9 @@ aap:
   instanceGroups:
     networkFulfillment:
       enabled: true
+      # AgentlessNet AAP jobs read these fabric settings from network-fulfillment-ig.
+      # The VN inventory and private SSH key are added after the fabric is up.
+      config:
+        AGENTLESS_NET_VLAN_POOL_START: "100"
+        AGENTLESS_NET_VLAN_POOL_END: "199"
+        AGENTLESS_NET_TRUNK_INTERFACE: "eth1"
