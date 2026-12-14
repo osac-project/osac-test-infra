@@ -397,7 +397,7 @@ oc get routes -n "${E2E_NAMESPACE}" -o wide > "$MGMT_CLUSTER_DIR/routes.txt" 2>&
 oc get routes -n keycloak -o wide > "$MGMT_CLUSTER_DIR/routes-keycloak.txt" 2>&1 || true
 
 read -r -a extra_log_namespaces <<< "${OSAC_LOG_NAMESPACES:-}"
-for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift "${extra_log_namespaces[@]}"; do
+for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift osac-infra "${extra_log_namespaces[@]}"; do
     if capture_with_timeout "namespace lookup ${ns}" 30s oc get namespace "${ns}" \
         >/dev/null 2>> "$MGMT_CLUSTER_DIR/namespace-discovery-errors.txt"; then
         echo "Gathering logs from namespace ${ns}..."
