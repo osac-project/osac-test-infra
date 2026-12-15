@@ -7,9 +7,21 @@ HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
 # Keep one flock descriptor open so nested deploy and teardown helpers share it.
 acquire_agentless_host_lock() {
     if [[ "${OSAC_AGENTLESS_HOST_LOCK_HELD:-}" == "yes" ]]; then
-        # The deploy or destroy entry point owns descriptor 9 for this process tree.
-        if [[ ! -e "/proc/$$/fd/9" ]]; then
+        # A child may reuse fd 9 only when it still refers to this lock inode
+        # and proves that the inherited open file description owns the flock.
+        local inherited_lock_fd="/proc/$$/fd/9" expected_inode inherited_inode
+        if [[ ! -e "$inherited_lock_fd" ]]; then
             echo "ERROR: inherited host lock marker has no open lock descriptor." >&2
+            return 1
+        fi
+        if ! expected_inode="$(stat -Lc '%d:%i' "$HOST_BRIDGE_LOCK_FILE")" \
+            || ! inherited_inode="$(stat -Lc '%d:%i' "$inherited_lock_fd")" \
+            || [[ "$inherited_inode" != "$expected_inode" ]]; then
+            echo "ERROR: inherited descriptor 9 does not reference ${HOST_BRIDGE_LOCK_FILE}." >&2
+            return 1
+        fi
+        if ! flock --exclusive --nonblock 9; then
+            echo "ERROR: inherited descriptor 9 does not hold the AgentlessNet host lock." >&2
             return 1
         fi
         return 0

@@ -715,6 +715,12 @@ restore_host_bridge_sysctls() {
         fi
         return 0
     fi
+    # A reboot can unload this module while the saved bridge sysctl keys remain.
+    # Load it before restoring those keys so teardown can finish in one run.
+    if ! sudo modprobe br_netfilter; then
+        echo "ERROR: cannot restore bridge sysctls because br_netfilter could not be loaded." >&2
+        return 1
+    fi
     local ipt ip6
     ipt="$(sudo sed -n 's/^net.bridge.bridge-nf-call-iptables=//p' "$STATE_FILE")"
     ip6="$(sudo sed -n 's/^net.bridge.bridge-nf-call-ip6tables=//p' "$STATE_FILE")"
@@ -913,39 +919,48 @@ for i in "${!BRIDGES[@]}"; do
         fi
         info "Creating ${bridge}"
         owner_alias="osac-agentless-net:$(cat /proc/sys/kernel/random/uuid)"
-        # Defer catchable signals around link creation until the new bridge is
-        # registered for rollback; otherwise TERM can leave it untagged.
+        # Defer catchable signals until the new bridge has both its owner alias
+        # and durable ledger row, so teardown can find it if rollback fails.
         BRIDGE_CREATE_IN_PROGRESS=1
         if sudo ip link add "$bridge" type bridge; then
-            PENDING_CREATED_BRIDGES+=("$bridge")
-            PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
-            BRIDGE_CREATE_IN_PROGRESS=0
+            create_status=0
         else
             create_status=$?
-            if ip link show "$bridge" >/dev/null 2>&1; then
-                PENDING_CREATED_BRIDGES+=("$bridge")
-                PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
+        fi
+        if [[ "$create_status" -eq 0 ]] || ip link show "$bridge" >/dev/null 2>&1; then
+            PENDING_CREATED_BRIDGES+=("$bridge")
+            PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
+            if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
+                echo "ERROR: could not set the ownership alias for ${bridge}; rollback will remove the uncommitted bridge." >&2
+                exit 1
             fi
+            if ! record_created_bridge "$bridge" "$owner_alias"; then
+                echo "ERROR: could not record ownership of ${bridge}; rollback will remove the uncommitted bridge." >&2
+                exit 1
+            fi
+            forget_pending_bridge "$bridge"
+        else
             BRIDGE_CREATE_IN_PROGRESS=0
             if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
                 create_status="$PENDING_PREPARE_SIGNAL"
+                PENDING_PREPARE_SIGNAL=0
+                exit "$create_status"
             fi
+            echo "ERROR: bridge creation failed with status ${create_status}; ${bridge} is not visible." >&2
             exit "$create_status"
         fi
+        # Process deferred signals only after the live alias and durable ledger
+        # row exist, so cleanup can find the bridge if rollback fails.
+        BRIDGE_CREATE_IN_PROGRESS=0
         if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
             create_status="$PENDING_PREPARE_SIGNAL"
             PENDING_PREPARE_SIGNAL=0
             exit "$create_status"
         fi
-        if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
-            echo "ERROR: could not set the ownership alias for ${bridge}; rollback will remove the uncommitted bridge." >&2
-            exit 1
+        if [[ "$create_status" -ne 0 ]]; then
+            echo "ERROR: bridge creation returned ${create_status}; the created bridge is recorded for teardown." >&2
+            exit "$create_status"
         fi
-        if ! record_created_bridge "$bridge" "$owner_alias"; then
-            echo "ERROR: could not record ownership of ${bridge}; rollback will remove the uncommitted bridge." >&2
-            exit 1
-        fi
-        forget_pending_bridge "$bridge"
     else
         if ! owner_alias="$(bridge_alias "$bridge")"; then
             exit 1
