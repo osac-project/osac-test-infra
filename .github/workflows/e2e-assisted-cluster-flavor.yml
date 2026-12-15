@@ -67,7 +67,7 @@ on:
         default: ""
 
 concurrency:
-  group: e2e-assisted-cluster-flavor
+  group: e2e-assisted-cluster-flavor-${{ inputs.cluster-topology }}
   cancel-in-progress: false
   queue: max
 
@@ -119,11 +119,11 @@ jobs:
           AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
         run: |
           jq -e '(.auths | type == "object")' <(printf '%s' "${PULL_SECRET}") > /dev/null
-          printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret.json"
-          chmod 600 "$RUNNER_TEMP/pull-secret.json"
-          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
-          python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "$RUNNER_TEMP/aap-license.zip"
-          chmod 600 "$RUNNER_TEMP/aap-license.zip"
+          printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
+          chmod 600 "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
+          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
+          python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
+          chmod 600 "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
 
       - name: Push Assisted secrets to ephemeral box
         shell: bash
@@ -131,8 +131,8 @@ jobs:
           SSH_USER: ${{ needs.provision.outputs.ssh-user }}
           PUBLIC_IP: ${{ needs.provision.outputs.public-ip }}
           KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-${{ github.run_attempt }}
-          PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret.json
-          AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license.zip
+          PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret-${{ github.run_id }}.json
+          AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license-${{ github.run_id }}.zip
         run: |
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-assisted-secrets.sh
@@ -142,7 +142,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f -- "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip"
+          rm -f -- "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json" "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
           echo "Assisted secrets removed from the orchestrator runner temp."
 
   build-and-test:
