@@ -68,8 +68,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # SAST: scripts/ec2-runner/bootstrap-box.sh is covered by the pre-commit
+      # ShellCheck gate on every push to this branch. SCA: the pip install in
+      # the bootstrap is audited (advisory, non-blocking) right after.
       - name: Bootstrap the ephemeral EC2 box
         run: bash scripts/ec2-runner/bootstrap-box.sh
+
+      - name: Audit pinned Python tools for known vulnerabilities (advisory)
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --ignore-installed pip-audit==2.9.0
+          printf 'strato-skipper==2.0.2\n' > "$RUNNER_TEMP/sca-requirements.txt"
+          python3 -m pip_audit -r "$RUNNER_TEMP/sca-requirements.txt" || true
+          rm -f -- "$RUNNER_TEMP/sca-requirements.txt"
 
       - name: Fetch OSAC installer and E2E tests
         env:
@@ -84,7 +95,7 @@ jobs:
             echo "::error::osac-ref must be a branch, tag, or commit SHA; got: $OSAC_REF" >&2
             exit 2
           }
-          [[ "$OSAC_REF" != refs/pull/* ]] || {
+          [[ ! "$OSAC_REF" =~ ^(refs/)?pull/ ]] || {
             echo "::error::osac-ref must not reference a pull request ref" >&2
             exit 2
           }

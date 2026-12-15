@@ -72,6 +72,11 @@ concurrency:
   queue: max
 
 jobs:
+  # SAST/SCA: this dispatch has no repo-level scanner stage; it is covered
+  # by the pre-commit gate (yamllint, actionlint, ShellCheck, detect-private-key)
+  # enforced by CI on every push to this branch -- the same coverage every
+  # e2e-*-full-install-caller dispatch gets. bootstrap-box.sh is ShellCheck'd
+  # there, and the pip install is audited advisory in the box job.
   provision:
     uses: ./.github/workflows/ec2-runner-provision.yml
     with:
@@ -122,6 +127,7 @@ jobs:
           AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
         run: |
           jq -e '(.auths | type == "object")' <(printf '%s' "${PULL_SECRET}") > /dev/null
+          umask 077
           printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
           chmod 600 "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
           printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
