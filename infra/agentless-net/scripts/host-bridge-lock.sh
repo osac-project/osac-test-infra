@@ -4,6 +4,7 @@
 
 HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
 
+# Keep one flock descriptor open so nested deploy and teardown helpers share it.
 acquire_agentless_host_lock() {
     if [[ "${OSAC_AGENTLESS_HOST_LOCK_HELD:-}" == "yes" ]]; then
         # The deploy or destroy entry point owns descriptor 9 for this process tree.

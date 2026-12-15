@@ -59,6 +59,7 @@ ensure_bridge_state_dir() {
     sudo install -d -m 711 -o root -g root "$STATE_DIR"
 }
 
+# Accept the ownership ledger only when root owns it and its permissions are private.
 bridge_state_file_is_trusted() {
     if sudo test -L "$BRIDGE_STATE_FILE"; then
         echo "ERROR: ${BRIDGE_STATE_FILE} is a symlink; refusing to use it." >&2
@@ -78,6 +79,7 @@ bridge_state_file_is_trusted() {
     return 0
 }
 
+# Create an empty private ledger on first use without following a symlink.
 ensure_bridge_state_file() {
     if sudo test -L "$BRIDGE_STATE_FILE"; then
         echo "ERROR: ${BRIDGE_STATE_FILE} is a symlink; refusing to use it." >&2
@@ -135,6 +137,7 @@ publish_bridge_state_contents() {
     fi
 }
 
+# Read the ownership alias from the live interface instead of trusting its name.
 bridge_alias() {
     local bridge="$1" alias_file="/sys/class/net/${1}/ifalias"
     if ! sudo test -r "$alias_file"; then
@@ -144,6 +147,7 @@ bridge_alias() {
     sudo cat "$alias_file"
 }
 
+# Distinguish a missing ledger row from an unsafe or unreadable ledger.
 bridge_is_recorded() {
     local bridge="$1" awk_status
     if sudo test -L "$BRIDGE_STATE_FILE"; then
@@ -169,11 +173,13 @@ bridge_is_recorded() {
     return 2
 }
 
+# Return the alias stored for a bridge so cleanup can compare instances.
 bridge_recorded_alias() {
     local bridge="$1"
     sudo awk -F'|' -v name="$bridge" '$1 == name { print $2; exit }' "$BRIDGE_STATE_FILE"
 }
 
+# Record a new bridge, replacing stale name entries with one atomic ledger write.
 record_created_bridge() {
     local bridge="$1" owner_alias="$2" recorded_alias record_status replace_existing=0
     local contents filtered updated
@@ -224,6 +230,7 @@ record_created_bridge() {
     publish_bridge_state_contents "$updated"
 }
 
+# Remove one bridge row while preserving other bridges' ownership records.
 retire_bridge_record() {
     local bridge="$1" contents filtered
     if ! sudo test -e "$BRIDGE_STATE_FILE" && ! sudo test -L "$BRIDGE_STATE_FILE"; then
@@ -248,6 +255,7 @@ retire_bridge_record() {
     publish_bridge_state_contents "$filtered"
 }
 
+# Match a link name while ignoring peer suffixes in `ip -o link show` output.
 link_output_contains() {
     local links="$1" wanted="$2"
     awk -F': ' -v wanted="$wanted" '
@@ -271,6 +279,7 @@ bridge_is_present() {
     link_output_contains "$links" "$bridge"
 }
 
+# Delete only lab-owned bridges after all fabric veths are confirmed absent.
 remove_created_bridges() {
     local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status
     local ledger_exists=0 contents=""
@@ -420,6 +429,7 @@ remove_created_bridges() {
     return "$cleanup_failed"
 }
 
+# Treat saved checkpoints, ledger rows, and tagged bridges as pending cleanup state.
 host_bridge_state_is_pending() {
     local owner mode bridge alias_file owner_alias
     # The root-owned, non-listable state directory exposes only existence
@@ -457,6 +467,7 @@ host_bridge_state_is_pending() {
     return 1
 }
 
+# Verify the sysctl checkpoint is a root-owned private file before reading it.
 state_file_is_trusted() {
     if sudo test -L "$STATE_FILE"; then
         echo "ERROR: ${STATE_FILE} is a symlink; refusing to use it." >&2
@@ -476,11 +487,13 @@ state_file_is_trusted() {
     return 0
 }
 
+# Read one saved setting from the checkpoint after its trust checks have passed.
 state_value() {
     local key="$1"
     sudo sed -n "s/^${key}=//p" "$STATE_FILE" | head -n 1
 }
 
+# Reject malformed or incomplete checkpoint data before changing host settings.
 validate_state_checkpoint() {
     local version ipt ip6 file_existed mode uid gid contents
     version="$(state_value state_version)"
@@ -518,6 +531,7 @@ validate_state_checkpoint() {
     fi
 }
 
+# Restore the prior sysctl override without replacing unexpected files or links.
 restore_persistent_sysctl_file() {
     local file_existed mode uid gid contents restored
     file_existed="$(state_value sysctl_file_existed)"
@@ -574,6 +588,7 @@ restore_persistent_sysctl_file() {
     rm -f "$restored"
 }
 
+# Save this attempt's file contents and metadata so rollback can restore them.
 capture_attempt_sysctl_file() {
     attempt_sysctl_file_existed=0
     attempt_sysctl_file_mode=""
@@ -619,6 +634,7 @@ capture_attempt_sysctl_file() {
     fi
 }
 
+# Restore only the persistent sysctl file changes made by this attempt.
 restore_attempt_sysctl_file() {
     if [[ "$attempt_sysctl_file_existed" == "1" ]]; then
         if [[ -z "$attempt_sysctl_file_backup" || ! -f "$attempt_sysctl_file_backup" ]]; then
@@ -661,6 +677,7 @@ restore_attempt_sysctl_file() {
     return 0
 }
 
+# Remove owned bridges and restore saved host settings after fabric teardown.
 restore_host_bridge_sysctls() {
     trap - ERR
     local state_presence_status
@@ -757,6 +774,7 @@ declare -A PENDING_BRIDGE_ALIASES=()
 BRIDGE_CREATE_IN_PROGRESS=0
 PENDING_PREPARE_SIGNAL=0
 
+# Drop a bridge from this attempt's rollback set after ownership is committed.
 forget_pending_bridge() {
     local wanted="$1" bridge
     local remaining=()
@@ -767,6 +785,7 @@ forget_pending_bridge() {
     unset 'PENDING_BRIDGE_ALIASES[$wanted]'
 }
 
+# Remove only bridges this preparation attempt created before it completed.
 rollback_pending_bridges() {
     local bridge expected_alias current_alias members cleanup_status=0
     for bridge in "${PENDING_CREATED_BRIDGES[@]}"; do
@@ -802,6 +821,7 @@ rollback_pending_bridges() {
     return "$cleanup_status"
 }
 
+# Finish rollback before returning the status associated with the received signal.
 prepare_signal() {
     local status="$1"
     if [[ "$BRIDGE_CREATE_IN_PROGRESS" -eq 1 ]]; then
@@ -811,6 +831,7 @@ prepare_signal() {
     exit "$status"
 }
 
+# On failure, restore this attempt's host settings and discard uncommitted bridges.
 prepare_failed() {
     local status=$?
     trap - ERR EXIT
