@@ -12,8 +12,8 @@ Runs:
   `.github/e2e-policy.yml`: it appears in the pull-request checkbox comment but
   is not selected automatically and does not join the required `E2E` total.
 
-What the suite runs today: it provisions an ephemeral EC2 runner, stages the
-lab secrets on it, checks that the runner and the secrets are usable, and tears
-the runner down. It does not deploy SNO, OSAC or the containerlab fabric, and
-does not create a BMI; those steps are added on top, and this file grows with
-them.
+The management split provisions an ephemeral EC2 runner, stages the lab
+secrets, boots the SNO management cluster, builds the OSAC component images,
+and installs the `bmaas-ci` profile. It stops before deploying the containerlab
+fabric or seeding provider networking. Those are the next split; BMI creation
+remains a later PR.
