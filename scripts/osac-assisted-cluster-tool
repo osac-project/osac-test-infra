@@ -206,7 +206,7 @@ case "${1:-}" in
     secret_dir=$(mktemp -d /run/osac-assisted-secret.XXXXXXXX)
     chmod 0700 "${secret_dir}"
     trap 'rm -rf -- "${secret_dir}"' EXIT
-    /usr/bin/python3 "${SCRIPT_DIR}/osac-copy-runner-secret" \
+    install -m 0600 -- \
       "${secret}" "${secret_dir}/pull-secret.json"
     /usr/bin/python3 "${CLUSTER_TOOL}" boot \
       --flavor "$2" --name "$3" --pull-secret "${secret_dir}/pull-secret.json"

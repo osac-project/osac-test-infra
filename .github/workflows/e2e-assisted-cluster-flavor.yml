@@ -14,7 +14,7 @@ on:
         options:
           - sno
           - mno
-        default: mno
+        default: sno
       test-suite:
         description: VMaaS E2E suite under tests/e2e/vmaas
         required: true
@@ -50,9 +50,24 @@ on:
         required: false
         type: string
         default: "osac-ci-orchestrator"
+      test-infra-repository:
+        description: "Repository to checkout for verify and teardown steps (defaults to this repository)"
+        required: false
+        type: string
+        default: ""
+      test-infra-ref:
+        description: "Branch, tag, or commit of the test-infra repository to checkout; empty means the caller's own SHA"
+        required: false
+        type: string
+        default: ""
+      test-infra-sha:
+        description: "Exact commit SHA of the test-infra repository to checkout; empty means the caller's own SHA"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  group: e2e-ci-large
+  group: e2e-assisted-cluster-flavor
   cancel-in-progress: false
   queue: max
 
@@ -63,11 +78,12 @@ jobs:
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
-      tooling-check-cmds: "dnf install -y podman; command -v podman"
+      tooling-check-cmds: "command -v podman"
 
   stage-secrets:
     needs: provision
     runs-on: ${{ inputs.orchestrator-runner-label }}
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -120,6 +136,8 @@ jobs:
         run: |
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-assisted-secrets.sh
+          rm -f -- "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip"
+          echo "Assisted secrets copied to the box and removed from the orchestrator runner."
 
   build-and-test:
     needs: [provision, stage-secrets]
@@ -144,4 +162,7 @@ jobs:
       instance-id: ${{ needs.provision.outputs.instance-id }}
       runner-id: ${{ needs.provision.outputs.runner-id }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
-      aws-region: ${{ needs.provision.outputs.region }}
+      aws-region: ${{ needs.provision.outputs.region || inputs.aws-region }}
+      test-infra-repository: ${{ inputs.test-infra-repository }}
+      test-infra-ref: ${{ inputs.test-infra-ref }}
+      test-infra-sha: ${{ inputs.test-infra-sha }}

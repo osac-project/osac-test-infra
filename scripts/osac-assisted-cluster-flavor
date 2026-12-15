@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-RUNNER_USER=root
+
 CLUSTER_TOOL_BIN=/usr/local/bin/cluster-tool
 # Use libvirt's SELinux-labeled image tree for the root-owned run work directory.
 WORK_ROOT=/var/lib/libvirt/images/osac-assisted-cluster-flavor
@@ -93,18 +93,12 @@ getent passwd "${LIBVIRT_QEMU_USER}" >/dev/null || fail "Configured libvirt QEMU
 LIBVIRT_QEMU_GID=$(id -g "${LIBVIRT_QEMU_USER}")
 LIBVIRT_QEMU_GROUP=$(id -gn "${LIBVIRT_QEMU_USER}")
 
-RUNNER_HOME=$(getent passwd "${RUNNER_USER}" | cut -d: -f6)
-RUNNER_UID=$(id -u "${RUNNER_USER}")
 RUNNER_TEMP_DIR="${PULL_SECRET_FILE%/pull-secret.json}"
-if [[ -n "${RUNNER_TEMP:-}" ]]; then
-  [[ "${RUNNER_TEMP_DIR}" == "${RUNNER_TEMP}" ]] ||
-    fail "Pull secret must be in the runner temp directory."
-else
-  [[ "${RUNNER_TEMP_DIR}" =~ ^${RUNNER_HOME}/action-runners/runner-[1-9][0-9]*/_work/_temp$ ]] ||
-    fail "Pull secret must be in a registered GitHub runner temp directory."
+if [[ -z "${RUNNER_TEMP:-}" || "${RUNNER_TEMP_DIR}" != "${RUNNER_TEMP}" ]]; then
+  fail "Pull secret must be in the runner temp directory."
 fi
 [[ -d "${RUNNER_TEMP_DIR}" && ! -L "${RUNNER_TEMP_DIR}" &&
-   "$(stat -c '%u' -- "${RUNNER_TEMP_DIR}")" == "${RUNNER_UID}" ]] ||
+   "$(stat -c '%u' -- "${RUNNER_TEMP_DIR}")" == "0" ]] ||
   fail "Runner temp directory is not a runner-owned directory."
 [[ ! -L "${WORK_ROOT}" ]] || fail "Refusing to use a symlinked helper work root."
 if [[ ! -e "${WORK_ROOT}" ]]; then
@@ -342,7 +336,7 @@ trap cleanup_source_cluster EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-/usr/bin/python3 "${SCRIPT_DIR}/osac-copy-runner-secret" \
+install -m 0600 -- \
   "${PULL_SECRET_FILE}" "${SOURCE_PULL_SECRET}"
 PULL_SECRET_FILE="${SOURCE_PULL_SECRET}"
 

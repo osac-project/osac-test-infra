@@ -82,7 +82,7 @@ cleanup_secret() {
   rm -rf -- "${secret_dir}"
 }
 trap cleanup_secret EXIT
-/usr/bin/python3 "${SCRIPT_DIR}/osac-copy-runner-secret" \
+install -m 0600 -- \
   "${pull_secret}" "${secret_dir}/pull-secret.json"
 pull_secret="${secret_dir}/pull-secret.json"
 
