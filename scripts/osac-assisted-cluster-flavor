@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
-
 CLUSTER_TOOL_BIN=/usr/local/bin/cluster-tool
 # Use libvirt's SELinux-labeled image tree for the root-owned run work directory.
 WORK_ROOT=/var/lib/libvirt/images/osac-assisted-cluster-flavor
