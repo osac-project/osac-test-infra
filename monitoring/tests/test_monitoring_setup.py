@@ -13,6 +13,7 @@ Two behaviors are pinned here because both have broken silently before:
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import os
 import re
@@ -167,6 +168,45 @@ def test_the_alert_recorder_is_deployed_like_the_rollups():
         assert '"${MONITORING_REPO_DIR}/scripts/ci_observe_alerts.py"' in block, name
         assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.service"' in block, name
         assert '"${MONITORING_REPO_DIR}/systemd/ci-observe-alerts.timer"' in block, name
+
+
+def test_every_local_module_a_mounted_script_imports_is_mounted_too():
+    """A script that imports a sibling module needs that module in the same
+    container: the MCP container mounted ci_observe_mcp.py but not the
+    ci_observe_phases.py it imports, so it crash-looped on the first start."""
+    scripts = MONITORING / "scripts"
+    local = {path.stem for path in scripts.glob("*.py")}
+
+    def local_imports(script: str) -> set[str]:
+        found = set()
+        for node in ast.walk(ast.parse((scripts / script).read_text())):
+            if isinstance(node, ast.Import):
+                found |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                found.add(node.module.split(".")[0])
+        return found & local
+
+    for quadlet in sorted(QUADLETS.glob("*.container")):
+        mounted = set(mounted_scripts(quadlet))
+        for script in sorted(mounted):
+            missing = {f"{module}.py" for module in local_imports(script)} - mounted
+            assert not missing, f"{quadlet.name} mounts {script} but not {sorted(missing)}, which it imports"
+
+
+def test_a_script_mounted_by_two_containers_uses_the_shared_selinux_label():
+    """Z gives a file the private category of the last container to start, so
+    a second container that mounts the same file with Z locks the first one
+    out where SELinux enforces. A shared script needs the shared label z."""
+    labels: dict[str, dict[str, str]] = {}
+    for quadlet in sorted(QUADLETS.glob("*.container")):
+        for script, options in re.findall(
+            r"^Volume=%h/\.monitoring-server/scripts/([^:]+):[^:]+:(\S+)$", quadlet.read_text(), re.M
+        ):
+            labels.setdefault(script, {})[quadlet.name] = options
+    for script, mounts in labels.items():
+        if len(mounts) > 1:
+            private = [name for name, options in mounts.items() if "Z" in options.split(",")]
+            assert not private, f"{script} is mounted by {sorted(mounts)}; {private} label it with Z, use z"
 
 
 def test_every_container_of_the_exporter_image_runs_its_own_program():

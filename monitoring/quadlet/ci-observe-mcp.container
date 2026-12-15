@@ -59,6 +59,7 @@ PodmanArgs=--env MCP_TOKEN_SECONDS --env MCP_SERVICE_TOKEN
 
 # The server module, mounted read-only like the exporter's siblings.
 Volume=%h/.monitoring-server/scripts/ci_observe_mcp.py:/app/ci_observe_mcp.py:ro,Z
+Volume=%h/.monitoring-server/scripts/ci_observe_phases.py:/app/ci_observe_phases.py:ro,z
 
 [Service]
 EnvironmentFile=%h/.monitoring-server/.env
