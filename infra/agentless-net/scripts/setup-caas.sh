@@ -17,8 +17,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
-# CaaS and BMaaS share br-host1/br-host2, so serialize this whole host setup
-# with AgentlessNet fabric deploy and teardown.
+# CaaS keeps br-host1/br-host2 while BMaaS uses br-bmaas1/br-bmaas2. Serialize
+# both flows because each updates host links and firewall state.
 # shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
 source "${SCRIPT_DIR}/host-bridge-lock.sh"
 acquire_agentless_host_lock

@@ -11,55 +11,6 @@ set -euo pipefail
 
 info() { echo "==> $*"; }
 
-# BMaaS chart preflight expects Metal3's Ironic service to watch every
-# namespace. The restored SNO snapshot does not guarantee that configuration,
-# so enable it and wait for its pods and admission webhook before installing OSAC.
-activate_bmaas_ironic() {
-    local attempt provisioning_pods webhook_ips
-
-    info "Configuring Metal3 to watch BMaaS namespaces before the Helm install..."
-    KUBECONFIG="$KUBECONFIG" oc apply -f - <<'EOF'
-apiVersion: metal3.io/v1alpha1
-kind: Provisioning
-metadata:
-  name: provisioning-configuration
-spec:
-  provisioningNetwork: "Disabled"
-  disableVirtualMediaTLS: true
-  watchAllNamespaces: true
-EOF
-
-    # Applying Provisioning starts the Metal3 pods asynchronously; wait until
-    # both the pods and the BareMetalHost admission webhook can answer requests.
-    provisioning_pods=""
-    for ((attempt = 1; attempt <= 60; attempt++)); do
-        # A transient API read failure should retry just like an empty pod list.
-        if provisioning_pods="$(KUBECONFIG="$KUBECONFIG" oc get pods -n openshift-machine-api \
-            -l baremetal.openshift.io/cluster-baremetal-operator=metal3-state -o name 2>/dev/null)"; then
-            [[ -n "$provisioning_pods" ]] && break
-        else
-            provisioning_pods=""
-        fi
-        sleep 5
-    done
-    [[ -n "$provisioning_pods" ]] \
-        || { echo "ERROR: Metal3 pods did not appear after BMaaS Ironic activation" >&2; return 1; }
-    KUBECONFIG="$KUBECONFIG" oc wait --for=condition=Ready pods \
-        -l baremetal.openshift.io/cluster-baremetal-operator=metal3-state \
-        -n openshift-machine-api --timeout=600s >/dev/null
-
-    webhook_ips=""
-    for ((attempt = 1; attempt <= 60; attempt++)); do
-        webhook_ips="$(KUBECONFIG="$KUBECONFIG" oc get endpoints baremetal-operator-webhook-service \
-            -n openshift-machine-api -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null || true)"
-        [[ -n "$webhook_ips" ]] && break
-        sleep 5
-    done
-    [[ -n "$webhook_ips" ]] \
-        || { echo "ERROR: Metal3 BareMetalHost webhook did not become ready" >&2; return 1; }
-    info "Metal3 Ironic pods and the BareMetalHost webhook are ready."
-}
-
 # A branch flag cannot select a raw commit. Fetch the requested ref and
 # detach at that commit so a SHA, branch, and tag all work. Tags are fetched
 # only for the requested tag, so a conflicting local tag cannot reject a branch.
@@ -113,6 +64,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
+REPO_ROOT="$(cd "${INFRA_DIR}/../.." && pwd)"
 
 # shellcheck source=use-kubeconfig.sh
 source "${SCRIPT_DIR}/use-kubeconfig.sh"
@@ -193,7 +145,8 @@ fi
 
 # Every install is fresh. A stamp must not skip the charts on a reused lab.
 if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
-    activate_bmaas_ironic
+    # Reuse the shared CI helper so BMaaS and other backends use one Ironic and webhook readiness check.
+    KUBECONFIG="$KUBECONFIG" bash "${REPO_ROOT}/.github/scripts/activate-ironic.sh"
     overlay_src="${INFRA_DIR}/values-bmaas-overlay.yaml"
     overlay_dst="${INSTALLER_DIR}/values/bmaas-agentless-overlay.yaml"
     overlay_sum="$(sha256sum "$overlay_src" | awk '{print $1}')"

@@ -26,7 +26,7 @@ source "${SCRIPT_DIR}/use-kubeconfig.sh"
 use_kubeconfig "${INFRA_DIR}/.mgmt-network"
 require_recorded_cluster
 
-for tool in curl jq python3 oc; do
+for tool in curl grpcurl jq python3 oc; do
     command -v "$tool" >/dev/null 2>&1 || die "Required networking tool '${tool}' is missing."
 done
 [[ "$OSAC_TENANT" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
@@ -69,7 +69,6 @@ api_token="$(KUBECONFIG="$KUBECONFIG" oc create token admin -n "$OSAC_NAMESPACE"
     || die "Could not create a short-lived token for the private Fulfillment API."
 printf 'header = "Authorization: Bearer %s"\n' "$api_token" >"$AUTH_CONFIG"
 chmod 0600 "$AUTH_CONFIG"
-unset api_token
 
 # Return the HTTP status and write each response to a private temporary file.
 api_request() {
@@ -83,6 +82,63 @@ api_request() {
         args+=(--header 'Content-Type: application/json' --data-binary "$body")
     fi
     curl "${args[@]}" "${API_BASE}${path}"
+}
+
+# Fresh installs return an empty pool list without the REST gateway's zero-valued
+# total field. Seed tenant quotas through the private API before onboarding starts.
+seed_tenant_network_quotas() {
+    local quota_name dimension value matches count create_body
+    local -a quotas=(
+        "bmaas-network-vnets|network.virtual_networks|20"
+        "bmaas-network-subnets|network.subnets|20"
+        "bmaas-network-security-groups|network.security_groups|20"
+        "bmaas-network-nat-gateways|network.nat_gateways|5"
+        "bmaas-network-external-ips|network.external_ips|20"
+    )
+    local quota_list_file="${TMP_DIR}/quota-limits.json"
+
+    if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" -H "Authorization: Bearer ${api_token}" \
+        -format json -d '{}' "${FULFILLMENT_HOST}:443" osac.private.v1.QuotaLimits/List \
+        >"$quota_list_file"; then
+        die "Could not list tenant quota limits from the private Fulfillment API."
+    fi
+
+    for entry in "${quotas[@]}"; do
+        IFS='|' read -r quota_name dimension value <<<"$entry"
+        matches="$(jq -c --arg name "$quota_name" --arg tenant "$OSAC_TENANT" \
+            '[.items[]? | select(.metadata.name == $name and .metadata.tenant == $tenant)]' \
+            "$quota_list_file")" \
+            || die "Could not find the existing quota named ${quota_name}."
+        count="$(jq -er 'length' <<<"$matches")" \
+            || die "Could not count existing quota entries for ${quota_name}."
+        case "$count" in
+            1)
+                if ! jq -e --arg dimension "$dimension" --argjson value "$value" \
+                    '.[0].spec.scope == "QUOTA_SCOPE_TENANT" and
+                     .[0].spec.dimension == $dimension and .[0].spec.value == $value' \
+                    <<<"$matches" >/dev/null; then
+                    die "Existing tenant quota ${quota_name} has a different scope, dimension, or limit."
+                fi
+                info "Tenant quota ${dimension} is already set to ${value}."
+                ;;
+            0)
+                create_body="$(jq -cn --arg name "$quota_name" --arg tenant "$OSAC_TENANT" \
+                    --arg dimension "$dimension" --argjson value "$value" \
+                    '{object:{metadata:{name:$name,tenant:$tenant},spec:{scope:"QUOTA_SCOPE_TENANT",dimension:$dimension,value:$value}}}')" \
+                    || die "Could not prepare the tenant quota request for ${dimension}."
+                if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" -H "Authorization: Bearer ${api_token}" \
+                    -format json -d "$create_body" "${FULFILLMENT_HOST}:443" \
+                    osac.private.v1.QuotaLimits/Create >/dev/null; then
+                    die "Could not create tenant quota ${dimension} for ${OSAC_TENANT}."
+                fi
+                info "Created tenant quota ${dimension} with limit ${value}."
+                ;;
+            *)
+                die "Found ${count} tenant quotas named ${quota_name}; refusing ambiguous limits."
+                ;;
+        esac
+    done
+    unset api_token
 }
 
 # Reuse an existing pool by name, or choose a non-overlapping /24 from the
@@ -106,8 +162,11 @@ while :; do
         || die "ExternalIPPool lookup at offset ${pool_offset} returned HTTP ${http_code}."
     page_count="$(jq -er '.items // [] | select(type == "array") | length' "$POOL_LIST_FILE")" \
         || die "Fulfillment returned an invalid ExternalIPPool page."
-    page_total="$(jq -er '.total | numbers' "$POOL_LIST_FILE")" \
-        || die "Fulfillment omitted the ExternalIPPool total count."
+    # An empty first page means there are no pools; the gateway can omit total=0.
+    page_total="$(jq -er 'if has("total") then (.total | numbers) else
+        ((.items // []) | if length == 0 then 0 else error("missing total for non-empty page") end) end' \
+        "$POOL_LIST_FILE")" \
+        || die "Fulfillment omitted the ExternalIPPool total for a non-empty page."
     if [[ -z "$POOL_TOTAL" ]]; then
         POOL_TOTAL="$page_total"
     elif [[ "$POOL_TOTAL" != "$page_total" ]]; then
@@ -268,8 +327,11 @@ for ((attempt = 1; attempt <= 60; attempt++)); do
 done
 [[ "$POOL_READY" == true ]] || die "Timed out waiting for ExternalIPPool ${POOL_ID} to become Ready."
 
-# The BMaaS profile may not have created the E2E tenant yet. Create it only
-# when missing, then wait for OSAC's explicit default-network readiness condition.
+# The BMaaS profile may not have created the E2E tenant yet. Seed its limits
+# before creating or checking it, so first-run networking is not rejected at quota zero.
+seed_tenant_network_quotas
+
+# Create the tenant only when missing, then wait for OSAC's explicit default-network readiness condition.
 TENANT_FILE="${TMP_DIR}/tenant.json"
 http_code="$(api_request GET "/tenants/${OSAC_TENANT}" "$TENANT_FILE")" \
     || die "Could not look up tenant ${OSAC_TENANT}."

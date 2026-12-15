@@ -20,3 +20,5 @@ aap:
         AGENTLESS_NET_VLAN_POOL_START: "100"
         AGENTLESS_NET_VLAN_POOL_END: "199"
         AGENTLESS_NET_TRUNK_INTERFACE: "eth1"
+        # NATGateway SNAT leaves the Linux net-node through its upstream link.
+        AGENTLESS_NET_EXTERNAL_INTERFACE: "eth2"

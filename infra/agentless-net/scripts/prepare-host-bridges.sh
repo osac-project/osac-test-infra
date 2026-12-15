@@ -1,30 +1,27 @@
 #!/usr/bin/env bash
 #
-# Attach the containerlab host veths to the bridges the virtual BMH fabric
-# NICs use, and keep bridged frames out of the host firewall.
-#
-# DHCP discovers are IPv4 broadcasts from 0.0.0.0 to 255.255.255.255. With
-# net.bridge.bridge-nf-call-iptables=1 those frames hit the host FORWARD
-# chain, whose policy drops anything outside 10/8 and 192.168/16. ARP is
-# not filtered, so a bridge can look healthy while the guest never gets
-# a lease. Disabling the bridge netfilter hook is what lets the discover
-# reach the leaf.
+# Attach the containerlab host veths to dedicated BMaaS bridges. Allow only
+# bridged traffic on those two fabric ports through the host FORWARD policy.
 #
 # Idempotent. Called after containerlab has created leaf1-swp2 and leaf2-swp2.
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BRIDGES=(br-host1 br-host2)
+BRIDGES=(br-bmaas1 br-bmaas2)
+LEGACY_BRIDGES=(br-host1 br-host2)
+ALL_BRIDGES=("${BRIDGES[@]}" "${LEGACY_BRIDGES[@]}")
 VETHS=(leaf1-swp2 leaf2-swp2)
+# This file is read only when restoring a checkpoint created by an older
+# revision that changed host-wide bridge netfilter sysctls.
 SYSCTL_FILE=/etc/sysctl.d/99-osac-host-bridges.conf
-# Previous runtime values. A second prepare keeps this file so teardown
-# restores the values from before the first change, not the zeros we set.
-# The root-owned directory is searchable but not listable so the scoped runner
-# can check known state paths; each checkpoint and ledger file remains mode 600.
+# The root-owned directory keeps bridge ownership records private while still
+# allowing the scoped runner to check known paths during teardown.
 STATE_DIR=/var/lib/osac-host-bridges
 STATE_FILE=/var/lib/osac-host-bridges/sysctl.prior
 BRIDGE_STATE_FILE=/var/lib/osac-host-bridges/bridges.created
+BMAAS_FORWARD_COMMENT=osac-agentless-net-bmaas-bridge
+BMAAS_FORWARD_RULE_ARGS=()
 
 # shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
 source "${SCRIPT_DIR}/host-bridge-lock.sh"
@@ -271,6 +268,97 @@ bridge_is_present() {
     link_output_contains "$links" "$bridge"
 }
 
+# Match only bridged frames arriving on or leaving the two BMaaS fabric ports.
+# These rules let DHCP and tenant traffic cross the lab ports without changing
+# bridge filtering for the runner or the separate CaaS br-host1/br-host2 bridges.
+bmaas_forward_rule_args() {
+    local veth="$1" direction="$2"
+    BMAAS_FORWARD_RULE_ARGS=(-m physdev --physdev-is-bridged "$direction" "$veth"
+        -m comment --comment "$BMAAS_FORWARD_COMMENT" -j ACCEPT)
+}
+
+add_bmaas_forward_rule() {
+    local veth="$1" direction="$2"
+    bmaas_forward_rule_args "$veth" "$direction"
+    if sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; then
+        return 0
+    fi
+    sudo iptables -w -I FORWARD 1 "${BMAAS_FORWARD_RULE_ARGS[@]}"
+    ADDED_FORWARD_RULES+=("${veth}|${direction}")
+}
+
+remove_bmaas_forward_rule() {
+    local veth="$1" direction="$2"
+    bmaas_forward_rule_args "$veth" "$direction"
+    # Confirm the host firewall is readable before treating a missing rule as clean.
+    sudo iptables -w -S FORWARD >/dev/null
+    while sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; do
+        sudo iptables -w -D FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}"
+    done
+}
+
+ensure_bmaas_forward_rules() {
+    local veth direction
+    for veth in "${VETHS[@]}"; do
+        for direction in --physdev-in --physdev-out; do
+            add_bmaas_forward_rule "$veth" "$direction"
+        done
+    done
+}
+
+rollback_added_bmaas_forward_rules() {
+    local entry veth direction rollback_failed=0
+    for entry in "${ADDED_FORWARD_RULES[@]}"; do
+        IFS='|' read -r veth direction <<<"$entry"
+        if ! remove_bmaas_forward_rule "$veth" "$direction"; then
+            echo "ERROR: could not remove the temporary BMaaS firewall rule for ${veth}." >&2
+            rollback_failed=1
+        fi
+    done
+    return "$rollback_failed"
+}
+
+remove_bmaas_forward_rules() {
+    local veth direction cleanup_failed=0
+    for veth in "${VETHS[@]}"; do
+        for direction in --physdev-in --physdev-out; do
+            if ! remove_bmaas_forward_rule "$veth" "$direction"; then
+                echo "ERROR: could not remove the BMaaS firewall rule for ${veth}." >&2
+                cleanup_failed=1
+            fi
+        done
+    done
+    return "$cleanup_failed"
+}
+
+has_bmaas_forward_rule() {
+    local veth direction
+    if ! sudo iptables -w -S FORWARD >/dev/null 2>&1; then
+        return 2
+    fi
+    for veth in "${VETHS[@]}"; do
+        for direction in --physdev-in --physdev-out; do
+            bmaas_forward_rule_args "$veth" "$direction"
+            if sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+forward_rule_state() {
+    local status
+    command -v iptables >/dev/null 2>&1 || return 1
+    if has_bmaas_forward_rule; then
+        return 0
+    else
+        status=$?
+    fi
+    [[ "$status" -eq 1 ]] && return 1
+    return 2
+}
+
 remove_created_bridges() {
     local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status
     local ledger_exists=0 contents=""
@@ -281,12 +369,12 @@ remove_created_bridges() {
     fi
     # Enumerate links successfully before deciding that the fabric is detached.
     if ! links="$(ip -o link show 2>/dev/null)"; then
-        echo "ERROR: could not enumerate host links; leaving bridge cleanup and sysctl restoration pending." >&2
+        echo "ERROR: could not enumerate host links; leaving bridge and firewall cleanup pending." >&2
         return 1
     fi
     for veth in "${VETHS[@]}"; do
         if link_output_contains "$links" "$veth"; then
-            echo "ERROR: ${veth} still exists; leaving host bridges and sysctls for the active fabric." >&2
+            echo "ERROR: ${veth} still exists; leaving host bridges and firewall rules for the active fabric." >&2
             return 1
         fi
     done
@@ -301,7 +389,7 @@ remove_created_bridges() {
         while IFS='|' read -r bridge owner_alias; do
             [[ -n "$bridge" ]] || continue
             case "$bridge" in
-                br-host1|br-host2) ;;
+                br-bmaas1|br-bmaas2|br-host1|br-host2) ;;
                 *)
                     echo "ERROR: ${BRIDGE_STATE_FILE} contains an unknown bridge name; refusing cleanup." >&2
                     return 1
@@ -314,7 +402,7 @@ remove_created_bridges() {
         done <<< "$contents"
     fi
 
-    for bridge in "${BRIDGES[@]}"; do
+    for bridge in "${ALL_BRIDGES[@]}"; do
         if bridge_is_present "$bridge"; then
             bridge_status=0
         else
@@ -360,7 +448,7 @@ remove_created_bridges() {
             continue
         fi
         if [[ -n "$members" ]]; then
-            echo "ERROR: ${bridge} still has attached interfaces after fabric teardown; preserving it and restoring the host sysctls." >&2
+            echo "ERROR: ${bridge} still has attached interfaces after fabric teardown; preserving it for a later cleanup." >&2
             cleanup_failed=1
             continue
         fi
@@ -421,10 +509,16 @@ remove_created_bridges() {
 }
 
 host_bridge_state_is_pending() {
-    local owner mode bridge alias_file owner_alias
-    # The root-owned, non-listable state directory exposes only existence
-    # checks for the known files; checkpoint contents remain mode 600.
+    local owner mode bridge alias_file owner_alias rule_status
+    # A leftover firewall rule also needs cleanup when bridge creation failed
+    # before its ownership record was published.
     if [[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+        if forward_rule_state; then
+            return 0
+        else
+            rule_status=$?
+        fi
+        [[ "$rule_status" -eq 1 ]] || return 2
         return 1
     fi
     if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
@@ -442,7 +536,7 @@ host_bridge_state_is_pending() {
     fi
     # A failed rollback can leave an alias-tagged bridge before its ledger row
     # was published. Treat that interface as pending state so teardown retries.
-    for bridge in "${BRIDGES[@]}"; do
+    for bridge in "${ALL_BRIDGES[@]}"; do
         alias_file="/sys/class/net/${bridge}/ifalias"
         if [[ -e "$alias_file" ]]; then
             if [[ ! -r "$alias_file" ]] || ! owner_alias="$(cat "$alias_file")"; then
@@ -454,6 +548,12 @@ host_bridge_state_is_pending() {
             fi
         fi
     done
+    if forward_rule_state; then
+        return 0
+    else
+        rule_status=$?
+    fi
+    [[ "$rule_status" -eq 1 ]] || return 2
     return 1
 }
 
@@ -574,94 +674,7 @@ restore_persistent_sysctl_file() {
     rm -f "$restored"
 }
 
-capture_attempt_sysctl_file() {
-    attempt_sysctl_file_existed=0
-    attempt_sysctl_file_mode=""
-    attempt_sysctl_file_uid=""
-    attempt_sysctl_file_gid=""
-    attempt_sysctl_file_backup=""
-    if sudo test -L "$SYSCTL_FILE"; then
-        echo "ERROR: ${SYSCTL_FILE} is a symlink; refusing to replace it." >&2
-        return 1
-    fi
-    if ! sudo test -e "$SYSCTL_FILE"; then
-        return 0
-    fi
-    if ! sudo test -f "$SYSCTL_FILE"; then
-        echo "ERROR: ${SYSCTL_FILE} is not a regular file; refusing to replace it." >&2
-        return 1
-    fi
-    attempt_sysctl_file_existed=1
-    if ! attempt_sysctl_file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"; then
-        echo "ERROR: could not read ${SYSCTL_FILE} permissions for this preparation attempt." >&2
-        return 1
-    fi
-    if ! attempt_sysctl_file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"; then
-        echo "ERROR: could not read ${SYSCTL_FILE} owner for this preparation attempt." >&2
-        return 1
-    fi
-    if ! attempt_sysctl_file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"; then
-        echo "ERROR: could not read ${SYSCTL_FILE} group for this preparation attempt." >&2
-        return 1
-    fi
-    if ! attempt_sysctl_file_backup="$(mktemp)"; then
-        echo "ERROR: could not create a temporary backup for ${SYSCTL_FILE}." >&2
-        return 1
-    fi
-    if ! sudo cat "$SYSCTL_FILE" | tee "$attempt_sysctl_file_backup" >/dev/null; then
-        if ! rm -f "$attempt_sysctl_file_backup"; then
-            echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}; rollback will retry cleanup." >&2
-        else
-            attempt_sysctl_file_backup=""
-        fi
-        echo "ERROR: could not back up ${SYSCTL_FILE} for this preparation attempt." >&2
-        return 1
-    fi
-}
-
-restore_attempt_sysctl_file() {
-    if [[ "$attempt_sysctl_file_existed" == "1" ]]; then
-        if [[ -z "$attempt_sysctl_file_backup" || ! -f "$attempt_sysctl_file_backup" ]]; then
-            echo "ERROR: attempt backup for ${SYSCTL_FILE} is missing; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-        if sudo test -L "$SYSCTL_FILE"; then
-            echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-        if ! sudo install -o "$attempt_sysctl_file_uid" -g "$attempt_sysctl_file_gid" \
-            -m "$attempt_sysctl_file_mode" "$attempt_sysctl_file_backup" "$SYSCTL_FILE"; then
-            echo "ERROR: could not restore this attempt's ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-        if ! sudo cmp -s "$attempt_sysctl_file_backup" "$SYSCTL_FILE"; then
-            echo "ERROR: ${SYSCTL_FILE} does not match this attempt's backup; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-    else
-        if sudo test -L "$SYSCTL_FILE"; then
-            echo "ERROR: ${SYSCTL_FILE} became a symlink; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-        if sudo test -e "$SYSCTL_FILE" && ! sudo rm -f "$SYSCTL_FILE"; then
-            echo "ERROR: could not remove this attempt's ${SYSCTL_FILE}; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-        if sudo test -e "$SYSCTL_FILE" || sudo test -L "$SYSCTL_FILE"; then
-            echo "ERROR: ${SYSCTL_FILE} is still present; keeping ${STATE_FILE}." >&2
-            return 1
-        fi
-    fi
-    if [[ -n "$attempt_sysctl_file_backup" ]]; then
-        if ! rm -f "$attempt_sysctl_file_backup"; then
-            echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}." >&2
-        fi
-        attempt_sysctl_file_backup=""
-    fi
-    return 0
-}
-
-restore_host_bridge_sysctls() {
+restore_host_bridge_state() {
     trap - ERR
     local state_presence_status
     if host_bridge_state_is_pending; then
@@ -673,9 +686,9 @@ restore_host_bridge_sysctls() {
         fi
         return 1
     fi
-    # Do not probe sudo with `true`: scoped runners grant named commands only.
-    # The first privileged operation below reports the specific access failure.
-    local has_sysctl_state=0 bridge_cleanup_status=0
+    # Restore old global sysctl checkpoints only for hosts prepared by a prior
+    # revision; current BMaaS setup changes only its port-scoped firewall rules.
+    local has_sysctl_state=0 bridge_cleanup_status=0 firewall_cleanup_status=0
     if [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]]; then
         has_sysctl_state=1
         if ! state_file_is_trusted; then
@@ -685,15 +698,15 @@ restore_host_bridge_sysctls() {
             return 1
         fi
     fi
-    # Try bridge cleanup after confirming the fabric veths are gone. A failed
-    # delete then leaves its record for retry without blocking sysctl restore.
+    # Remove owned bridges and scoped rules only after confirming fabric veths are gone.
     remove_created_bridges || bridge_cleanup_status=$?
     if [[ "$BRIDGE_CLEANUP_ACTIVE" -eq 1 ]]; then
         return 1
     fi
+    remove_bmaas_forward_rules || firewall_cleanup_status=$?
     if [[ "$has_sysctl_state" -eq 0 ]]; then
-        if [[ "$bridge_cleanup_status" -ne 0 ]]; then
-            echo "ERROR: bridge cleanup failed; its ownership record is retained for retry." >&2
+        if [[ "$bridge_cleanup_status" -ne 0 || "$firewall_cleanup_status" -ne 0 ]]; then
+            echo "ERROR: host bridge or firewall cleanup failed; retry teardown after resolving the reported issue." >&2
             return 1
         fi
         return 0
@@ -723,33 +736,22 @@ restore_host_bridge_sysctls() {
         echo "ERROR: restored the runtime sysctls but could not remove ${STATE_FILE}." >&2
         return 1
     fi
-    info "Restored bridge netfilter sysctls"
-    if [[ "$bridge_cleanup_status" -ne 0 ]]; then
-        echo "ERROR: sysctls were restored, but bridge cleanup failed; its ownership record is retained for retry." >&2
+    info "Restored legacy bridge netfilter state from the prior revision"
+    if [[ "$bridge_cleanup_status" -ne 0 || "$firewall_cleanup_status" -ne 0 ]]; then
+        echo "ERROR: legacy host settings were restored, but bridge or firewall cleanup failed; retry teardown." >&2
         return 1
     fi
 }
 
 if [[ "${1:-}" == "restore" ]]; then
-    restore_host_bridge_sysctls || exit $?
+    restore_host_bridge_state || exit $?
     exit 0
 fi
 
-# Roll back only sysctls this attempt changed. A retry that fails before
-# those writes must not restore the original checkpoint over a running lab.
-changed_sysctls=0
-checkpoint_created=0
-checkpoint_pending=""
-checkpoint_source_tmp=""
 preparation_committed=0
-attempt_ipt=0
-attempt_ip6=0
-sysctl_file_written=0
-attempt_sysctl_file_existed=0
-attempt_sysctl_file_mode=""
-attempt_sysctl_file_uid=""
-attempt_sysctl_file_gid=""
-attempt_sysctl_file_backup=""
+# Roll back only firewall rules this attempt inserted; rules from an earlier
+# successful setup remain in place if a later idempotent run fails.
+ADDED_FORWARD_RULES=()
 # Track only bridges this attempt created until their alias and ledger row are
 # committed, so a cancellation cannot leave a new, untagged host bridge.
 PENDING_CREATED_BRIDGES=()
@@ -818,42 +820,8 @@ prepare_failed() {
     if [[ "$preparation_committed" -eq 1 ]]; then
         exit "$status"
     fi
-    if [[ -n "$checkpoint_source_tmp" ]]; then
-        rm -f "$checkpoint_source_tmp" || echo "WARN: could not remove temporary checkpoint source ${checkpoint_source_tmp}." >&2
-    fi
-    if [[ -n "$checkpoint_pending" ]]; then
-        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove checkpoint staging file ${checkpoint_pending}." >&2
-    fi
+    rollback_added_bmaas_forward_rules || echo "ERROR: one or more temporary BMaaS firewall rules need later cleanup." >&2
     rollback_pending_bridges || echo "ERROR: one or more uncommitted bridges need later cleanup." >&2
-    local ipt_restored=0
-    local ip6_restored=0
-    local persistent_restored=1
-    if [[ "$sysctl_file_written" -eq 1 ]]; then
-        persistent_restored=0
-        if restore_attempt_sysctl_file; then
-            persistent_restored=1
-        fi
-    elif [[ -n "$attempt_sysctl_file_backup" ]]; then
-        rm -f "$attempt_sysctl_file_backup" || true
-    fi
-    # Restore the file before runtime values so a reload cannot reapply the
-    # override between the two rollback steps.
-    if [[ "$persistent_restored" -eq 1 && "$changed_sysctls" -eq 1 ]]; then
-        if sudo sysctl -w "net.bridge.bridge-nf-call-iptables=${attempt_ipt}"; then
-            ipt_restored=1
-        fi
-        if sudo sysctl -w "net.bridge.bridge-nf-call-ip6tables=${attempt_ip6}"; then
-            ip6_restored=1
-        fi
-    fi
-    # Remove a checkpoint created by this failed attempt only after its host
-    # settings are known to be back at their original values. Preserve an
-    # older checkpoint and any new one still needed for recovery.
-    if [[ "$checkpoint_created" -eq 1 && "$persistent_restored" -eq 1 ]]; then
-        if [[ "$changed_sysctls" -eq 0 || ( "$ipt_restored" -eq 1 && "$ip6_restored" -eq 1 ) ]]; then
-            sudo rm -f "$STATE_FILE" || true
-        fi
-    fi
     exit "$status"
 }
 trap prepare_failed ERR EXIT
@@ -866,6 +834,13 @@ if ! command -v sudo >/dev/null 2>&1; then
     exit 1
 fi
 
+# Fail before creating host bridges if the scoped firewall rules cannot be managed.
+if ! command -v iptables >/dev/null 2>&1 || ! sudo iptables -w -S FORWARD >/dev/null; then
+    echo "ERROR: iptables access is required to set up BMaaS bridge forwarding safely." >&2
+    exit 1
+fi
+
+# Load support for bridged packet filtering without changing its global sysctls.
 sudo modprobe br_netfilter
 ensure_bridge_state_dir
 
@@ -948,104 +923,11 @@ for i in "${!BRIDGES[@]}"; do
     info "${veth} is a member of ${bridge}"
 done
 
-info "Disabling bridge netfilter so DHCP discovers are forwarded"
-if sudo test -e "$STATE_FILE" || sudo test -L "$STATE_FILE"; then
-    state_file_is_trusted
-    validate_state_checkpoint
-else
-    # Store the original runtime settings and persistent override together so
-    # retries and teardown can restore the host exactly as it was before setup.
-    ipt="$(sudo sysctl -n net.bridge.bridge-nf-call-iptables)"
-    ip6="$(sudo sysctl -n net.bridge.bridge-nf-call-ip6tables)"
-    if [[ ! "$ipt" =~ ^[01]$ || ! "$ip6" =~ ^[01]$ ]]; then
-        echo "ERROR: refusing to change bridge sysctls; current values are not 0 or 1." >&2
-        exit 1
-    fi
-    file_existed=0
-    file_mode=""
-    file_uid=""
-    file_gid=""
-    file_base64=""
-    if sudo test -L "$SYSCTL_FILE"; then
-        echo "ERROR: ${SYSCTL_FILE} is a symlink; refusing to replace it." >&2
-        exit 1
-    fi
-    if sudo test -e "$SYSCTL_FILE"; then
-        if ! sudo test -f "$SYSCTL_FILE"; then
-            echo "ERROR: ${SYSCTL_FILE} is not a regular file; refusing to replace it." >&2
-            exit 1
-        fi
-        file_existed=1
-        file_mode="$(sudo stat -c '%a' "$SYSCTL_FILE")"
-        file_uid="$(sudo stat -c '%u' "$SYSCTL_FILE")"
-        file_gid="$(sudo stat -c '%g' "$SYSCTL_FILE")"
-        file_base64="$(sudo base64 "$SYSCTL_FILE" | tr -d '\n')"
-    fi
-    checkpoint_source_tmp="$(mktemp)"
-    {
-        printf 'state_version=2\n'
-        printf 'net.bridge.bridge-nf-call-iptables=%s\n' "$ipt"
-        printf 'net.bridge.bridge-nf-call-ip6tables=%s\n' "$ip6"
-        printf 'sysctl_file_existed=%s\n' "$file_existed"
-        if [[ "$file_existed" == "1" ]]; then
-            printf 'sysctl_file_mode=%s\n' "$file_mode"
-            printf 'sysctl_file_uid=%s\n' "$file_uid"
-            printf 'sysctl_file_gid=%s\n' "$file_gid"
-            printf 'sysctl_file_base64=%s\n' "$file_base64"
-        fi
-    } >"$checkpoint_source_tmp"
-    checkpoint_pending="${STATE_FILE}.pending.$$"
-    if sudo test -L "$checkpoint_pending"; then
-        echo "ERROR: ${checkpoint_pending} is a symlink; refusing to publish the checkpoint." >&2
-        exit 1
-    fi
-    if sudo test -e "$checkpoint_pending" && ! sudo rm -f "$checkpoint_pending"; then
-        echo "ERROR: could not remove stale checkpoint staging file ${checkpoint_pending}." >&2
-        exit 1
-    fi
-    if ! sudo install -m 600 -o root -g root "$checkpoint_source_tmp" "$checkpoint_pending"; then
-        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove incomplete checkpoint staging file ${checkpoint_pending}." >&2
-        echo "ERROR: could not stage the bridge sysctl checkpoint." >&2
-        exit 1
-    fi
-    # Reserve rollback ownership before the atomic rename. TERM immediately
-    # after publication must still remove this attempt's uncommitted checkpoint.
-    checkpoint_created=1
-    if ! sudo mv -f "$checkpoint_pending" "$STATE_FILE"; then
-        sudo rm -f "$checkpoint_pending" || echo "WARN: could not remove unpublished checkpoint staging file ${checkpoint_pending}." >&2
-        echo "ERROR: could not publish ${STATE_FILE}." >&2
-        exit 1
-    fi
-    checkpoint_pending=""
-    rm -f "$checkpoint_source_tmp"
-    checkpoint_source_tmp=""
-fi
-# Save the values that this run will need for rollback before writing the
-# persistent override, which could be reloaded into the live kernel.
-attempt_ipt="$(sudo sysctl -n net.bridge.bridge-nf-call-iptables)"
-attempt_ip6="$(sudo sysctl -n net.bridge.bridge-nf-call-ip6tables)"
-if [[ ! "$attempt_ipt" =~ ^[01]$ || ! "$attempt_ip6" =~ ^[01]$ ]]; then
-    echo "ERROR: refusing to change bridge sysctls; current values are not 0 or 1." >&2
-    exit 1
-fi
-capture_attempt_sysctl_file
-sysctl_file_written=1
-# A failed tee can still publish the first setting before returning an error.
-# Mark runtime state as potentially changed so the rollback restores both values.
-changed_sysctls=1
-sudo tee "$SYSCTL_FILE" >/dev/null <<'EOF'
-# Host bridges br-host1 and br-host2 carry tenant DHCP. Bridged frames
-# must not enter iptables; the FORWARD policy drops 0.0.0.0 -> 255.255.255.255.
-net.bridge.bridge-nf-call-iptables = 0
-net.bridge.bridge-nf-call-ip6tables = 0
-EOF
-sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
-sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
+# Keep the runner's existing bridge filtering settings. These accepts are limited
+# to the dedicated BMaaS switch ports, so CaaS bridges and unrelated host traffic
+# continue through the existing firewall policy unchanged.
+info "Adding port-scoped BMaaS bridge forwarding rules"
+ensure_bmaas_forward_rules
 preparation_committed=1
-sysctl_file_written=0
-# The file rollback marker is cleared only after the host settings are committed.
 trap - ERR EXIT HUP INT TERM
-if [[ -n "$attempt_sysctl_file_backup" ]]; then
-    rm -f "$attempt_sysctl_file_backup" || echo "WARN: could not remove temporary sysctl backup ${attempt_sysctl_file_backup}." >&2
-    attempt_sysctl_file_backup=""
-fi
+info "Prepared dedicated BMaaS host bridges and forwarding rules"

@@ -60,7 +60,7 @@ deploy-osac:
 		> $(ENV_INFRA)
 
 deploy-fabric:
-	@echo "=== Deploying containerlab topology, configuring switches, BGP ==="
+	@echo "=== Deploying containerlab topology, configuring switches, and preparing tenant NAT ==="
 	$(SCRIPTS)/deploy-fabric.sh
 
 # Prepare provider networking after the fabric and its AAP inventory are ready.

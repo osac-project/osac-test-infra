@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Deploy containerlab topology, configure switches, attach mgmt VM
-# to the fabric, configure BGP peering.
+# Deploy containerlab topology, configure switches, attach the management VM
+# to the fabric, and prepare the static upstream path used by tenant NAT.
 # Corresponds to setup-lab.sh steps 11-18.
 # Idempotent — safe to re-run.
 #
@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
 # Hold the shared host lock before containerlab changes the topology. The
-# bridge helper inherits this lock while it updates bridge and sysctl state.
+# bridge helper inherits this lock while it updates links and scoped firewall rules.
 # shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
 source "${SCRIPT_DIR}/host-bridge-lock.sh"
 acquire_agentless_host_lock
@@ -30,11 +30,9 @@ SWITCHES=("${PREFIX}-leaf-1" "${PREFIX}-leaf-2")
 NET_NODE="${PREFIX}-net-node"
 UPSTREAM_ROUTER="${PREFIX}-upstream-router"
 
-# BGP peering link (net-node:eth2 <-> upstream-router:eth1)
-BGP_NET_NODE_IP="10.253.0.1/30"
-BGP_UPSTREAM_IP="10.253.0.2/30"
-BGP_NET_NODE_AS=65001
-BGP_UPSTREAM_AS=65000
+# Static upstream transit link (net-node:eth2 <-> upstream-router:eth1)
+UPSTREAM_NET_NODE_IP="10.253.0.1/30"
+UPSTREAM_ROUTER_IP="10.253.0.2/30"
 
 info() { echo "==> $*"; }
 
@@ -323,7 +321,7 @@ rm -f "$RESOLVED_INVENTORY"
 # ---------- install packages on network node ----------
 
 info "Preparing network node..."
-docker exec "$NET_NODE" apk add --no-cache iptables iproute2 python3 openssh frr >/dev/null 2>&1
+docker exec "$NET_NODE" apk add --no-cache iptables iproute2 python3 openssh conntrack-tools >/dev/null 2>&1
 if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     info "Installing dnsmasq and the DHCP supervisor on the network node"
     docker exec "$NET_NODE" apk add --no-cache dnsmasq supervisor
@@ -367,7 +365,7 @@ docker exec "$NET_NODE" ssh-keygen -A >/dev/null 2>&1
 docker exec "$NET_NODE" sh -c "echo 'root:root' | chpasswd"
 docker exec "$NET_NODE" sh -c "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config"
 docker exec "$NET_NODE" /usr/sbin/sshd
-echo "  Installed iptables, iproute2, python3, openssh, frr on net-node"
+echo "  Installed iptables, iproute2, python3, openssh, and conntrack-tools on net-node"
 
 docker exec "$NET_NODE" ip addr replace 10.0.0.30/24 dev eth1
 echo "  net-node:eth1 = 10.0.0.30/24 (native VLAN)"
@@ -376,59 +374,22 @@ docker exec "$NET_NODE" iptables -t nat -C POSTROUTING -s 10.0.0.0/24 -o eth2 -j
     docker exec "$NET_NODE" iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -o eth2 -j MASQUERADE
 echo "  net-node: MASQUERADE 10.0.0.0/24 → eth2"
 
-# ---------- configure BGP peering ----------
+# ---------- configure the static upstream path used by tenant NAT ----------
 
-info "Configuring BGP peering link..."
-docker exec "$NET_NODE" ip addr replace "$BGP_NET_NODE_IP" dev eth2
+# BMaaS tenant NAT needs an active external interface and a return route; this
+# local /30 path supplies both without enabling upstream BGP for this lab stage.
+info "Configuring the static net-node to upstream-router transit path..."
+docker exec "$NET_NODE" ip addr replace "$UPSTREAM_NET_NODE_IP" dev eth2
 docker exec "$NET_NODE" ip link set eth2 up
-docker exec "$UPSTREAM_ROUTER" ip addr replace "$BGP_UPSTREAM_IP" dev eth1
+docker exec "$UPSTREAM_ROUTER" ip addr replace "$UPSTREAM_ROUTER_IP" dev eth1
 docker exec "$UPSTREAM_ROUTER" ip link set eth1 up
-echo "  net-node:eth2 = ${BGP_NET_NODE_IP}, upstream-router:eth1 = ${BGP_UPSTREAM_IP}"
-
-info "Configuring FRR on net-node (AS ${BGP_NET_NODE_AS})..."
-docker exec "$NET_NODE" sh -c "cat > /etc/frr/frr.conf <<EOF
-frr defaults traditional
-hostname net-node
-log syslog informational
-
-router bgp ${BGP_NET_NODE_AS}
- bgp router-id ${BGP_NET_NODE_IP%/*}
- no bgp ebgp-requires-policy
- neighbor ${BGP_UPSTREAM_IP%/*} remote-as ${BGP_UPSTREAM_AS}
- address-family ipv4 unicast
-  redistribute static
- exit-address-family
-EOF"
-docker exec "$NET_NODE" sh -c "sed -i 's/bgpd=no/bgpd=yes/' /etc/frr/daemons"
-docker exec "$NET_NODE" sh -c "/usr/lib/frr/frrinit.sh start" 2>/dev/null || true
-
-info "Preparing upstream router..."
-docker exec "$UPSTREAM_ROUTER" apk add --no-cache frr iptables >/dev/null 2>&1
-
-info "Configuring FRR on upstream-router (AS ${BGP_UPSTREAM_AS})..."
-docker exec "$UPSTREAM_ROUTER" sh -c "cat > /etc/frr/frr.conf <<EOF
-frr defaults traditional
-hostname upstream-router
-log syslog informational
-
-router bgp ${BGP_UPSTREAM_AS}
- bgp router-id ${BGP_UPSTREAM_IP%/*}
- no bgp ebgp-requires-policy
- neighbor ${BGP_NET_NODE_IP%/*} remote-as ${BGP_NET_NODE_AS}
- address-family ipv4 unicast
- exit-address-family
-EOF"
-docker exec "$UPSTREAM_ROUTER" sh -c "sed -i 's/bgpd=no/bgpd=yes/' /etc/frr/daemons"
-docker exec "$UPSTREAM_ROUTER" sh -c "/usr/lib/frr/frrinit.sh start" 2>/dev/null || true
-
-info "Waiting for BGP session to establish (10s)..."
-sleep 10
+echo "  net-node:eth2 = ${UPSTREAM_NET_NODE_IP}, upstream-router:eth1 = ${UPSTREAM_ROUTER_IP}"
 
 docker exec "$UPSTREAM_ROUTER" sysctl -w net.ipv4.ip_forward=1 >/dev/null
 docker exec "$UPSTREAM_ROUTER" iptables -t nat -C POSTROUTING -o eth0 -j MASQUERADE 2>/dev/null || \
     docker exec "$UPSTREAM_ROUTER" iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-docker exec "$NET_NODE" ip route replace default via ${BGP_UPSTREAM_IP%/*} dev eth2
-echo "  Lab hack: net-node default route via upstream-router, u/s MASQUERADE → eth0"
+docker exec "$NET_NODE" ip route replace default via "${UPSTREAM_ROUTER_IP%/*}" dev eth2
+echo "  net-node default route uses upstream-router; its egress NAT uses eth0"
 
 ip route replace 192.168.100.0/24 via "${MGMT_PREFIX}.40"
 echo "  Added host route 192.168.100.0/24 via ${MGMT_PREFIX}.40 (upstream-router)"

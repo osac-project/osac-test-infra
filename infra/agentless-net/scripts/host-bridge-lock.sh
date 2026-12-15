@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Serialize every operation that changes the shared AgentlessNet host topology
-# or its bridge sysctl checkpoint, regardless of which account starts the job.
+# Serialize host topology changes, BMaaS forwarding-rule changes, and legacy
+# bridge-state restoration regardless of which account starts the job.
 
 HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
 

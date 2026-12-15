@@ -45,5 +45,8 @@ this file grows with them.
 
 The host bootstrap is shared: both variants need `cluster-tool`, `oc`, and
 Helm to boot SNO and install OSAC. Go, grpcurl and uv are installed only for
-the BMaaS flow; CaaS-specific setup and teardown scripts are unchanged by this
-deployment step.
+the BMaaS flow. BMaaS uses dedicated `br-bmaas1` and `br-bmaas2` bridges with
+forwarding rules limited to the two switch-facing ports; it leaves global
+bridge-filter settings and the CaaS `br-host1`/`br-host2` bridges unchanged.
+The BMaaS net-node keeps a static upstream route for tenant NAT, without
+configuring upstream BGP in this deployment stage.

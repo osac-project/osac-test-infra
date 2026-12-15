@@ -454,17 +454,18 @@ jobs:
             exit 1
           fi
 
-      # Fails the run if the lab is not actually up, so the BMI step (next
-      # PR) starts from something this job already proved. Nothing is created
-      # on the cluster here.
+      # Confirm the network and fabric are ready. The OSAC install step already
+      # waits for its deployments, and the prior networking step waits for the
+      # tenant condition; this check verifies that condition and the fabric nodes.
       - name: Confirm the lab is up
         timeout-minutes: 10
         shell: bash
         env:
           OSAC_NAMESPACE: osac-e2e-ci
+          OSAC_TENANT: osac-e2e-ci
         run: |
           set -euo pipefail
-          # Use the kubeconfig recorded during boot, then verify OSAC and every fabric node.
+          # Use the kubeconfig recorded during boot to check tenant readiness through the private API.
           if [ ! -f infra/agentless-net/.mgmt-network ]; then
             echo "::error::deploy-ocp did not record infra/agentless-net/.mgmt-network."
             exit 1
@@ -472,29 +473,51 @@ jobs:
           # shellcheck source=infra/agentless-net/scripts/use-kubeconfig.sh
           source infra/agentless-net/scripts/use-kubeconfig.sh
           use_kubeconfig infra/agentless-net/.mgmt-network
-          echo "--- OSAC pods in ${OSAC_NAMESPACE} ---"
-          oc get pods -n "$OSAC_NAMESPACE" --no-headers | awk '{print $3}' | sort | uniq -c
-          # The BMaaS profile installs the bare-metal fulfillment operator. It
-          # is what creates a BMaaS instance, so a lab without it cannot host
-          # the BMI step. An empty match is a failure, not a skip.
-          oc wait deploy/fulfillment-grpc-server -n "$OSAC_NAMESPACE" \
-            --for=condition=Available --timeout=120s
-          oc wait deploy/osac-operator -n "$OSAC_NAMESPACE" \
-            --for=condition=Available --timeout=120s
-          bmf_deploys="$(oc get deploy -n "$OSAC_NAMESPACE" -o name | grep -i bmf || true)"
-          if [ -z "$bmf_deploys" ]; then
-            echo "::error::no bare-metal fulfillment (bmf) deployment in ${OSAC_NAMESPACE}; the bmaas profile did not install."
+
+          # Verify the default-network condition once more without repeating the OSAC deployment waits.
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          ca_file="${workdir}/fulfillment-ca.crt"
+          auth_file="${workdir}/curl-auth.conf"
+          tenant_file="${workdir}/tenant.json"
+          if ! oc get configmap default-ingress-cert -n openshift-config-managed -o json \
+              | jq -er '.data["ca-bundle.crt"] | select(type == "string" and length > 0)' >"$ca_file"; then
+            echo "::error::could not read the OpenShift ingress CA for the BMaaS readiness check."
             exit 1
           fi
-          # shellcheck disable=SC2086  # one deployment name per word, on purpose
-          oc wait $bmf_deploys -n "$OSAC_NAMESPACE" --for=condition=Available --timeout=120s
+          chmod 600 "$ca_file"
+          fulfillment_host="$(oc get route fulfillment-internal-api -n "$OSAC_NAMESPACE" \
+            -o jsonpath='{.status.ingress[0].host}')"
+          if [ -z "$fulfillment_host" ]; then
+            echo "::error::the Fulfillment internal API route has no host."
+            exit 1
+          fi
+          api_token="$(oc create token admin -n "$OSAC_NAMESPACE" --duration=10m)"
+          printf 'header = "Authorization: Bearer %s"\n' "$api_token" >"$auth_file"
+          chmod 600 "$auth_file"
+          unset api_token
+          http_code="$(curl --disable --cacert "$ca_file" --config "$auth_file" \
+            --connect-timeout 5 --max-time 15 --silent --show-error \
+            --output "$tenant_file" --write-out '%{http_code}' \
+            "https://${fulfillment_host}/api/private/v1/tenants/${OSAC_TENANT}")" \
+            || { echo "::error::could not read BMaaS tenant readiness."; exit 1; }
+          if [ "$http_code" != 200 ] || ! jq -e \
+            'any((.status.conditions // .object.status.conditions // [])[]?;
+              .type == "TENANT_CONDITION_TYPE_DEFAULT_NETWORKING_READY" and
+              .status == "CONDITION_STATUS_TRUE")' "$tenant_file" >/dev/null; then
+            echo "::error::tenant ${OSAC_TENANT} is not DefaultNetworkingReady (HTTP ${http_code})."
+            exit 1
+          fi
+          echo "Tenant ${OSAC_TENANT} reports DefaultNetworkingReady."
+
+          # The two leaves, Linux net-node, and upstream-router complete this lab's fabric.
           echo "--- fabric containers ---"
           docker ps --format '{{.Names}}' | grep '^clab-agentless-net-lab-' | sort
           for c in leaf-1 leaf-2 net-node upstream-router; do
             docker ps --format '{{.Names}}' | grep -qx "clab-agentless-net-lab-$c" \
               || { echo "::error::fabric container clab-agentless-net-lab-$c is not running"; exit 1; }
           done
-          echo "Lab deployed: SNO with OSAC + BMaaS, and the containerlab fabric."
+          echo "Lab ready: BMaaS tenant networking and the containerlab fabric are up; no BMI was created."
 
       # Diagnostics of both kinds run before the box goes away: gather-infra
       # collects host, containerlab, switch and cluster state, gather-e2e
