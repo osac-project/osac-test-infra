@@ -179,9 +179,14 @@ bridge_recorded_alias() {
     sudo awk -F'|' -v name="$bridge" '$1 == name { print $2; exit }' "$BRIDGE_STATE_FILE"
 }
 
+bridge_recorded_state() {
+    local bridge="$1"
+    sudo awk -F'|' -v name="$bridge" '$1 == name { print $3; exit }' "$BRIDGE_STATE_FILE"
+}
+
 # Record a new bridge, replacing stale name entries with one atomic ledger write.
 record_created_bridge() {
-    local bridge="$1" owner_alias="$2" recorded_alias record_status replace_existing=0
+    local bridge="$1" owner_alias="$2" record_state="${3:-}" recorded_alias recorded_state record_status replace_existing=0
     local contents filtered updated
     ensure_bridge_state_file || return 1
     bridge_state_file_is_trusted || return 1
@@ -195,8 +200,12 @@ record_created_bridge() {
         echo "ERROR: could not read ${BRIDGE_STATE_FILE}." >&2
         return 1
     fi
+    if ! recorded_state="$(bridge_recorded_state "$bridge")"; then
+        echo "ERROR: could not read the state for ${bridge} from ${BRIDGE_STATE_FILE}." >&2
+        return 1
+    fi
     if bridge_is_recorded "$bridge"; then
-        if [[ "$recorded_alias" == "$owner_alias" ]]; then
+        if [[ "$recorded_alias" == "$owner_alias" && "$recorded_state" == "$record_state" ]]; then
             return 0
         fi
         # The live alias proves this is a new or recovered lab bridge instance.
@@ -226,6 +235,9 @@ record_created_bridge() {
         updated="${filtered}"$'\n'"${bridge}|${owner_alias}"
     else
         updated="${bridge}|${owner_alias}"
+    fi
+    if [[ -n "$record_state" ]]; then
+        updated+="|${record_state}"
     fi
     publish_bridge_state_contents "$updated"
 }
@@ -281,7 +293,7 @@ bridge_is_present() {
 
 # Delete only lab-owned bridges after all fabric veths are confirmed absent.
 remove_created_bridges() {
-    local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status
+    local bridge veth members owner_alias verified_alias record_state links cleanup_failed=0 bridge_status
     local ledger_exists=0 contents=""
     BRIDGE_CLEANUP_ACTIVE=1
     if ! command -v ip >/dev/null 2>&1; then
@@ -307,7 +319,7 @@ remove_created_bridges() {
             echo "ERROR: could not read ${BRIDGE_STATE_FILE}; leaving recorded bridges in place." >&2
             return 1
         fi
-        while IFS='|' read -r bridge owner_alias; do
+        while IFS='|' read -r bridge owner_alias record_state; do
             [[ -n "$bridge" ]] || continue
             case "$bridge" in
                 br-host1|br-host2) ;;
@@ -320,6 +332,13 @@ remove_created_bridges() {
                 echo "ERROR: ${BRIDGE_STATE_FILE} contains an invalid owner token for ${bridge}." >&2
                 return 1
             fi
+            case "$record_state" in
+                ""|pending) ;;
+                *)
+                    echo "ERROR: ${BRIDGE_STATE_FILE} contains an invalid record state for ${bridge}." >&2
+                    return 1
+                    ;;
+            esac
         done <<< "$contents"
     fi
 
@@ -347,6 +366,21 @@ remove_created_bridges() {
         if ! owner_alias="$(bridge_alias "$bridge")"; then
             cleanup_failed=1
             continue
+        fi
+        if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
+            record_state="$(bridge_recorded_state "$bridge")"
+            recorded_alias="$(bridge_recorded_alias "$bridge")"
+            if [[ "$record_state" == pending ]]; then
+                if [[ "$recorded_alias" != "$owner_alias" ]]; then
+                    echo "ERROR: ${bridge} does not match its pending create alias; preserving it for manual cleanup." >&2
+                    cleanup_failed=1
+                    continue
+                fi
+                if ! record_created_bridge "$bridge" "$owner_alias"; then
+                    cleanup_failed=1
+                    continue
+                fi
+            fi
         fi
         if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
             if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
@@ -919,6 +953,12 @@ for i in "${!BRIDGES[@]}"; do
         fi
         info "Creating ${bridge}"
         owner_alias="osac-agentless-net:$(cat /proc/sys/kernel/random/uuid)"
+        # Persist intent before ip runs so restore can find an untagged bridge
+        # if a signal interrupts creation after the kernel adds the interface.
+        if ! record_created_bridge "$bridge" "$owner_alias" pending; then
+            echo "ERROR: could not record pending ownership for ${bridge}." >&2
+            exit 1
+        fi
         # Defer catchable signals until the new bridge has both its owner alias
         # and durable ledger row, so teardown can find it if rollback fails.
         BRIDGE_CREATE_IN_PROGRESS=1
@@ -930,9 +970,11 @@ for i in "${!BRIDGES[@]}"; do
         bridge_created_by_attempt=false
         if [[ "$create_status" -eq 0 ]]; then
             bridge_created_by_attempt=true
-        elif ((create_status >= 128)) && ip link show "$bridge" >/dev/null 2>&1; then
-            # A signal may interrupt ip after the kernel has created the bridge.
-            bridge_created_by_attempt=true
+        elif ((create_status >= 128)) && bridge_is_present "$bridge"; then
+            # Claim an interrupted create only if its live alias proves identity.
+            if current_alias="$(bridge_alias "$bridge")" && [[ "$current_alias" == "$owner_alias" ]]; then
+                bridge_created_by_attempt=true
+            fi
         fi
         if [[ "$bridge_created_by_attempt" == true ]]; then
             PENDING_CREATED_BRIDGES+=("$bridge")
@@ -948,6 +990,12 @@ for i in "${!BRIDGES[@]}"; do
             forget_pending_bridge "$bridge"
         else
             BRIDGE_CREATE_IN_PROGRESS=0
+            if [[ "$create_status" -lt 128 && "$PENDING_PREPARE_SIGNAL" -eq 0 ]]; then
+                if ! retire_bridge_record "$bridge"; then
+                    echo "ERROR: could not clear the failed create intent for ${bridge}." >&2
+                    exit 1
+                fi
+            fi
             if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
                 create_status="$PENDING_PREPARE_SIGNAL"
                 PENDING_PREPARE_SIGNAL=0
@@ -975,8 +1023,21 @@ for i in "${!BRIDGES[@]}"; do
         if [[ "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
             # Recover an alias-tagged bridge left behind if the previous run
             # stopped between creating the bridge and writing its ledger row.
+            if bridge_is_recorded "$bridge"; then
+                recorded_state="$(bridge_recorded_state "$bridge")"
+                recorded_alias="$(bridge_recorded_alias "$bridge")"
+                if [[ "$recorded_state" == pending && "$recorded_alias" != "$owner_alias" ]]; then
+                    echo "ERROR: ${bridge} does not match its pending create alias; refusing to reuse it." >&2
+                    exit 1
+                fi
+            fi
             record_created_bridge "$bridge" "$owner_alias"
         elif bridge_is_recorded "$bridge"; then
+            recorded_state="$(bridge_recorded_state "$bridge")"
+            if [[ "$recorded_state" == pending ]]; then
+                echo "ERROR: ${bridge} has an unresolved create intent without a matching owner alias; refusing to reuse it." >&2
+                exit 1
+            fi
             echo "WARN: ${bridge} has a legacy name-only record; this run will preserve it during teardown because its instance cannot be verified." >&2
         else
             ledger_status=$?
