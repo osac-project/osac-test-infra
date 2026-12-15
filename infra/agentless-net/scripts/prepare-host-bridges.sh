@@ -332,14 +332,15 @@ forward_rule_is_listed() {
 }
 
 forward_rule_exists() {
-    local veth="$1" direction="$2" check_output check_status
+    local veth="$1" direction="$2" check_status
     bmaas_forward_rule_args "$veth" "$direction"
-    if check_output="$(sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>&1)"; then
+    if sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" >/dev/null 2>&1; then
         return 0
     else
         check_status=$?
     fi
-    if [[ "$check_status" -ne 1 || -n "$check_output" ]]; then
+    # iptables emits stderr for a normal no-match; status 1 is the documented signal.
+    if [[ "$check_status" -ne 1 ]]; then
         echo "ERROR: iptables could not check the BMaaS forwarding rule for ${veth}." >&2
         return 2
     fi
