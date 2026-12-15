@@ -5,11 +5,7 @@
 # tooling. Installs packages and pinned tool versions (checksum-verified),
 # initializes cluster-tool with a fresh client keypair, points chrony at the
 # Assisted source network, and enables libvirtd/haproxy.
-#
-# Required env: CLUSTER_TOPOLOGY (sno|mno)
 set -euxo pipefail
-
-: "${CLUSTER_TOPOLOGY:?CLUSTER_TOPOLOGY is required}"
 
 [[ "${EUID}" -eq 0 ]] || { echo "::error::This script must run as root." >&2; exit 1; }
 
