@@ -301,6 +301,138 @@ collect_router_evidence() {
     rm -f "${body}"
 }
 
+# Install-time Helm hook jobs (apply-ca-bundle, configure-mce, the AAP
+# bootstrap) run against a 1800s deadline in osac-infra, ansible-aap or the
+# release namespace, and teardown destroys their pods. The pod logs and the
+# rollout state of the operators they drive are the only record of why an
+# install stalled (OSAC-9028, OSAC-9030, OSAC-9031), so they are gathered
+# right after the E2E namespace, before the heavier sweeps. Every capture is
+# best-effort: bounded by capture_with_timeout, a failure prints a loud
+# line, and the function continues.
+collect_install_hook_evidence() {
+    local dir="$MGMT_CLUSTER_DIR/install-hooks"
+    local jobs_json pods_json job_ns job_name job_uid job_dir
+    local pod container kind log_prefix
+    local mce_json mce_name
+    local deploy_hits deploy_ns deploy_name
+    mkdir -p "${dir}"
+
+    # Full snapshot first: every job in the cluster and its status at gather
+    # time, before anything below can fail.
+    capture_with_timeout "jobs -A wide" 30s oc get jobs -A -o wide \
+        > "${dir}/jobs-all.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: jobs -A -o wide (exit $?); continuing" >&2
+
+    # The hook jobs the osac chart owns, whatever namespace the release put
+    # them in; matched by name so a renamed namespace cannot hide them.
+    jobs_json=$(capture_with_timeout "hook job discovery" 30s oc get jobs -A -o json \
+        2> "${dir}/job-discovery-errors.txt") \
+        || { echo "  CAPTURE FAILED: jobs -A -o json (exit $?); continuing" >&2; jobs_json='{"items":[]}'; }
+    while IFS=$'\t' read -r job_ns job_name job_uid; do
+        [[ -z "${job_name}" ]] && continue
+        job_dir="${dir}/${job_ns}__${job_name}"
+        mkdir -p "${job_dir}"
+        capture_with_timeout "hook job yaml ${job_ns}/${job_name}" 30s \
+            oc get job "${job_name}" -n "${job_ns}" -o yaml \
+            > "${job_dir}/job.yaml" 2>&1 \
+            || echo "  CAPTURE FAILED: job yaml ${job_ns}/${job_name} (exit $?); continuing" >&2
+        # The namespace's events: the tickets ask for the hook pods'
+        # readiness events, and the late namespace sweep is truncated
+        # whenever the gather runs against its cancelled-path budget.
+        capture_with_timeout "hook namespace events ${job_ns}" 30s \
+            oc get events -n "${job_ns}" --sort-by=.lastTimestamp \
+            > "${job_dir}/events.txt" 2>&1 \
+            || echo "  CAPTURE FAILED: events -n ${job_ns} (exit $?); continuing" >&2
+
+        # The job's pods, matched on the job's UID: pods of an earlier job
+        # with a similar name must not be missed, and unrelated pods must
+        # not be captured.
+        pods_json=$(capture_with_timeout "hook job pods ${job_ns}" 30s \
+            oc get pods -n "${job_ns}" -o json 2>> "${job_dir}/capture-errors.txt") \
+            || { echo "  CAPTURE FAILED: pods -n ${job_ns} -o json (exit $?); continuing" >&2; pods_json='{"items":[]}'; }
+        while IFS=$'\t' read -r pod container kind; do
+            [[ -z "${pod}" ]] && continue
+            capture_with_timeout "hook pod yaml ${job_ns}/${pod}" 30s \
+                oc get pod "${pod}" -n "${job_ns}" -o yaml \
+                > "${job_dir}/pod-${pod}.yaml" 2>&1 \
+                || echo "  CAPTURE FAILED: pod yaml ${job_ns}/${pod} (exit $?); continuing" >&2
+            # describe's Events section carries the pod events; the yaml
+            # plus describe pair is the pod's full state.
+            capture_with_timeout "hook pod describe ${job_ns}/${pod}" 30s \
+                oc describe pod "${pod}" -n "${job_ns}" \
+                > "${job_dir}/pod-${pod}-describe.txt" 2>&1 \
+                || echo "  CAPTURE FAILED: pod describe ${job_ns}/${pod} (exit $?); continuing" >&2
+            # Current and previous logs with the same flags
+            # collect_namespace_logs uses, tail-bounded: a hook pod that
+            # looped for half an hour has far more output than is useful.
+            # 30s per capture, not 60s: this sweep also runs inside the
+            # cancelled path's tight budget, and losing later captures to
+            # two slow ones would defeat the point.
+            log_prefix="${job_dir}/pod-${pod}__${kind}__${container}"
+            capture_with_timeout "hook pod logs ${job_ns}/${pod}/${container} current" 30s \
+                oc logs "${pod}" -n "${job_ns}" -c "${container}" --timestamps --tail=500 \
+                > "${log_prefix}__current.log" 2>&1 \
+                || echo "  CAPTURE FAILED: pod logs ${job_ns}/${pod}/${container} current (exit $?); continuing" >&2
+            capture_with_timeout "hook pod logs ${job_ns}/${pod}/${container} previous" 30s \
+                oc logs "${pod}" -n "${job_ns}" -c "${container}" --timestamps --tail=500 --previous \
+                > "${log_prefix}__previous.log" 2>&1 \
+                || echo "  CAPTURE FAILED: pod logs ${job_ns}/${pod}/${container} previous (exit $?); continuing" >&2
+        done < <(jq -r --arg uid "${job_uid}" \
+            '.items[]? | select(any(.metadata.ownerReferences[]?; .uid == $uid)) |
+            .metadata.name as $pod |
+            (.spec.containers[]? | [$pod, .name, "container"]),
+            (.spec.initContainers[]? | [$pod, .name, "init"]) | @tsv' \
+            <<< "${pods_json}" 2>> "${job_dir}/capture-errors.txt")
+    done < <(jq -r '.items[]?
+        | select(.metadata.name | test("osac-infra-|osac-aap-bootstrap"))
+        | [.metadata.namespace, .metadata.name, (.metadata.uid // "")] | @tsv' \
+        <<< "${jobs_json}" 2>> "${dir}/job-discovery-errors.txt")
+
+    # Rollout states of the operators the install hooks drive. MCE first:
+    # the wide snapshot always, plus the full object whenever one exists.
+    # multiclusterengine is CLUSTER-SCOPED: it has no namespace, so the
+    # object is requested without -n and the discovery emits the name only
+    # (an @tsv with a null namespace emits a leading tab that the read
+    # below would strip, silently skipping every object).
+    capture_with_timeout "multiclusterengine -A wide" 30s \
+        oc get multiclusterengine -A -o wide > "${dir}/multiclusterengine.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: multiclusterengine -A -o wide (exit $?); continuing" >&2
+    mce_json=$(capture_with_timeout "multiclusterengine discovery" 30s \
+        oc get multiclusterengine -A -o json 2> "${dir}/multiclusterengine-errors.txt") \
+        || { echo "  CAPTURE FAILED: multiclusterengine -A -o json (exit $?); continuing" >&2; mce_json='{"items":[]}'; }
+    while IFS= read -r mce_name; do
+        [[ -z "${mce_name}" ]] && continue
+        capture_with_timeout "multiclusterengine yaml ${mce_name}" 30s \
+            oc get multiclusterengine "${mce_name}" -o yaml \
+            > "${dir}/multiclusterengine-${mce_name}.yaml" 2>&1 \
+            || echo "  CAPTURE FAILED: multiclusterengine yaml ${mce_name} (exit $?); continuing" >&2
+    done < <(jq -r '.items[]? | .metadata.name' \
+        <<< "${mce_json}" 2>> "${dir}/multiclusterengine-errors.txt")
+
+    # The deployments the hook tickets name -- assisted-service, HyperShift,
+    # keycloak-service, trust-manager -- across every namespace. A grep that
+    # matches nothing is recorded as such on purpose, not left as a silent
+    # empty file. Note: grep's exit 1 on no match is expected here; this
+    # script does not run under errexit, so the unguarded assignment only
+    # ever yields an empty deploy_hits variable.
+    capture_with_timeout "deploys -A wide" 60s oc get deploy -A -o wide \
+        > "${dir}/deploys-all.txt" 2>&1 \
+        || echo "  CAPTURE FAILED: deploy -A -o wide (exit $?); continuing" >&2
+    deploy_hits=$(grep -Ei 'assisted-service|hypershift|keycloak|trust-manager' "${dir}/deploys-all.txt")
+    if [[ -n "${deploy_hits}" ]]; then
+        printf '%s\n' "${deploy_hits}" > "${dir}/rollout-deploys.txt"
+    else
+        echo "no match" > "${dir}/rollout-deploys.txt"
+    fi
+    while IFS=$'\t' read -r deploy_ns deploy_name; do
+        [[ -z "${deploy_name}" ]] && continue
+        capture_with_timeout "deploy describe ${deploy_ns}/${deploy_name}" 30s \
+            oc describe deploy "${deploy_name}" -n "${deploy_ns}" \
+            > "${dir}/deploy-${deploy_ns}__${deploy_name}.txt" 2>&1 \
+            || echo "  CAPTURE FAILED: describe deploy ${deploy_ns}/${deploy_name} (exit $?); continuing" >&2
+    done < <(awk '{print $1 "\t" $2}' <<< "${deploy_hits}")
+}
+
 # Collect MCO evidence first, before workload diagnostics use the collection
 # budget. The host helper's marker limits this addition to compact MNO runs;
 # all files still pass through the redaction and upload checks below.
@@ -310,6 +442,11 @@ if [[ -f "${ARTIFACT_DIR}/compact-boot/.collection-complete" ]]; then
 fi
 
 collect_namespace_logs "$E2E_NAMESPACE" "$MGMT_CLUSTER_DIR/namespaces/$E2E_NAMESPACE"
+
+# Install-hook evidence before the heavier sweeps: teardown destroys these
+# pods, and a crash later in the gather must not lose what they left behind.
+echo "Collecting install hook evidence (jobs, pods, rollout states)..."
+collect_install_hook_evidence
 
 echo "Collecting router hop evidence (routes, endpoints, router access log)..."
 collect_router_evidence "$E2E_NAMESPACE"
@@ -397,7 +534,7 @@ oc get routes -n "${E2E_NAMESPACE}" -o wide > "$MGMT_CLUSTER_DIR/routes.txt" 2>&
 oc get routes -n keycloak -o wide > "$MGMT_CLUSTER_DIR/routes-keycloak.txt" 2>&1 || true
 
 read -r -a extra_log_namespaces <<< "${OSAC_LOG_NAMESPACES:-}"
-for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift "${extra_log_namespaces[@]}"; do
+for ns in cert-manager openshift-machine-api osac-operators multicluster-engine hypershift osac-infra osac-deps "${extra_log_namespaces[@]}"; do
     if capture_with_timeout "namespace lookup ${ns}" 30s oc get namespace "${ns}" \
         >/dev/null 2>> "$MGMT_CLUSTER_DIR/namespace-discovery-errors.txt"; then
         echo "Gathering logs from namespace ${ns}..."
@@ -646,6 +783,142 @@ oc get volumeattachments -o wide > "$STORAGE_DIR/volumeattachments.txt" 2>&1 || 
 for pod in $(oc get pods -n openshift-storage -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
     oc logs "${pod}" -n openshift-storage > "$STORAGE_DIR/pod-${pod}.log" 2>&1 || true
 done
+
+# ── VAST storage endpoint (OSAC-8073) ─────────────────────────────────────────
+# Only present on a lab that deployed the storage endpoint, and the appliance runs as a
+# libvirt domain on this host, so the cluster side and the host side are both collected.
+# Nothing here reads a Secret: the tenant config Secrets are listed by name only, and the
+# IG ConfigMap holds settings (VAST_*, POD_*) rather than credentials.
+if oc get namespace vast-csi-system >/dev/null 2>&1 || capture_with_timeout "virsh discovery" 3s virsh list --all --name 2>/dev/null | grep -qi vast; then
+    echo "Collecting VAST storage endpoint diagnostics..."
+    VAST_DIR="$MGMT_CLUSTER_DIR/storage/vast"
+    mkdir -p "$VAST_DIR"
+
+    # The two controllers and two node agents, plus the CSI operator: a provisioning or
+    # attach failure (VIP pool resolution, VMS TLS) shows up only in their logs.
+    if oc get namespace vast-csi-system >/dev/null 2>&1; then
+        capture_with_timeout "vast-csi-system pods" 30s oc get pods -n vast-csi-system -o wide > "$VAST_DIR/csi-pods.txt" 2>&1 || true
+        capture_with_timeout "vast-csi-system pod descriptions" 30s oc describe pods -n vast-csi-system > "$VAST_DIR/csi-pods-describe.txt" 2>&1 || true
+        for pod in $(oc get pods -n vast-csi-system -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            capture_with_timeout "vast pod ${pod} log" 30s oc logs "${pod}" -n vast-csi-system > "$VAST_DIR/pod-${pod}.log" 2>&1 || true
+            capture_with_timeout "vast pod ${pod} previous log" 30s oc logs "${pod}" -n vast-csi-system --previous > "$VAST_DIR/pod-${pod}.previous.log" 2>&1 || true
+        done
+    fi
+
+    # Registration state: which drivers exist, what the tenants were granted, and the
+    # StorageClass parameters (they name the per-tenant CSI Secrets, not their contents).
+    capture_with_timeout "csidrivers" 30s oc get csidrivers -o yaml > "$VAST_DIR/csidrivers.yaml" 2>&1 || true
+    capture_with_timeout "tenants" 30s oc get tenants -A -o yaml > "$VAST_DIR/tenants.yaml" 2>&1 || true
+    capture_with_timeout "storageclasses" 30s oc get sc -o yaml > "$VAST_DIR/storageclasses.yaml" 2>&1 || true
+    capture_with_timeout "volumesnapshotclasses" 30s oc get volumesnapshotclasses -o yaml > "$VAST_DIR/volumesnapshotclasses.yaml" 2>&1 || true
+    capture_with_timeout "volumeattachments" 30s oc get volumeattachments -o wide > "$VAST_DIR/volumeattachments.txt" 2>&1 || true
+    oc get pvc -A -o wide > "$VAST_DIR/pvcs-all.txt" 2>&1 || true
+
+    # The AAP install lock: a storage job whose Lease was rejected (empty ownerReferences,
+    # POD_NAME/POD_UID missing) retries for ~40 minutes and leaves no other trace.
+    capture_with_timeout "aap leases" 30s oc get leases -n "${E2E_NAMESPACE}" -o yaml > "$VAST_DIR/aap-leases.yaml" 2>&1 || true
+
+    # The instance group's inputs decide TLS validation, the VIP pool supernet and the
+    # POD_* variables, and are what a lab patch changes.
+    capture_with_timeout "storage IG config" 30s oc get configmap storage-operations-ig -n "${E2E_NAMESPACE}" -o yaml > "$VAST_DIR/storage-ig-configmap.yaml" 2>&1 || true
+    oc get secret -n "${E2E_NAMESPACE}" -o custom-columns='NAME:.metadata.name,LABELS:.metadata.labels' 2>/dev/null \
+        | grep -E "vast-(tenant|csi)-" > "$VAST_DIR/storage-secrets-index.txt" 2>&1 || true
+
+    # Host side: the appliance domain, its disks, and the golden image it was cloned from.
+    if command -v virsh >/dev/null 2>&1; then
+        for domain in $(capture_with_timeout "virsh list" 3s virsh list --all --name 2>/dev/null | grep -i vast); do
+            capture_with_timeout "virsh dominfo ${domain}" 5s virsh dominfo "${domain}" > "$VAST_DIR/domain-${domain}-info.txt" 2>&1 || true
+            capture_with_timeout "virsh dumpxml ${domain}" 5s virsh dumpxml "${domain}" > "$VAST_DIR/domain-${domain}.xml" 2>&1 || true
+            capture_with_timeout "virsh domblklist ${domain}" 5s virsh domblklist "${domain}" --details > "$VAST_DIR/domain-${domain}-disks.txt" 2>&1 || true
+            capture_with_timeout "virsh dommemstat ${domain}" 5s virsh dommemstat "${domain}" > "$VAST_DIR/domain-${domain}-memory.txt" 2>&1 || true
+            for target in $(capture_with_timeout "virsh domblklist ${domain}" 5s virsh domblklist "${domain}" 2>/dev/null | awk 'NR>2 {print $1}'); do
+                capture_with_timeout "virsh domblkinfo ${domain} ${target}" 5s virsh domblkinfo "${domain}" "${target}" > "$VAST_DIR/domain-${domain}-${target}-blk.txt" 2>&1 || true
+            done
+        done
+    fi
+    ls -la /var/lib/libvirt/images/vast/ > "$VAST_DIR/golden-files.txt" 2>&1 || true
+    # The host firewall decides whether tenant and node traffic reaches the
+    # appliance, and deploy-storage edits it during the run; a capture taken after
+    # a failure needs the rules as they stood, not as the role meant them.
+    capture_with_timeout "firewalld zones" 10s firewall-cmd --list-all > "$VAST_DIR/host-firewall-zones.txt" 2>&1 || true
+    capture_with_timeout "firewalld direct rules" 10s firewall-cmd --direct --get-all-rules > "$VAST_DIR/host-firewall-direct.txt" 2>&1 || true
+    capture_with_timeout "nft ruleset" 15s sudo nft list ruleset > "$VAST_DIR/host-nft-ruleset.txt" 2>&1 || true
+
+    # The appliance itself: a deploy that never reaches READY leaves its reason only
+    # on the box (a failed platform install, a stuck DB copy, NO_NFS_EXPORT). SSH
+    # needs the key the deploy used, which _storage-env records in .env.infra; its
+    # VMS API needs credentials, so the journal is what this captures -- the deploy
+    # logs already report the degraded_reason it waited on.
+    ENV_INFRA="${GITHUB_WORKSPACE:-.}/infra/netris/.env.infra"
+    if [ -f "${ENV_INFRA}" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "${ENV_INFRA}" 2>/dev/null || true
+        set +a
+    fi
+    # .env.infra is written after a successful deploy-storage, so a run that
+    # *failed* to deploy the appliance -- the case worth collecting -- has none.
+    # Fall back to the backend Makefile's defaults (LAB_VAST_MGMT_IP /
+    # LAB_VAST_SSH_IDENTITY), which is what the playbooks used anyway.
+    : "${OSAC_STORAGE_SSH_HOST:=centos@192.168.16.60}"
+    : "${OSAC_STORAGE_SSH_IDENTITY:=/root/.ssh/lab-vast}"
+    if [[ -n "${OSAC_STORAGE_SSH_HOST:-}" && -n "${OSAC_STORAGE_SSH_IDENTITY:-}" && -r "${OSAC_STORAGE_SSH_IDENTITY}" ]]; then
+        VAST_SSH=(ssh -i "${OSAC_STORAGE_SSH_IDENTITY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10)
+        capture_with_timeout "appliance journal" 60s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" \
+            'sudo journalctl --no-pager -n 600 2>&1' > "$VAST_DIR/appliance-journal.txt" 2>&1 || true
+        capture_with_timeout "appliance log inventory" 30s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" \
+            'ls -la /var/log 2>&1; echo; sudo bash -c "ls -la /var/log/vms /var/log/vast* /vast/log 2>&1"' \
+            > "$VAST_DIR/appliance-log-inventory.txt" 2>&1 || true
+        # Why the VMS never left NO_NFS_EXPORT: the journal tail above is two
+        # minutes of nvme_cli noise. Its own state, the cluster create log, its
+        # containers, the NFS side, and VAST's logs filtered to the export. The
+        # remote login shell is zsh, whose unmatched globs abort the command, so
+        # this runs as one bash script.
+        capture_with_timeout "appliance diagnostics" 120s "${VAST_SSH[@]}" "${OSAC_STORAGE_SSH_HOST}" 'sudo bash -s' \
+            > "$VAST_DIR/appliance-diagnostics.txt" 2>&1 <<'APPLIANCE' || true
+section() { echo; echo "=== $*"; }
+section uptime and top CPU
+uptime; top -bn1 -o %CPU | head -25
+section disks
+df -h; mount | grep -Ei 'nfs|vast' | head -40
+section VMS state
+# The VMS API listens on the management address, not on localhost.
+mgmt=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+curl -sk -m 20 -u admin:123456 "https://${mgmt}/api/latest/vms/" \
+  | python3 -c 'import json,sys; [print({k: v.get(k) for k in ("state","degraded_reason","build","mgmt_vip","ip","sw_version")}) for v in json.load(sys.stdin)]' 2>&1
+curl -sk -m 20 -u admin:123456 "https://${mgmt}/api/latest/clusters/" \
+  | python3 -c 'import json,sys; [print({k: v.get(k) for k in ("name","state","sw_version","leader_cnode","mgmt_vip")}) for v in json.load(sys.stdin)]' 2>&1
+section cluster create log
+tail -n 200 /home/centos/vast-cluster-create.log 2>&1
+section containers
+docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 | head -60
+for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -i vms); do
+  section "docker logs ${c} (NFS/export/error, last 300)"
+  docker logs --tail 20000 "${c}" 2>&1 | grep -aiE 'nfs|export|mount|degraded|error|traceback' | tail -n 300
+done
+section NFS exports
+timeout -k 2 10 exportfs -v 2>&1 | head -40; timeout -k 2 10 showmount -e localhost 2>&1 | head -40
+section VAST log files
+find /vast /var/log /opt /home -xdev -maxdepth 6 -type f -name '*.log' -mmin -360 -size +0 2>/dev/null \
+  | grep -iE 'vast|vms|cnode|dnode|mcvms' | head -60
+for f in $(find /vast /var/log /opt /home -xdev -maxdepth 6 -type f -name '*vms*.log' -mmin -360 2>/dev/null | head -8); do
+  section "${f} (NFS/export/error, last 200)"
+  grep -aiE 'nfs|export|mount|degraded|error|traceback' "${f}" | tail -n 200
+done
+section messages NFS/export
+grep -aiE 'nfs|export|mount' /var/log/messages 2>/dev/null | tail -n 200
+section failed logins by source and user
+grep -aE 'Failed password|Invalid user|authentication failure' /var/log/secure 2>/dev/null \
+  | grep -oE '(for (invalid user )?[^ ]+ from [0-9.]+)|(user=[^ ]+)|(rhost=[^ ]*)' | sort | uniq -c | sort -rn | head -20
+grep -aE 'Failed password|Invalid user' /var/log/secure 2>/dev/null | head -3
+grep -aE 'Failed password|Invalid user' /var/log/secure 2>/dev/null | tail -3
+section journal warnings since boot
+journalctl --no-pager -b -p warning -n 3000 2>&1 | grep -v nvme_cli | tail -n 300
+APPLIANCE
+    fi
+    cat /var/lib/libvirt/images/vast/*.meta > "$VAST_DIR/golden-meta.txt" 2>&1 || true
+    du -sh /var/lib/libvirt/images/vast 2>/dev/null > "$VAST_DIR/vast-dir-size.txt" || true
+fi
 
 echo "Collecting MachineConfig diagnostics..."
 mkdir -p "$MGMT_CLUSTER_DIR/mco"
@@ -935,9 +1208,11 @@ find "${ARTIFACT_DIR}" -type f \( -name "*.yaml" -o -name "*.json" -o -name "*.j
 find "${ARTIFACT_DIR}" -type f \( -name "*.log" -o -name "*.txt" \) -print0 \
     | xargs -0 sed -i -E 's/-u "admin:[^"]*"/-u "admin:REDACTED"/g' || true
 
-# Env var passwords in pod descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
-# Skips K8s-masked values that start with '<set to'
-find "${ARTIFACT_DIR}" -name "pods-describe.txt" -print0 \
+# Env var passwords in pod/deploy descriptions (e.g. KEYCLOAK_ADMIN_PASSWORD: admin)
+# Skips K8s-masked values that start with '<set to'. install-hook evidence
+# writes pod-*-describe.txt and deploy-*.txt (OSAC-9028/9030/9031); they must
+# get the same pass the older pods-describe.txt files get.
+find "${ARTIFACT_DIR}" \( -name "pods-describe.txt" -o -name "pod-*-describe.txt" -o -name "deploy-*.txt" \) -print0 \
     | xargs -0 sed -i -E 's/(_PASSWORD[A-Z_]*:\s+)([^< \t]\S*)/\1REDACTED/g' || true
 
 # Large base64 blobs in log files (may contain kubeconfigs, certs, serialized secrets)

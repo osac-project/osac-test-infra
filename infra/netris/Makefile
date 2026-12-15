@@ -130,13 +130,28 @@ capture-golden:
 # fewer than LAB_VAST_GOLDEN_LICENSE_MIN_DAYS (14) remain.
 LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
 LAB_VAST_GOLDEN_REF ?=
+# A second ref to publish the same artifact to, so a dated tag can coexist with
+# the `latest` the suites pull. Empty: publish only LAB_VAST_GOLDEN_REF.
+LAB_VAST_GOLDEN_ALIAS ?=
+# The disk is published as slices of this size, one OCI layer each. A pull then
+# fetches whole blobs (measured ~165 MB/s) instead of HTTP ranges (~11 MB/s per
+# connection), which is the difference between ~12 and ~44 minutes for the
+# golden. Empty: keep it a single layer (only for old artifacts).
+LAB_VAST_GOLDEN_PART_SIZE ?= 8G
+LAB_VAST_GOLDEN_PART_TYPE ?= application/vnd.osac.vast-golden.qcow2.part
+# Compress each slice on publish and decompress it on pull. The disk measures
+# 2.2x at zstd -3, which halves the transfer (49 GiB instead of 109 GiB) while
+# the file on disk stays a plain qcow2 -- this is transfer compression, not the
+# qcow2-internal compression lab_vast_golden_compress controls. A number is the
+# zstd level; `off` publishes raw slices, like artifacts published before this.
+LAB_VAST_GOLDEN_PART_COMPRESSION ?= 3
+LAB_VAST_GOLDEN_PART_TYPE_ZSTD ?= application/vnd.osac.vast-golden.qcow2.part.zstd
 LAB_VAST_GOLDEN_LICENSE_MIN_DAYS ?= 14
 # Optional registry credentials file for oras (push and pull). oras looks in
 # ~/.docker/config.json by default, which does not exist on the lab; podman
 # stores its login in /run/user/0/containers/auth.json. CI logs in with
 # `oras login` instead and leaves this empty.
 LAB_VAST_REGISTRY_CONFIG ?=
-_ORAS_AUTH = $(if $(LAB_VAST_REGISTRY_CONFIG),--registry-config $(LAB_VAST_REGISTRY_CONFIG),)
 golden-info: LAB_VAST_GOLDEN_IMAGE ?= /var/lib/libvirt/images/vast/vast_5_4-golden.qcow2
 golden-info:
 	$(abspath scripts/vast-golden-info.py) \
@@ -155,20 +170,27 @@ build-golden:
 	$(MAKE) --no-print-directory deploy-storage EXTRA_VARS='lab_vast_use_golden=false $(EXTRA_VARS)'
 	$(MAKE) --no-print-directory verify-storage EXTRA_VARS='$(EXTRA_VARS)'
 	$(MAKE) --no-print-directory capture-golden EXTRA_VARS='$(EXTRA_VARS)'
-	$(MAKE) --no-print-directory push-golden LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF)
+	$(MAKE) --no-print-directory push-golden \
+		LAB_VAST_GOLDEN_REF=$(LAB_VAST_GOLDEN_REF) LAB_VAST_GOLDEN_ALIAS=$(LAB_VAST_GOLDEN_ALIAS)
 
-# Publish the captured golden (qcow2 + .meta) as an OCI artifact.
+# Publish the captured golden (qcow2 + .meta) as an OCI artifact, to
+# LAB_VAST_GOLDEN_REF and, when set, to LAB_VAST_GOLDEN_ALIAS. The capture dates
+# travel as manifest annotations so the weekly freshness check can read them with
+# a single manifest fetch instead of pulling the disk. The slicing and the
+# optional zstd compression live in scripts/push-golden.sh.
 push-golden:
 	@if [ -z "$(LAB_VAST_GOLDEN_REF)" ]; then \
 		echo "ERROR: set LAB_VAST_GOLDEN_REF" >&2; exit 2; fi
 	@if [ ! -f "$(LAB_VAST_GOLDEN_IMAGE)" ]; then \
 		echo "ERROR: $(LAB_VAST_GOLDEN_IMAGE) does not exist; run make capture-golden" >&2; exit 2; fi
-	cd $(dir $(LAB_VAST_GOLDEN_IMAGE)) && oras push $(_ORAS_AUTH) $(LAB_VAST_GOLDEN_REF) \
-		--artifact-type application/vnd.osac.vast-golden.v1 \
-		$(notdir $(LAB_VAST_GOLDEN_IMAGE)):application/vnd.osac.vast-golden.qcow2 \
-		$(notdir $(LAB_VAST_GOLDEN_IMAGE)).meta:application/vnd.osac.vast-golden.meta
+	PART_SIZE='$(LAB_VAST_GOLDEN_PART_SIZE)' \
+	PART_COMPRESSION='$(LAB_VAST_GOLDEN_PART_COMPRESSION)' \
+	PART_TYPE='$(LAB_VAST_GOLDEN_PART_TYPE)' \
+	PART_TYPE_ZSTD='$(LAB_VAST_GOLDEN_PART_TYPE_ZSTD)' \
+	REGISTRY_CONFIG='$(LAB_VAST_REGISTRY_CONFIG)' \
+	$(abspath scripts/push-golden.sh) $(LAB_VAST_GOLDEN_IMAGE) \
+		$(LAB_VAST_GOLDEN_REF) $(LAB_VAST_GOLDEN_ALIAS)
 	$(abspath scripts/vast-golden-info.py) --meta $(LAB_VAST_GOLDEN_IMAGE).meta --min-days 0
-	@echo "published $(LAB_VAST_GOLDEN_REF)"
 
 # Publish the VAST UI on the lab host (like the OCP ingress on :9444).
 vast-ui-forward:

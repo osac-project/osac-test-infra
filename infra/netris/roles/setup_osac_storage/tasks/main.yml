@@ -179,20 +179,32 @@
     status_code: [200, 201]
   no_log: true
 
-- name: Publish the NFS tier for the E2E suite
+# Published under their own names, not OSAC_STORAGE_TIER: run-tests loads
+# .env.infra too, and with OSAC_STORAGE_TIER=vast-nfs every VM of the regular
+# VMaaS suite booted from VAST NFS -- a 20 GiB copy each through the appliance,
+# on the same disk as the SNO's etcd, which stalled the control plane and the
+# imports (OSAC-8073). Only `make test-vmaas-storage` maps these onto
+# OSAC_STORAGE_TIER/OSAC_STORAGE_BLOCK_TIER; the regular suite keeps "local".
+- name: Drop the tier names an earlier setup-storage published for every suite
   ansible.builtin.lineinfile:
     path: "{{ inventory_dir }}/../.env.infra"
-    regexp: '^OSAC_STORAGE_TIER='
-    line: "OSAC_STORAGE_TIER={{ osac_storage_nfs_tier }}"
+    regexp: '^OSAC_STORAGE_(BLOCK_)?TIER='
+    state: absent
+
+- name: Publish the NFS tier for the storage suite
+  ansible.builtin.lineinfile:
+    path: "{{ inventory_dir }}/../.env.infra"
+    regexp: '^OSAC_VAST_NFS_TIER='
+    line: "OSAC_VAST_NFS_TIER={{ osac_storage_nfs_tier }}"
     create: true
     mode: "0644"
 
-- name: Publish the BLOCK tier for the E2E suite
+- name: Publish the BLOCK tier for the storage suite
   when: osac_storage_block_tier_enabled | bool
   ansible.builtin.lineinfile:
     path: "{{ inventory_dir }}/../.env.infra"
-    regexp: '^OSAC_STORAGE_BLOCK_TIER='
-    line: "OSAC_STORAGE_BLOCK_TIER={{ osac_storage_block_tier }}"
+    regexp: '^OSAC_VAST_BLOCK_TIER='
+    line: "OSAC_VAST_BLOCK_TIER={{ osac_storage_block_tier }}"
     create: true
     mode: "0644"
 

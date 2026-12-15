@@ -35,7 +35,7 @@ evpn:
           unnumbered: true
           peerASN: {{ _ocp_evpn_leaf_asn | int }}
 {% else %}
-          address: {{ (_ocp_evpn_ocp_ip ~ '/31') | to_json }}
+          address: {{ _ocp_evpn_ocp_cidr | to_json }}
           peerAddress: {{ _ocp_evpn_leaf_ip | to_json }}
           peerASN: {{ _ocp_evpn_leaf_asn | int }}
 {% endif %}

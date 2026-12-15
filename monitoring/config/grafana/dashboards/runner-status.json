@@ -6,9 +6,56 @@
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
-  "links": [],
+  "links": [
+    {
+      "title": "CI Fleet — Health Overview",
+      "type": "link",
+      "url": "/d/osac-ci-health/ci-fleet-e28094-health-overview",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Runner Health",
+      "type": "link",
+      "url": "/d/osac-runner-health/ci-fleet-e28094-runner-health",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Metrics",
+      "type": "link",
+      "url": "/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Fleet — Workflow Jobs",
+      "type": "link",
+      "url": "/d/osac-workflow-jobs/ci-fleet-e28094-workflow-jobs",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    },
+    {
+      "title": "CI Observe — Overview",
+      "type": "link",
+      "url": "/d/ci-observe-home/ci-observe-e28094-overview",
+      "keepTime": false,
+      "includeVars": false,
+      "targetBlank": false,
+      "icon": "dashboard"
+    }
+  ],
   "panels": [
     {
+      "id": 1,
       "title": "",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
@@ -16,7 +63,9 @@
       "panels": []
     },
     {
+      "id": 2,
       "title": "Online Runners",
+      "description": "Runners GitHub reports online now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 0, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -41,7 +90,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1) or (0 * count(github_runner_org_status))",
           "legendFormat": "Online",
           "refId": "A",
           "instant": true
@@ -49,7 +98,9 @@
       ]
     },
     {
+      "id": 3,
       "title": "Offline Runners",
+      "description": "Runners GitHub reports offline now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 4, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -75,7 +126,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or (0 * count(github_runner_org_status))",
           "legendFormat": "Offline",
           "refId": "A",
           "instant": true
@@ -83,7 +134,9 @@
       ]
     },
     {
+      "id": 4,
       "title": "Active (osac-ci)",
+      "description": "Online runners carrying the osac-ci label, the ones CI jobs land on. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 8, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -108,7 +161,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1 and on(name) group by(name) (github_runner_org_status{labels=~\".*osac-ci.*\"})) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1 and on(name) group by(name) (github_runner_org_status{labels=~\".*osac-ci.*\"})) or (0 * count(github_runner_org_status))",
           "legendFormat": "Active",
           "refId": "A",
           "instant": true
@@ -116,7 +169,9 @@
       ]
     },
     {
+      "id": 5,
       "title": "On Hold",
+      "description": "Online runners without the osac-ci label: up, but no CI job lands on them. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 12, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -141,7 +196,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1 unless on(name) group by(name) (github_runner_org_status{labels=~\".*osac-ci.*\"})) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 1 unless on(name) group by(name) (github_runner_org_status{labels=~\".*osac-ci.*\"})) or (0 * count(github_runner_org_status))",
           "legendFormat": "On Hold",
           "refId": "A",
           "instant": true
@@ -149,7 +204,9 @@
       ]
     },
     {
+      "id": 6,
       "title": "Busy",
+      "description": "Runners running a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 16, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -174,7 +231,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_busy{busy=\"true\"}) == 1) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_busy{busy=\"true\"}) == 1) or (0 * count(github_runner_org_busy))",
           "legendFormat": "Busy",
           "refId": "A",
           "instant": true
@@ -182,7 +239,9 @@
       ]
     },
     {
+      "id": 7,
       "title": "Idle",
+      "description": "Runners waiting for a job now. No data means the runner exporter did not answer; 0 means it answered and no runner matched. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "stat",
       "gridPos": { "h": 3, "w": 4, "x": 20, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -207,7 +266,7 @@
       },
       "targets": [
         {
-          "expr": "count(max by(name) (github_runner_org_busy{busy=\"false\"}) == 1) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_busy{busy=\"false\"}) == 1) or (0 * count(github_runner_org_busy))",
           "legendFormat": "Idle",
           "refId": "A",
           "instant": true
@@ -215,6 +274,7 @@
       ]
     },
     {
+      "id": 8,
       "title": "All Runners — Live Status",
       "description": "Current status of every GitHub Actions runner in the org. Updated each scrape interval.",
       "type": "table",
@@ -314,7 +374,9 @@
       ]
     },
     {
+      "id": 9,
       "title": "Total Runners by Status",
+      "description": "Online against offline runners now. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: now. Unit: runners.",
       "type": "piechart",
       "gridPos": { "h": 12, "w": 12, "x": 12, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -340,7 +402,7 @@
           "instant": true
         },
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or (0 * count(github_runner_org_status))",
           "legendFormat": "offline",
           "refId": "B",
           "instant": true
@@ -348,7 +410,9 @@
       ]
     },
     {
+      "id": 10,
       "title": "Online / Offline Over Time",
+      "description": "How many runners were online and offline over the time range. Population: the osac-project organization's self-hosted GitHub runners, as the runner exporter lists them. Time: the time range above. Unit: runners.",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -378,14 +442,16 @@
           "refId": "A"
         },
         {
-          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or vector(0)",
+          "expr": "count(max by(name) (github_runner_org_status{status=\"online\"}) == 0) or (0 * count(github_runner_org_status))",
           "legendFormat": "Offline",
           "refId": "B"
         }
       ]
     },
     {
+      "id": 11,
       "title": "Exporter Health",
+      "description": "Whether Prometheus could scrape each exporter at its last scrape: up 1, down 0. Population: every scrape target of the monitoring Prometheus. Time: now. Unit: up or down.",
       "type": "stat",
       "gridPos": { "h": 6, "w": 12, "x": 0, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -422,7 +488,9 @@
       ]
     },
     {
+      "id": 12,
       "title": "Runner Uptime (node_exporter)",
+      "description": "How long each runner machine has run since its last boot. Population: the machines node_exporter runs on. Time: now. Unit: duration.",
       "type": "table",
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },

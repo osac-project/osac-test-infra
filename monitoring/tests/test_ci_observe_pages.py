@@ -81,10 +81,16 @@ def test_identity(name):
 def test_the_filters_are_window_suite_trigger_and_repository(name):
     document = page(name)
     variables = {variable["name"]: variable for variable in document["templating"]["list"]}
-    expected = {"days", "suite", "trigger", "repo"} | ({"test"} if name == "ci-observe-test.json" else set())
+    expected = {"days", "suite", "trigger", "repo", "end"} | ({"test"} if name == "ci-observe-test.json" else set())
     assert set(variables) == expected
     assert [option["value"] for option in variables["days"]["options"]] == ["7", "14", "30", "90"]
     assert variables["days"]["current"]["value"] == ("30" if name == "ci-observe-test.json" else "7")
+    # Any whole number of days opens: an MCP answer's link over 10 days
+    # opens the page over the same 10 days, not over 14.
+    assert variables["days"]["allowCustomValue"] is True
+    # The Ends box: empty is now; a past end opens that window.
+    assert variables["end"]["type"] == "textbox"
+    assert (variables["end"]["label"], variables["end"]["current"]["value"]) == ("Ends", "")
     assert [option["value"] for option in variables["suite"]["options"]] == [
         "all", "vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas",
     ]
@@ -107,7 +113,7 @@ def test_every_query_carries_the_filters(name):
             if "/api/ci-observe/prs" in target["url"]:
                 assert target["url"].endswith("?days=${days}&repo=${repo}"), panel["title"]
                 continue
-            for variable in ("${days}", "${suite}", "${repo}", "${trigger}"):
+            for variable in ("${days}", "${suite}", "${repo}", "${trigger}", "${end:percentencode}"):
                 assert variable in target["url"], (panel["title"], variable)
             if name == "ci-observe-test.json" and "/api/ci-observe/test?" in target["url"]:
                 assert "&test=${test:percentencode}" in target["url"], panel["title"]
@@ -195,7 +201,11 @@ def test_pass_and_fail_wear_status_colors():
     assert overrides(runs, "passed_s")["custom.drawStyle"] == "points", "one point per run"
 
 
-def test_every_link_keeps_the_filters_between_the_four_pages():
+def test_every_link_keeps_the_filters_between_the_pages():
+    """Pull requests and All runs share the window, repository and Ends
+    controls with the across-runs pages (their suite and trigger controls
+    simply do not exist there), so every link carries the filters: a
+    filter set anywhere survives the click."""
     for name in PAGES:
         links = {link["title"]: link for link in page(name)["links"]}
         for title in ("Overview", "Where the time goes", "Why runs fail", "Test history"):
@@ -203,8 +213,8 @@ def test_every_link_keeps_the_filters_between_the_four_pages():
                 assert title not in links, "a page does not link to itself"
                 continue
             assert links[title]["includeVars"] is True, (name, title)
-        assert links["Pull requests"]["includeVars"] is False, "Pull requests has its own window"
-        assert links["All runs"]["includeVars"] is False, "the runs list has its own suite list"
+        assert links["Pull requests"]["includeVars"] is True, "Pull requests shares the window and repository"
+        assert links["All runs"]["includeVars"] is True, "All runs shares the window and repository"
 
 
 def test_the_overview_answers_every_question_on_one_page():
@@ -217,14 +227,25 @@ def test_the_overview_answers_every_question_on_one_page():
         "Pass rate", "First-try pass rate", "Runs re-run", "Typical time to result", "Typical wait for a runner",
         "Failures caused by CI",
         "Suite health", "Where a passing run spends its time", "Why runs failed", "Pass rate per day",
-        "Where the tests' time goes", "What the tests wait for in the product", "Tests that fail most",
-        "Tests that take the most time", "Latest failed runs", "Wait for first review", "In the merge queue",
-        "Rebased",
+        "Tests that fail most", "Tests that take the most time", "Latest failed runs", "Wait for first review",
+        "In the merge queue", "Rebased",
     ):
         assert title in titles, title
+    # The tests' own time and waits live on Where the time goes, which the
+    # bar links: the Overview carries the summary, not a copy of that page.
+    for elsewhere in ("Where the tests' time goes", "What the tests wait for in the product"):
+        assert elsewhere not in titles, elsewhere
     suite_health = find(overview, "Suite health")
     assert overrides(suite_health, "time_url")["links"][0]["url"] == "${__value.raw}"
     assert overrides(suite_health, "failures_url")["links"][0]["url"] == "${__value.raw}"
+
+
+@pytest.mark.parametrize("name", sorted(PAGES))
+def test_every_panel_title_is_unique(name):
+    """Two panels with one title are one panel to a reader: the failures
+    page carried both a "Failed runs" count and a "Failed runs" table."""
+    titles = [panel["title"] for panel in walk(page(name)["panels"]) if panel["title"]]
+    assert len(titles) == len(set(titles)), [title for title in titles if titles.count(title) > 1]
 
 
 def test_a_test_name_always_opens_its_history():
@@ -248,7 +269,8 @@ def test_a_run_always_opens_its_run_page_or_github():
 def test_the_test_picker_lists_tests_by_the_time_they_take():
     variable = next(item for item in page("ci-observe-test.json")["templating"]["list"] if item["name"] == "test")
     query = variable["query"]["infinityQuery"]
-    assert query["url"] == API + "tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time"
+    assert query["url"] == (API + "tests?days=${days}&suite=${suite}&repo=${repo}&trigger=${trigger}&sort=time"
+                            "&end=${end:percentencode}")
     assert query["root_selector"] == "$.options"
     assert [column["text"] for column in query["columns"]] == ["__text", "__value"]
     assert variable["refresh"] == 1, "the list follows the window"
@@ -325,6 +347,35 @@ def display_names(item):
     }
     columns = [column for target in item.get("targets", []) for column in target.get("columns", [])]
     return [(renamed.get(column["text"]) or default or column["text"], column.get("type")) for column in columns]
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_panel_of_every_page_names_its_population_time_and_unit(path):
+    """The ⓘ rule holds on all seven pages: the run page, the runs list and
+    the pull request page answer narrower questions, and say so."""
+    for item in data_panels(json.loads(path.read_text())):
+        description = item.get("description", "")
+        for word in ("Population:", "Time:", "Unit:"):
+            assert word in description, (path.name, item["title"], word)
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_page_wears_only_palette_and_status_colors(path):
+    """Grafana's named colors render differently per theme and say nothing
+    the status colors do not: every color is the palette's or a status
+    color, or the theme's text color."""
+    found = re.findall(r'"(?:fixedColor|color)": "([^"]*)"', path.read_text())
+    assert set(found) <= set(PALETTE) | set(STATUS) | {"text"}, set(found) - set(PALETTE) - set(STATUS)
+
+
+@pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)
+def test_every_page_names_all_seven_suites_when_it_names_them(path):
+    """The pages cover the three E2E suites and the four integration
+    suites: a sentence naming only the first three tells the reader the
+    integration suites are not counted."""
+    for text in re.findall(r'"(?:content|description)": "([^"]*)"', path.read_text()):
+        if "VMaaS, CaaS and BMaaS" in text:
+            assert "integration suite" in text, (path.name, text[:120])
 
 
 @pytest.mark.parametrize("path", ALL_PAGES, ids=lambda path: path.name)

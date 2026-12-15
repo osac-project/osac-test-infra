@@ -79,13 +79,24 @@ on:
         default: ""
 
 concurrency:
-  # One VMaaS Netris run at a time across the plain and VAST suites: both hold
-  # a metal host for ~2h15m and their nightly slots can overlap. A run-id group
-  # cannot serialize separate runs, so the group is fixed and a queued run waits
-  # instead of cancelling the active one. Superseded PR runs are cancelled by
-  # the e2e relay, not here.
-  group: netris-vmaas-metal-hosts
-  cancel-in-progress: false
+  # A pull request's runs supersede each other, so a new head cancels the run
+  # for the old one. A scheduled or manual run gets a group of its own.
+  #
+  # Deliberately not one fixed group for the whole suite: GitHub keeps only one
+  # *pending* run per group, and a newer entry cancels the older pending one
+  # even with cancel-in-progress false. With the ten-a-day schedule and a run
+  # lasting about as long as its slot, that queue was never empty, so every run
+  # that had to wait (the nightly VAST caller, and the pull-request runs of this
+  # suite) was cancelled before it started. The schedules are spaced so this
+  # suite does not overlap itself; the VAST caller sets its own group.
+  group: netris-vmaas-${{ inputs.pr-repository || github.event.pull_request.head.repo.full_name || github.repository }}-${{ inputs.pr-number || github.event.pull_request.number || github.run_id }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || 'run' }}
+  # Only a real request for this suite cancels: `pull_request_target` fires for
+  # every label, and an unrelated one (adding `bug`, say) would otherwise take the
+  # PR's group, cancel the suite that is running, and then skip its own job. The
+  # label is part of the group for the same reason: a newer entry replaces a
+  # *pending* run even with cancel-in-progress false, and an unrelated label must
+  # not be able to replace a test that is waiting to start.
+  cancel-in-progress: ${{ (github.event_name == 'pull_request_target' && github.event.label.name == 'e2e-vmaas-netris') || inputs.pr-number != '' }}
 
 jobs:
   e2e-vmaas-netris:
@@ -100,6 +111,8 @@ jobs:
       osac-repo: ${{ inputs.osac-repo || '' }}
       osac-branch: ${{ inputs.osac-branch || '' }}
       deploy-suite: ${{ inputs.deploy-suite == 'full' && 'full' || 'vmaas' }}
+      # Periodic failures page the on-call; a run asked for by hand does not.
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
       test-infra-repository: ${{ inputs.pr-repository || github.event.pull_request.head.repo.full_name || github.repository }}
       test-infra-ref: ${{ inputs.pr-ref || github.event.pull_request.head.ref || github.ref }}
       test-infra-sha: ${{ inputs.pr-sha || github.event.pull_request.head.sha || '' }}

@@ -31,7 +31,7 @@ on:
         type: string
         default: ""
       storage-enabled:
-        description: Also deploy and verify the lab VAST storage endpoint (pre-merge test hook for vmaas-netris-vast)
+        description: Also deploy and verify the lab VAST storage endpoint (pre-merge test hook for netris-vast)
         required: false
         type: boolean
         default: false

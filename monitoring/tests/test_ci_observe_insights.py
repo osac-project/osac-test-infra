@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -19,7 +20,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import yaml
 
 import ci_observe_seed
 
@@ -57,7 +57,8 @@ STEPS = (
 )
 
 
-def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", job_name="vmaas / e2e"):
+def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", job_name="vmaas / e2e",
+             runner="box-1"):
     """One suite job: its wait for a runner, then its steps back to back."""
     started = created + timedelta(seconds=queue_s)
     moment = started
@@ -74,7 +75,7 @@ def timeline(created, queue_s, steps=STEPS, failed=None, conclusion="success", j
             break
     return [{
         "name": job_name, "status": "completed", "conclusion": conclusion, "created_at": iso(created),
-        "started_at": iso(started), "completed_at": iso(moment), "runner_name": "box-1", "steps": rows,
+        "started_at": iso(started), "completed_at": iso(moment), "runner_name": runner, "steps": rows,
     }]
 
 
@@ -84,10 +85,6 @@ class Stores:
     def __init__(self, directory):
         self.jobs_db = str(directory / "workflow-exporter.db")
         self.trends_db = str(directory / "trends.db")
-        self.incidents_file = str(directory / "incidents.yml")
-        # No recorded incident until a test writes one: the documents' notes
-        # stay about the stores the test built.
-        self.write_incidents([])
         with sqlite3.connect(self.jobs_db) as conn:
             conn.execute(
                 "CREATE TABLE jobs (id INTEGER PRIMARY KEY, run_id TEXT, repo TEXT, workflow TEXT, category TEXT,"
@@ -104,26 +101,27 @@ class Stores:
 
     def run(self, created, conclusion="success", suite="vmaas", queue_s=60, failed=None, repo="osac",
             event="schedule", workflow=None, sha="a" * 40, with_timeline=True, duration_s=None, attempt=1,
-            run_id=None, job_name="vmaas / e2e"):
+            run_id=None, job_name="vmaas / e2e", runner="box-1"):
         self.next_id += 1
         workflow = workflow or {
             "vmaas": "E2E VMaaS Full Install", "caas": "E2E CaaS Full Install", "bmaas": "E2E BMaaS Full Install",
             "it-fulfillment": "IT fulfillment (Tests)", "it-operator": "IT operator (Tests)",
             "it-bmf": "IT BMF (Tests)", "it-caas": "IT CaaS (Tests)",
         }[suite]
-        jobs = timeline(created, queue_s, failed=failed, conclusion=conclusion, job_name=job_name) if with_timeline else []
+        jobs = timeline(created, queue_s, failed=failed, conclusion=conclusion, job_name=job_name,
+                        runner=runner) if with_timeline else []
         ended = phases.parse_time(jobs[0]["completed_at"]) if jobs else created + timedelta(seconds=duration_s or 0)
         steps = [{"name": name, "duration_s": seconds} for name, seconds in STEPS]
         with sqlite3.connect(self.jobs_db) as conn:
             conn.execute(
                 "INSERT INTO jobs VALUES (?, ?, ?, ?, 'e2e', '', ?, 'completed', ?, ?, ?, ?, ?, ?, ?, '', ?, '',"
-                " 'box-1', ?)",
+                " ?, ?)",
                 (
                     self.next_id, run_id or str(self.next_id), repo, workflow, conclusion, event,
                     duration_s if duration_s is not None else int((ended - created).total_seconds()),
                     iso(created), iso(ended), attempt,
                     f"{suite} / e2e → {failed}" if failed else "", json.dumps(steps), sha,
-                    json.dumps(jobs) if with_timeline else "",
+                    runner, json.dumps(jobs) if with_timeline else "",
                 ),
             )
         return str(self.next_id)
@@ -158,12 +156,7 @@ class Stores:
             conn.close()
 
     def api(self, now=NOW):
-        return insights.CIObserveInsights(self.jobs_db, self.trends_db, clock=lambda: now,
-                                          incidents_file=self.incidents_file)
-
-    def write_incidents(self, records):
-        """Replace the incidents file the api() reads."""
-        Path(self.incidents_file).write_text(yaml.safe_dump({"incidents": records}), encoding="utf-8")
+        return insights.CIObserveInsights(self.jobs_db, self.trends_db, clock=lambda: now)
 
 
 @pytest.fixture
@@ -326,8 +319,7 @@ def test_the_suite_rows_link_to_their_pages_with_the_filters(stores):
 @pytest.mark.parametrize(("params", "expected"), [
     ({}, (7, "all", "", "all")),
     ({"days": "3"}, (3, "all", "", "all")),
-    ({"days": "400"}, (insights.KEEP_DAYS, "all", "", "all")),
-    ({"days": "x"}, (7, "all", "", "all")),
+    ({"days": "90"}, (insights.KEEP_DAYS, "all", "", "all")),
     ({"suite": "core"}, (7, "all", "", "all")),
     ({"suite": "CaaS"}, (7, "caas", "", "all")),
     ({"repo": "all", "trigger": "merge_queue"}, (7, "all", "", "merge_queue")),
@@ -337,15 +329,35 @@ def test_the_filters_are_validated(params, expected):
     filters = insights.Filters({key: [value] for key, value in params.items()}, NOW)
 
     assert (filters.days, filters.suite, filters.repo, filters.trigger) == expected
-    assert filters.notes == []
+    # The merge-queue population carries the run-vs-job conclusion note on
+    # every answer; every other valid population is note-free.
+    if filters.trigger == "merge_queue":
+        assert len(filters.notes) == 1
+        assert "merge-queue runs read cancelled" in filters.notes[0]
+        assert "count the job's own conclusion" in filters.notes[0]
+    else:
+        assert filters.notes == []
 
 
-@pytest.mark.parametrize("params", [{"suite": "netris"}, {"trigger": "nightly"}, {"repo": "../etc"}])
-def test_an_unknown_filter_is_a_note_and_is_ignored(params):
-    filters = insights.Filters({key: [value] for key, value in params.items()}, NOW)
+@pytest.mark.parametrize(("params", "refusal"), [
+    ({"suite": "netris"}, "suite 'netris' is not one of the seven ci-observe suites"),
+    ({"trigger": "nightly"}, "trigger 'nightly' is not one of all, pr, merge_queue"),
+    ({"repo": "../etc"}, "repository '../etc' is not a repository name"),
+    ({"days": "ten"}, "days must be a whole number from 1 to 90"),
+    ({"days": "0"}, "days must be a whole number from 1 to 90"),
+    ({"days": "91"}, "days must be a whole number from 1 to 90"),
+])
+def test_a_filter_that_cannot_be_answered_as_asked_is_refused(params, refusal):
+    """Before, an unknown value was dropped with a note at the bottom of the
+    page and the document answered for every suite, trigger or 90 days:
+    numbers for a population nobody asked for."""
+    with pytest.raises(insights.FilterRefused, match=re.escape(refusal)):
+        insights.Filters({key: [value] for key, value in params.items()}, NOW)
 
-    assert (filters.suite, filters.repo, filters.trigger) == ("all", "", "all")
-    assert len(filters.notes) == 1
+
+def test_an_empty_ends_box_is_a_window_ending_now():
+    filters = insights.Filters({"days": ["7"], "end": [""]}, NOW)
+    assert (filters.window_to, filters.end, filters.notes) == (NOW, "", [])
 
 
 def test_the_previous_window_exists_only_inside_the_archive():
@@ -363,19 +375,16 @@ def test_an_end_moves_the_window_and_the_cache_key():
     assert insights.Filters({"days": ["7"]}, NOW).key() == (7, "all", "", "all", "")
 
 
-@pytest.mark.parametrize(("end", "note_wants"), [
-    ("2026-11-01T12:00:00Z", None),  # a full UTC time is accepted too
-    ("2026-12-01", "in the future"),
-    ("yesterday", "neither a date"),
-])
-def test_an_end_that_is_not_a_past_moment_is_a_note_and_ends_now(end, note_wants):
-    filters = insights.Filters({"days": ["7"], "end": [end]}, NOW)
-    if note_wants:
-        assert filters.window_to == NOW
-        assert len(filters.notes) == 1 and note_wants in filters.notes[0]
-    else:
-        assert filters.window_to == datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
-        assert filters.notes == []
+def test_a_full_utc_time_is_an_end_too():
+    filters = insights.Filters({"days": ["7"], "end": ["2026-11-01T12:00:00Z"]}, NOW)
+    assert filters.window_to == datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    assert filters.notes == []
+
+
+@pytest.mark.parametrize(("end", "refusal"), [("2026-12-01", "is in the future"), ("yesterday", "neither a date")])
+def test_an_end_that_is_not_a_past_moment_is_refused(end, refusal):
+    with pytest.raises(insights.FilterRefused, match=refusal):
+        insights.Filters({"days": ["7"], "end": [end]}, NOW)
 
 
 def test_an_end_window_counts_only_the_runs_before_it(stores):
@@ -739,10 +748,9 @@ def test_an_unreadable_rollup_pass_table_is_unknown_freshness_not_a_crash(stores
 
 
 def test_missing_stores_are_notes_never_errors(tmp_path):
-    # No incidents file either: every kind, the incidents document included,
-    # must answer with a note rather than an error.
+    # Every kind must answer with a note rather than an error.
     api = insights.CIObserveInsights(str(tmp_path / "none.db"), str(tmp_path / "none-trends.db"),
-                                     clock=lambda: NOW, incidents_file=str(tmp_path / "no-incidents.yml"))
+                                     clock=lambda: NOW)
 
     for kind in insights.CIObserveInsights.KINDS:
         document = get(api, kind, test="anything")
@@ -755,7 +763,7 @@ def test_missing_stores_are_notes_never_errors(tmp_path):
 def test_every_document_says_what_it_counts_and_when(stores):
     stores.run(NOW - timedelta(hours=5))
 
-    for kind in ("health", "time", "failures", "tests", "waits", "incidents"):
+    for kind in ("health", "time", "failures", "tests", "waits", "failure_hosts"):
         about = get(stores.api(), kind, days=14)["about"][0]
         assert about["population"], kind
         assert about["window"] == "2026-10-24 12:00 to 2026-11-07 12:00 UTC", kind
@@ -983,6 +991,481 @@ def test_the_waits_page_answers_when_a_phase_was_not_measured(stores):
     assert sum(insights.time_parts(row)) == 65.0
 
 
+# -- failure hosts ---------------------------------------------------------------------
+
+
+def seed_two_day_old_run(stores):
+    """A finished run two days back, so a one-day window's history notes
+    ('the stored runs start after this window'; "'vs before' is empty")
+    stay quiet and the test reads only its own notes."""
+    return stores.run(NOW - timedelta(days=2), "success", with_timeline=False)
+
+
+def test_failures_group_by_the_host_prefix_of_the_runner_name(stores):
+    """The December 9-12 build failures lived on six of fifteen hosts, and
+    finding that took a day of log forensics: this document answers it in
+    one question, at HOST level -- the runner name's part before
+    '-runner-' -- with the runner instances of one host folded into one
+    row."""
+    seed_two_day_old_run(stores)
+    for hours, (runner, conclusion, failed) in enumerate([
+        ("osac-13-runner-02", "failure", "Run E2E tests"),
+        ("osac-13-runner-01", "failure", "Install OSAC"),
+        ("osac-13-runner-02", "failure", "Build and load component images"),
+        ("osac-1-runner-01", "failure", "Run E2E tests"),
+        ("osac-2-runner-01", "success", None),
+    ], 1):
+        stores.run(NOW - timedelta(hours=hours * 2), conclusion, failed=failed, runner=runner)
+
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["osac-13", "osac-1", "osac-2"]
+    assert document["totals"] == {"hosts": 3, "runs": 5, "failed": 4, "cancelled": 0}
+    rows = {row["host"]: row for row in document["hosts"]}
+    osac13 = rows["osac-13"]
+    # Two runner instances of one host are one row: 3 failed of 3 runs.
+    assert (osac13["failed"], osac13["runs"], osac13["pass_rate"]) == (3, 3, 0.0)
+    assert osac13["share_of_failures"] == 0.75
+    # The cause columns the _health cause table carries, one per top-level
+    # cause; a failed run has exactly one.
+    assert (osac13["test"], osac13["install"], osac13["build"]) == (1, 1, 1)
+    assert osac13["area_tests"] == 1 and osac13["area_build"] == 1
+    assert (rows["osac-1"]["failed"], rows["osac-1"]["share_of_failures"], rows["osac-1"]["test"]) == (1, 0.25, 1)
+    # A host that only passed is still a row: its pass rate is the
+    # comparison that tells a broken host from a busy one.
+    assert (rows["osac-2"]["failed"], rows["osac-2"]["runs"], rows["osac-2"]["pass_rate"]) == (0, 1, 1.0)
+    assert document["notes"] == []
+
+
+def test_a_run_without_a_runner_is_grouped_under_the_empty_host_and_said(stores):
+    """Missing runner names are missing data, not zero: the run stays in
+    the window under a row that names what it is, and the notes say how
+    many."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", runner="")
+    stores.run(NOW - timedelta(hours=4), "success", runner="")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [(row["host"], row["failed"], row["runs"], row["pass_rate"]) for row in document["hosts"]] == \
+        [("", 1, 2, 0.5)]
+    assert document["notes"] == ["2 of 2 finished runs have no runner recorded;"
+                                 " they are grouped under the empty host"]
+
+
+def test_a_runner_name_without_the_marker_stays_verbatim(stores):
+    """box-1 carries no '-runner-': the row names what the data says, never
+    a guess at a host."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", runner="box-1")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["box-1"]
+    assert document["notes"] == []
+
+
+def test_a_run_on_several_hosts_counts_once_on_each_and_says_so(stores):
+    """A row can hold several comma-joined runner names (a run whose jobs
+    ran on several machines): the run counts once on every host it ran on,
+    and the notes say when the host rows can sum past the window's runs."""
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests",
+               runner="osac-1-runner-01, osac-13-runner-02")
+    document = get(stores.api(), "failure_hosts", days=1)
+    assert document["totals"]["runs"] == 1
+    rows = {row["host"]: row for row in document["hosts"]}
+    assert (rows["osac-1"]["failed"], rows["osac-1"]["runs"]) == (1, 1)
+    assert (rows["osac-13"]["failed"], rows["osac-13"]["runs"]) == (1, 1)
+    assert document["notes"] == [
+        "1 run(s) carried jobs on several hosts (several runner names); each counts once on every host"
+        " it ran on, so the host rows can sum to more than the window's runs"
+    ]
+
+
+def test_failure_hosts_takes_the_same_population_filters_as_failure_causes(stores):
+    seed_two_day_old_run(stores)
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", suite="caas",
+               runner="osac-5-runner-01")
+    stores.run(NOW - timedelta(hours=4), "failure", failed="Run E2E tests", suite="vmaas",
+               runner="osac-6-runner-01")
+    document = get(stores.api(), "failure_hosts", suite="caas", days=1)
+    assert [row["host"] for row in document["hosts"]] == ["osac-5"]
+    assert document["totals"] == {"hosts": 1, "runs": 1, "failed": 1, "cancelled": 0}
+
+
+# -- root-cause fingerprints ----------------------------------------------------------------------
+
+
+RC = insights.rc_fingerprint
+CURRENT = f"rc-{RC.SCHEME}.{RC.TIER}-"
+MODULE_LINE = ("internal/kafka/kafka_tool.go:26:2: no required module provides package"
+               " github.com/magiconair/properties; to add it:")
+
+
+def root_cause_row(run_id, suite, rc_id, scheme=None, tier=None, phase="build",
+                   step="build and load component images", classes=None, flags=None, evidence="steplog",
+                   attempt="1", computed="2026-11-07T11:00:00Z", evidence_lines=None, source_url=""):
+    """One fingerprint row as the logs pass writes it: classes and evidence
+    lines JSON arrays in class order, flags the facts' JSON object, the
+    failing step's log URL. Scheme and tier default to the current ones."""
+    flags = flags or {"fast_fail": True, "install_attempted": False, "timeout": False, "runner_lost": False,
+                      "build_cache_served": True}
+    classes = ["go.no-required-module[github.com/magiconair/properties]"] if classes is None else classes
+    return (str(run_id), suite, attempt, RC.TIER if tier is None else tier,
+            RC.SCHEME if scheme is None else scheme, rc_id, phase, step, json.dumps(classes), json.dumps(flags),
+            evidence, computed, json.dumps(evidence_lines if evidence_lines is not None else [MODULE_LINE]),
+            source_url)
+
+
+def seed_root_causes(stores, rows, aliases=(), markers=()):
+    """The fingerprint tables, created by rc_fingerprint's own DDL, holding
+    root_cause_row tuples, (old, new, reason, at) aliases and
+    (run, suite, attempt, outcome, at) lane markers."""
+    with sqlite3.connect(stores.trends_db) as conn:
+        RC.ensure_tables(conn)
+        conn.executemany("INSERT INTO run_root_causes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT INTO rc_aliases VALUES (?,?,?,?)", aliases)
+        conn.executemany("INSERT INTO rc_lane_markers VALUES (?,?,?,?,?)", markers)
+
+
+def test_the_registry_tells_decembers_two_build_failures_apart(stores):
+    """December 9-12 hid two failures behind one phase label: 158 runs whose
+    build could not resolve a Go module (on six of fifteen hosts, whose
+    same commits passed on the other nine) and 61 fleet-wide runs that found
+    no cluster nodes. The registry answers with exactly two rows, each with
+    its classes, the lines they were read from, its hosts and what the same
+    commits did elsewhere."""
+    alpha_id = CURRENT + "a1" * 8
+    beta_id = CURRENT + "b2" * 8
+    hosts = [f"osac-{i}-runner-01" for i in range(1, 16)]
+    alpha_classes = ["go.no-required-module[github.com/magiconair/properties]"]
+    beta_classes = ["cluster.nodes.none-loading"]
+    beta_line = "No cluster nodes found for loading component images"
+    alpha_runs, beta_runs, passing = [], [], []
+    for index in range(158):
+        created = NOW - timedelta(minutes=5 * (index + 1))
+        alpha_runs.append(stores.run(created, "failure", failed="Build and load component images",
+                                     event="pull_request", sha=("1" * 40 if index % 2 == 0 else "2" * 40),
+                                     runner=hosts[index % 6]))
+    for index in range(61):
+        created = NOW - timedelta(hours=1) - timedelta(minutes=10 * index)
+        beta_runs.append(stores.run(created, "failure", failed="Build and load component images",
+                                    event="schedule", sha=("3" * 40 if index % 2 == 0 else "4" * 40),
+                                    runner=hosts[index % 15]))
+    for sha in ("1" * 40, "2" * 40):
+        for host_index in range(6, 15):
+            created = NOW - timedelta(minutes=120 - len(passing))
+            passing.append(stores.run(created, "success", event="pull_request", sha=sha,
+                                      runner=hosts[host_index]))
+    with sqlite3.connect(stores.jobs_db) as conn:
+        conn.executemany("UPDATE jobs SET pr_display = ? WHERE run_id = ?",
+                         [("#2502" if index % 2 == 0 else "#2849", run_id)
+                          for index, run_id in enumerate(alpha_runs)])
+    rows = [root_cause_row(run_id, "vmaas", alpha_id, classes=alpha_classes,
+                           source_url=f"https://github.com/osac-project/osac/actions/runs/{run_id}/job/1#step:7:1")
+            for run_id in alpha_runs]
+    rows += [root_cause_row(run_id, "vmaas", beta_id, classes=beta_classes, evidence_lines=[beta_line],
+                            flags={"fast_fail": False, "install_attempted": False, "timeout": False,
+                                   "runner_lost": False, "build_cache_served": False})
+             for run_id in beta_runs]
+    seed_root_causes(stores, rows)
+
+    document = get(stores.api(), "failures")
+
+    assert [row["rc_id"] for row in document["root_causes"]] == [alpha_id, beta_id]
+    alpha, beta = document["root_causes"]
+    assert (alpha["tier"], alpha["scheme"], alpha["auto"], alpha["phase"]) == (RC.TIER, RC.SCHEME, False, "build")
+    assert alpha["classes"] == alpha_classes
+    assert (alpha["evidence_lines"], alpha["evidence"]) == ([MODULE_LINE], MODULE_LINE)
+    assert alpha["source_url"] == f"https://github.com/osac-project/osac/actions/runs/{alpha_runs[0]}/job/1#step:7:1"
+    assert alpha["facts"]["fast_fail"] == {"true": 158, "false": 0, "unknown": 0}
+    assert (alpha["count"], alpha["current_count"]) == (158, 158)
+    assert alpha["first_seen"] == iso(NOW - timedelta(minutes=5 * 158))
+    assert alpha["still_active"] is True
+    assert alpha["hosts"] == {f"osac-{i}": 27 if i <= 2 else 26 for i in range(1, 7)}
+    assert alpha["affected_prs"] == [2502, 2849]
+    assert alpha["host_bound"] == {"failed_hosts": 6, "window_hosts": 15, "other_hosts": 9,
+                                   "pass_elsewhere": True,
+                                   "summary": "6/15 hosts; its commit passed on another host"}
+    assert alpha["host_bound_summary"] == alpha["host_bound"]["summary"]
+    assert alpha["example_runs"] == {"failed": [int(alpha_runs[0])], "passed_same_sha": [int(passing[-1])]}
+    assert beta["classes"] == beta_classes and beta["evidence"] == beta_line
+    assert (beta["count"], beta["current_count"]) == (61, 61)
+    assert set(beta["hosts"]) == {f"osac-{i}" for i in range(1, 16)}
+    assert beta["host_bound"]["pass_elsewhere"] is None
+    assert beta["host_bound_summary"] == ("15/15 hosts (every host that ran in the window); its commit ran on"
+                                          " no other host, so not compared")
+    assert beta["example_runs"] == {"failed": [int(beta_runs[0])], "passed_same_sha": []}
+
+
+def test_one_host_is_one_host_and_an_uncompared_commit_says_so(stores):
+    """Scheme 1 called a failure on one host "fleet-wide" when its commit's
+    other run passed on that same host, and "no pass elsewhere" when the
+    commit never ran elsewhere."""
+    hosts = [f"osac-{i}-runner-01" for i in range(1, 16)]
+    failed = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha="5" * 40, runner=hosts[2])
+    stores.run(NOW - timedelta(hours=1), "success", sha="5" * 40, runner=hosts[2])
+    for index, host in enumerate(hosts):
+        stores.run(NOW - timedelta(hours=3, minutes=index), "success", sha="6" * 40, runner=host)
+    seed_root_causes(stores, [root_cause_row(failed, "vmaas", CURRENT + "c3" * 8)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["host_bound"]["pass_elsewhere"] is None
+    assert row["host_bound_summary"] == "1/15 hosts; its commit ran on no other host, so not compared"
+
+
+def test_a_commit_that_failed_on_other_hosts_too_says_so(stores):
+    failed = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha="5" * 40,
+                        runner="osac-1-runner-01")
+    stores.run(NOW - timedelta(hours=1), "failure", failed="Run E2E tests", sha="5" * 40,
+               runner="osac-2-runner-01")
+    seed_root_causes(stores, [root_cause_row(failed, "vmaas", CURRENT + "c4" * 8)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["host_bound"]["pass_elsewhere"] is False
+    assert row["host_bound_summary"] == "1/2 hosts; its commit ran on 1 other host(s) and passed on none"
+
+
+def test_the_lookups_resolve_each_failed_run_to_its_id_or_why_it_holds_none(stores):
+    """same_root_cause's sides: a 40-hex commit names every failed run of
+    the window that tested it, a run number that run; each resolved run is
+    its current id or its status and the reason -- never another run's id
+    or an older scheme's."""
+    sha_a = "1" * 40
+    signed = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC", sha=sha_a)
+    silent = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC", sha=sha_a)
+    unread = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", sha=sha_a)
+    older = stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC")
+    signed_id = CURRENT + "60" * 8
+    seed_root_causes(stores, [
+        root_cause_row(signed, "vmaas", signed_id),
+        root_cause_row(older, "vmaas", "rc-1.2-" + "61" * 8, scheme=1, tier=2),
+    ], markers=[(silent, "vmaas", "1", "no_error_text", iso(NOW))])
+    api = stores.api()
+
+    both = get(api, "failures", rc_x=sha_a, rc_y=older)
+
+    assert both["rc_rows"] == [
+        {"lookup": "x", "run": int(signed), "suite": "vmaas", "rc_id": signed_id, "status": "fingerprinted",
+         "reason": ""},
+        {"lookup": "x", "run": int(silent), "suite": "vmaas", "rc_id": None, "status": "no_error_text",
+         "reason": RC.LANE_OUTCOMES["no_error_text"]},
+        {"lookup": "x", "run": int(unread), "suite": "vmaas", "rc_id": None, "status": "not_read",
+         "reason": "the hourly logs pass has not read its job log yet"},
+        {"lookup": "y", "run": int(older), "suite": "vmaas", "rc_id": None, "status": "older_scheme",
+         "reason": "it holds only an earlier scheme's id, which the logs pass replaces"},
+    ]
+    assert get(api, "failures", rc_x="f" * 40)["rc_rows"] == []
+    malformed = get(api, "failures", rc_x="run-xyz", rc_y=older)
+    assert [row["lookup"] for row in malformed["rc_rows"]] == ["y"]
+    assert any("rc_x 'run-xyz' is neither a workflow run number nor a 40-hex commit" in note
+               for note in malformed["notes"])
+    assert "rc_rows" not in get(api, "failures")
+
+
+def test_only_current_scheme_ids_count_and_coverage_says_why_the_rest_do_not(stores):
+    signed = stores.run(NOW - timedelta(hours=4), "failure", failed="Install OSAC")
+    older = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC")
+    silent = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    stores.run(NOW - timedelta(hours=1), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [
+        root_cause_row(signed, "vmaas", CURRENT + "70" * 8),
+        root_cause_row(older, "vmaas", "rc-1.2-" + "71" * 8, scheme=1, tier=2, classes=["k8s.probe.failed"]),
+        root_cause_row(older, "vmaas", "rc-1.1-" + "72" * 8, scheme=1, tier=1, classes=[]),
+    ], markers=[(silent, "vmaas", "1", "no_error_text", iso(NOW))])
+
+    document = get(stores.api(), "failures")
+
+    assert [row["rc_id"] for row in document["root_causes"]] == [CURRENT + "70" * 8]
+    assert document["root_cause_coverage"] == [{"failed": 4, "fingerprinted": 1, "unclassified": 1,
+                                                "older_scheme": 1, "not_read": 1,
+                                                "reasons": {"no_error_text": 1}}]
+    assert ("root-cause fingerprints cover 1 of 4 failed runs in the window: 1 not read yet (the hourly logs"
+            " pass reads 30 failed runs' job logs a pass); 1 hold only an earlier scheme's id (the logs pass"
+            " replaces them; --refingerprint does it at once); 1 without an id because its failing step"
+            " reported no error beyond GitHub's own exit message") in document["notes"]
+
+
+def test_an_earlier_scheme_s_id_resolves_to_the_ids_its_runs_carry_now(stores):
+    old_id = "rc-1.2-" + "8f" * 8
+    new_id = CURRENT + "8e" * 8
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", new_id)],
+                     aliases=[(old_id, new_id, "rescheme", "2026-11-05T10:00:00Z")])
+    api = stores.api()
+
+    assert get(api, "failures", rc_id=old_id)["rc_lookup"] == [
+        {"rc_id": old_id, "current": False, "replaced_by": [new_id]}]
+    assert get(api, "failures", rc_id=new_id)["rc_lookup"] == [
+        {"rc_id": new_id, "current": True, "replaced_by": []}]
+    hosts = get(api, "failure_hosts", rc_id=old_id)
+    assert hosts["totals"]["runs"] == 1
+    assert f"{old_id} is an earlier scheme's id; its runs now carry {new_id}" in hosts["notes"]
+
+
+def test_an_auto_class_row_shows_its_auto_flag(stores):
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    auto_id = CURRENT + "40" * 8
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", auto_id, classes=["auto.0f1e2d3c4b5a6978"],
+                                             phase="install", step="install osac")])
+
+    document = get(stores.api(), "failures")
+
+    [row] = document["root_causes"]
+    assert row["auto"] is True
+    assert [drilldown["auto"] for drilldown in document["causes"][0]["rc_ids"]] == [True]
+
+
+def test_first_and_last_seen_span_the_whole_store_not_the_window(stores):
+    storm_id = CURRENT + "5e" * 8
+    runs = [
+        stores.run(NOW - timedelta(days=20), "failure", failed="Install OSAC"),
+        stores.run(NOW - timedelta(hours=30), "failure", failed="Install OSAC"),
+        stores.run(NOW - timedelta(hours=7), "failure", failed="Install OSAC"),
+    ]
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", storm_id) for run_id in runs])
+
+    [row] = get(stores.api(), "failures", days=7)["root_causes"]
+
+    assert (row["count"], row["current_count"]) == (3, 2)
+    assert row["first_seen"] == iso(NOW - timedelta(days=20))
+    assert row["last_seen"] == iso(NOW - timedelta(hours=7))
+    assert row["still_active"] is False, "the newest failure is 7 h old, past the 6 h line"
+
+
+def test_window_and_whole_store_membership_are_one_rule(stores):
+    """The live store (2026-12-13) held an id whose 7-day window count (2)
+    beat its whole-store count (0) while its first_seen/last_seen rendered
+    empty: the window side read each failed fact's id at the fact's own
+    attempt, while the whole-store side required the run's latest attempt
+    to hold the id -- two legs of one run, re-run at different attempts,
+    fell between the rules. One rule now: an id's members are the failed
+    executions whose own attempt holds it, window and store alike, so the
+    store count can never fall below the window count and the spans of an
+    id the window holds are never empty."""
+    alpha_id, beta_id = CURRENT + "9a" * 8, CURRENT + "9b" * 8
+    run_id = stores.run(NOW - timedelta(hours=3), "failure", failed="Install OSAC", attempt=2,
+                        job_name="vmaas / e2e (second pass)")
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Run E2E tests", attempt=1, run_id=run_id,
+               job_name="vmaas / e2e")
+    seed_root_causes(stores, [
+        root_cause_row(run_id, "vmaas", alpha_id, attempt="1"),
+        root_cause_row(run_id, "vmaas", beta_id, attempt="2", classes=["cluster.nodes.none-loading"],
+                       evidence_lines=["No cluster nodes found for loading component images"]),
+    ])
+    # The rollup read the run's bundle at its second attempt only: the
+    # bundle context must answer for beta and stay empty for alpha rather
+    # than substitute beta's signatures.
+    index_bundles(stores, [(run_id, "failure")],
+                  lambda run_id, outcome: [("lease rejected", "install")], attempt="2")
+
+    rows = {row["rc_id"]: row for row in get(stores.api(), "failures")["root_causes"]}
+
+    # Each leg counts under its own attempt's id, on both sides of the
+    # comparison; neither id's history is empty.
+    assert (rows[alpha_id]["count"], rows[alpha_id]["current_count"]) == (1, 1)
+    assert (rows[alpha_id]["first_seen"], rows[alpha_id]["last_seen"]) == \
+        (iso(NOW - timedelta(hours=2)), iso(NOW - timedelta(hours=2)))
+    assert (rows[beta_id]["count"], rows[beta_id]["current_count"]) == (1, 1)
+    assert (rows[beta_id]["first_seen"], rows[beta_id]["last_seen"]) == \
+        (iso(NOW - timedelta(hours=3)), iso(NOW - timedelta(hours=3)))
+    assert rows[alpha_id]["still_active"] is True
+    assert rows[alpha_id]["bundle_context"] == []
+    assert rows[beta_id]["bundle_context"] == [{"signature": "lease rejected", "runs": 1}]
+    assert rows[beta_id]["bundle_context_summary"] == "lease rejected (in 1 of 1 runs' bundles)"
+
+
+def test_a_run_is_never_its_own_passed_same_sha_example(stores):
+    """The live registry listed one run as both a failed example and its own
+    passed-same-sha sibling: a merge-queue run whose vmaas leg failed with
+    the id while its caas leg, of the same commit, passed on another host.
+    The sibling set excludes the id's own failed runs entirely now -- a
+    pass beside the failure is not "elsewhere"."""
+    storm_id = CURRENT + "9c" * 8
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", suite="vmaas",
+                        sha="e" * 40)
+    stores.run(NOW - timedelta(hours=2), "success", suite="caas", sha="e" * 40, run_id=run_id,
+               job_name="caas / e2e", runner="box-2")
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", storm_id)])
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["example_runs"]["failed"] == [int(run_id)]
+    assert row["example_runs"]["passed_same_sha"] == []
+    assert row["host_bound"]["pass_elsewhere"] is None
+    assert row["host_bound_summary"] == "1/2 hosts; its commit ran on no other host, so not compared"
+
+
+def test_the_bundle_signatures_most_runs_show_are_context_beside_the_id(stores):
+    held_id = CURRENT + "c5" * 8
+    runs = [stores.run(NOW - timedelta(hours=hours), "failure", failed="Install OSAC") for hours in (1, 2, 3)]
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", held_id) for run_id in runs])
+    index_bundles(stores, [(run_id, "failure") for run_id in runs],
+                  lambda run_id, outcome: [("informer timed out", "install")]
+                  + ([("lease rejected", "install")] if run_id != runs[2] else []))
+
+    [row] = get(stores.api(), "failures")["root_causes"]
+
+    assert row["bundle_context"] == [{"signature": "informer timed out", "runs": 3},
+                                     {"signature": "lease rejected", "runs": 2}]
+    assert row["bundle_context_summary"] == "informer timed out (in 3 of 3 runs' bundles)"
+
+
+def test_failure_hosts_narrows_to_the_runs_holding_one_root_cause(stores):
+    held_id = CURRENT + "93" * 8
+    held_a = stores.run(NOW - timedelta(hours=4), "failure", failed="Run E2E tests", runner="osac-1-runner-01")
+    held_b = stores.run(NOW - timedelta(hours=3), "failure", failed="Run E2E tests", runner="osac-2-runner-01")
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC", runner="osac-1-runner-01")
+    seed_root_causes(stores, [root_cause_row(held_a, "vmaas", held_id), root_cause_row(held_b, "vmaas", held_id)])
+    api = stores.api()
+
+    document = get(api, "failure_hosts", rc_id=held_id)
+
+    assert [(row["host"], row["failed"], row["runs"], row["pass_rate"]) for row in document["hosts"]] \
+        == [("osac-1", 1, 1, 0.0), ("osac-2", 1, 1, 0.0)]
+    assert document["totals"] == {"hosts": 2, "runs": 2, "failed": 2, "cancelled": 0}
+    assert document["population"].endswith(f"narrowed to the runs holding root cause {held_id}")
+    missing = get(api, "failure_hosts", rc_id=CURRENT + "44" * 8)
+    assert missing["hosts"] == [] and missing["totals"]["runs"] == 0
+    assert any("is held by no failed run in this window" in note for note in missing["notes"])
+
+
+def test_a_trends_store_from_before_the_fingerprints_reads_as_no_ids_with_a_note(stores):
+    stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    api = stores.api()
+
+    document = get(api, "failures")
+
+    assert document["root_causes"] == []
+    assert [row["rc_ids"] for row in document["causes"]] == [[]]
+    assert ("the trends store holds no root-cause fingerprint tables yet, so no failed run"
+            " carries a root-cause id") in document["notes"]
+    hosts = get(api, "failure_hosts", rc_id=CURRENT + "ee" * 8)
+    assert hosts["hosts"] == [] and hosts["totals"]["runs"] == 0
+
+
+def test_the_failures_document_gains_root_causes_without_losing_a_key(stores):
+    """The dashboards and the MCP tools read the failures document's keys
+    by name: the registry block is an addition, never a reshuffle."""
+    run_id = stores.run(NOW - timedelta(hours=2), "failure", failed="Install OSAC")
+    held_id = CURRENT + "b0" * 8
+    seed_root_causes(stores, [root_cause_row(run_id, "vmaas", held_id, phase="install", step="install osac")])
+
+    document = get(stores.api(), "failures")
+
+    assert set(document) == {
+        "population", "tiles", "by_suite", "daily", "causes", "steps", "signatures", "root_causes",
+        "root_cause_coverage", "runs", "tests", "flaky", "messages", "notes", "window", "generated_at", "about",
+    }
+    [row] = document["root_causes"]
+    assert set(row) == {
+        "rc_id", "tier", "scheme", "auto", "phase", "step", "classes", "evidence_lines", "evidence", "facts",
+        "count", "current_count", "first_seen", "last_seen", "still_active", "hosts", "host_bound",
+        "host_bound_summary", "bundle_context", "bundle_context_summary", "example_runs", "run", "details_url",
+        "source_url", "affected_prs", "suites",
+    }
+    [cause] = document["causes"]
+    assert cause["rc_ids"] == [{"rc_id": held_id, "count": 1, "auto": False}]
+
+
 # -- the seeded dataset -----------------------------------------------------------------------------
 
 
@@ -990,10 +1473,7 @@ def test_the_waits_page_answers_when_a_phase_was_not_measured(stores):
 def seeded(tmp_path_factory):
     directory = tmp_path_factory.mktemp("seed")
     paths = ci_observe_seed.seed(directory, now=NOW)
-    incidents_file = directory / "incidents.yml"
-    incidents_file.write_text("incidents: []\n", encoding="utf-8")
-    return insights.CIObserveInsights(paths["jobs_db"], paths["trends_db"], clock=lambda: NOW,
-                                      incidents_file=str(incidents_file))
+    return insights.CIObserveInsights(paths["jobs_db"], paths["trends_db"], clock=lambda: NOW)
 
 
 @pytest.mark.parametrize("days", [7, 30])
@@ -1009,6 +1489,16 @@ def test_every_seeded_document_adds_up(seeded, days):
     for day in failures["daily"]:
         assert day["failed"] == sum(day[key] for key in phases.AREA_KEYS.values())
     assert failures["runs"] and failures["tests"] and failures["messages"]
+    hosts_document = get(seeded, "failure_hosts", days=days)
+    assert hosts_document["totals"]["failed"] == tile["failed"]
+    # The hosts page must hold what the failure pages counted: the seeded
+    # runs are single-job, so the per-host failures add up to the window's
+    # and every host's cause columns add up to its failures.
+    assert sum(row["failed"] for row in hosts_document["hosts"]) == tile["failed"]
+    for row in hosts_document["hosts"]:
+        assert row["failed"] == sum(row[cause] for cause in phases.CAUSE_KEYS)
+        assert row["failed"] == sum(row[key] for key in phases.AREA_KEYS.values())
+        assert row["share_of_failures"] is None or row["share_of_failures"] >= 0
     tests = get(seeded, "tests", days=days)["tests"]
     assert round(sum(row["share"] for row in tests), 2) == 1.0
     waits = get(seeded, "waits", days=days)
@@ -1220,6 +1710,11 @@ def test_an_old_pass_table_gains_its_pending_count(tmp_path):
         conn.execute("CREATE TABLE rollup_passes (job TEXT PRIMARY KEY, finished_at TEXT NOT NULL,"
                      " summary TEXT NOT NULL DEFAULT '')")
         conn.execute("INSERT INTO rollup_passes VALUES ('spans', '2026-11-07T10:00:00Z', '')")
+        # The migration's check-then-add runs inside record_pass's own
+        # immediate transaction (it must hold the write lock while it reads
+        # the schema), so the seed lands committed first: it is the schema
+        # being upgraded.
+        conn.commit()
         phases.record_pass(conn, "trends", NOW, "s", pending=3)
         assert sorted(conn.execute("SELECT job, pending FROM rollup_passes")) == [("spans", 0), ("trends", 3)]
 
@@ -1258,6 +1753,82 @@ def test_concurrent_documents_of_one_window_parse_its_runs_once(stores, monkeypa
     assert (health["caas"]["runs"], health["caas"]["failed"]) == (6, 6)
 
 
+def test_concurrent_documents_of_one_window_scan_its_test_rows_once(stores, monkeypatch):
+    """The other half of the 2026-12-12 fan-out: the shared run parse left
+    every suite document paying its own multi-second test_runs scan and
+    in-scope id query, which is what pushed the seven-suite fan-out past
+    its read timeouts. The scan is suite-independent -- a document filters
+    its own population from it in Python -- so one kind's fan-out across
+    the suites pays it once, and each document still sees only its own
+    rows."""
+    vmaas = stores.run(NOW - timedelta(hours=1), suite="vmaas")
+    caas = stores.run(NOW - timedelta(hours=1, minutes=5), suite="caas",
+                      conclusion="failure", failed="Install OSAC")
+    stores.test(vmaas, "test_a", True, 30, NOW - timedelta(hours=1))
+    stores.test(caas, "test_b", False, 40, NOW - timedelta(hours=1, minutes=5), suite="caas")
+    api = stores.api()
+    reads = []
+    real = api.stores.trends_rows
+
+    def counted(table, where, args, columns):
+        reads.append((table, where))
+        time.sleep(0.05)  # long enough for every asker to arrive during the first scan
+        return real(table, where, args, columns)
+
+    monkeypatch.setattr(api.stores, "trends_rows", counted)
+    answers = {}
+
+    def ask(kind, suite):
+        answers[(kind, suite)] = get(api, kind, days="7", suite=suite)
+
+    suites = ("vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas")
+    threads = [threading.Thread(target=ask, args=("health", suite)) for suite in suites]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(reads) == 1, "one test_runs scan for the window, whatever the suite"
+    health = {suite: answers[("health", suite)]["suites"] for suite in ("vmaas", "caas")}
+    assert (health["vmaas"][0]["runs"], health["vmaas"][0]["failed"]) == (1, 0)
+    assert (health["caas"][0]["runs"], health["caas"][0]["failed"]) == (1, 1)
+    # A different kind reads with its own window bounds and columns, so it
+    # pays its own scan -- the share is per window, not a free-for-all.
+    failing = get(api, "failures", days="7", suite="caas")
+    assert len(reads) == 2
+    assert {row["test_key"] for row in failing["tests"]} == {"test_b"}
+
+
+def test_the_run_facts_shelf_spans_the_grid_step_it_was_keyed_to(stores, monkeypatch):
+    """The 2026-12-12 miss in miniature: a 60-second shelf keyed to a
+    window that ends 'now' made each new minute's first caller pay the
+    whole parse again. The key is aligned to the five-minute grid, so
+    populations asked inside one grid step share one parse, and only
+    crossing into the next step costs a new one."""
+    for suite in ("vmaas", "caas", "bmaas"):
+        stores.run(NOW - timedelta(hours=1), suite=suite)
+    moment = {"now": NOW + timedelta(minutes=1)}
+    api = insights.CIObserveInsights(stores.jobs_db, stores.trends_db, clock=lambda: moment["now"])
+    reads = []
+    real = api.stores.suite_run_rows
+
+    def counted(since, until):
+        reads.append((since, until))
+        return real(since, until)
+
+    monkeypatch.setattr(api.stores, "suite_run_rows", counted)
+
+    get(api, "health", days="7", suite="vmaas")
+    moment["now"] = NOW + timedelta(minutes=4)
+    get(api, "health", days="7", suite="caas")
+    assert len(reads) == 1, "two populations inside one grid step share the parse"
+    assert reads[0][1] == NOW.replace(minute=5), "the key is the grid boundary, not the asking time"
+
+    moment["now"] = NOW + timedelta(minutes=7)
+    get(api, "health", days="7", suite="bmaas")
+    assert len(reads) == 2, "the next grid step parses again -- its window actually differs"
+    assert reads[1][1] == NOW.replace(minute=10)
+
+
 def test_the_shared_run_facts_keep_at_most_a_few_windows(stores, monkeypatch):
     """A window's facts are some 6 KB a run: three windows asked in a row
     keep the newest FACTS_CACHE_ENTRIES, not all of them."""
@@ -1266,133 +1837,3 @@ def test_the_shared_run_facts_keep_at_most_a_few_windows(stores, monkeypatch):
     for days in ("1", "7", "30"):
         get(api, "health", days=days)
     assert len(api._facts_cache) == insights.FACTS_CACHE_ENTRIES
-
-
-# -- the incidents reverse gate ---------------------------------------------------------------------
-
-
-def ongoing_incident(**overrides):
-    """One identified incident with an open window, over vmaas only."""
-    record = {
-        "id": "INC-1",
-        "title": "Installs fail on a broken snapshot",
-        "status": "identified",
-        "diagnosis_confidence": "confirmed",
-        "window": {"from": "2026-10-01T00:00:00Z"},
-        "areas": ["install"],
-        "suites": ["vmaas"],
-        "repos": ["osac"],
-        "summary": "Install failures doubled from Nov 5. The snapshots were broken.",
-        "contributing_factors": ["The freshness check failed silently, so broken snapshots rolled out."],
-        "evidence": [{"label": "the post-mortem", "url": "https://example.com/pm"}],
-        "follow_ups": [{"text": "rebuild the snapshot", "state": "open"}],
-    }
-    record.update(overrides)
-    return record
-
-
-def test_an_ongoing_incident_whose_suites_recovered_is_asked_to_close(stores):
-    """The reverse gate: vmaas failed two of three runs in the week before
-    the window and passes three of three in it, so the diagnosis outlived
-    the incident -- the incidents document says so instead of serving the
-    ongoing claim unchecked."""
-    for hours in (9 * 24, 10 * 24):  # the week before the window: two failures
-        stores.run(NOW - timedelta(hours=hours), "failure", failed="Install OSAC")
-    stores.run(NOW - timedelta(hours=11 * 24), "success")
-    for hours in (24, 48, 72):  # the window: three passes
-        stores.run(NOW - timedelta(hours=hours), "success")
-    stores.write_incidents([ongoing_incident()])
-
-    document = get(stores.api(), "incidents", days=7)
-
-    assert [row["id"] for row in document["incidents"]] == ["INC-1"]
-    assert document["notes"] == [
-        "record INC-1 claims ongoing, but its suites have shown no degradation since 2026-10-31 —"
-        " close it or re-verify"
-    ]
-    assert document["about"][0]["missing"] == document["notes"][0], "a note, never an error"
-
-
-def test_an_ongoing_incident_whose_suites_still_degrade_is_served_silently(stores):
-    """The archive agrees with the record: no note, and the numbers stay
-    the story the incident tells."""
-    for hours in (9 * 24, 10 * 24, 11 * 24):  # the week before the window: three passes
-        stores.run(NOW - timedelta(hours=hours), "success")
-    for hours in (24, 48):  # the window: two failures
-        stores.run(NOW - timedelta(hours=hours), "failure", failed="Install OSAC")
-    stores.write_incidents([ongoing_incident()])
-
-    document = get(stores.api(), "incidents", days=7)
-
-    assert document["notes"] == []
-
-
-def test_an_ongoing_incident_the_archive_cannot_rate_is_missing_data(stores):
-    """No run of the record's suite is stored: the gate says the archive
-    cannot answer -- missing data is named, never read as a healthy zero,
-    so the close-it note cannot fire over an empty archive."""
-    stores.run(NOW - timedelta(hours=48), "success")  # vmaas, not the record's suite
-    stores.write_incidents([ongoing_incident(suites=["caas"])])
-
-    document = get(stores.api(), "incidents", days=7)
-
-    assert document["notes"] == [
-        "incident INC-1 claims ongoing, but the archive cannot say whether its suites still degrade:"
-        " no pass rate for caas to compare (the last 7 days against the 7 before them)"
-    ]
-
-
-def test_an_ongoing_incident_without_any_stored_runs_is_missing_data(tmp_path):
-    """Neither store exists: the same rule over a deployment gap."""
-    incidents_file = tmp_path / "incidents.yml"
-    incidents_file.write_text(yaml.safe_dump({"incidents": [ongoing_incident()]}), encoding="utf-8")
-    api = insights.CIObserveInsights(str(tmp_path / "none.db"), str(tmp_path / "none-trends.db"),
-                                     clock=lambda: NOW, incidents_file=str(incidents_file))
-
-    document = get(api, "incidents", days=7)
-
-    assert [note for note in document["notes"] if "claims ongoing" in note] == [
-        "incident INC-1 claims ongoing, but the archive cannot say whether its suites still degrade:"
-        " no pass rate for vmaas to compare (the last 7 days against the 7 before them)"
-    ]
-
-
-def test_the_gate_needs_every_suite_of_the_record(stores):
-    """One suite still degrading keeps the record honest; one suite the
-    archive cannot rate is missing data: either way the close-it note does
-    not fire."""
-    for hours in (9 * 24, 10 * 24):
-        stores.run(NOW - timedelta(hours=hours), "success")
-        stores.run(NOW - timedelta(hours=hours), "success", suite="caas")
-    stores.run(NOW - timedelta(hours=24), "success")
-    stores.run(NOW - timedelta(hours=24), "failure", suite="caas", failed="Install OSAC")
-
-    stores.write_incidents([ongoing_incident(suites=["vmaas", "caas"])])
-    document = get(stores.api(), "incidents", days=7)
-    assert document["notes"] == [], "caas is worse than the week before: the claim stands"
-
-    stores.write_incidents([ongoing_incident(suites=["vmaas", "bmaas"])])
-    document = get(stores.api(), "incidents", days=7)
-    assert document["notes"] == [
-        "incident INC-1 claims ongoing, but the archive cannot say whether its suites still degrade:"
-        " no pass rate for bmaas to compare (the last 7 days against the 7 before them)"
-    ]
-
-
-def test_a_terminated_incident_is_not_cross_checked(stores):
-    """The gate is for records that claim to be ongoing: a record whose
-    window closed, or an ongoing one that names no suites to check, is
-    served without the archive's opinion."""
-    ended = {"from": "2026-10-01T00:00:00Z", "to": "2026-11-01T00:00:00Z"}
-    for hours in (24, 48, 72):
-        stores.run(NOW - timedelta(hours=hours), "success")
-    stores.write_incidents([ongoing_incident(id="INC-over", status="fixed", window=ended,
-                                             follow_ups=[{"text": "rebuild the snapshot",
-                                                          "state": "done"}]),
-                            ongoing_incident(id="INC-undiagnosed", status="ongoing",
-                                             diagnosis_confidence="suspected", suites=[])])
-
-    document = get(stores.api(), "incidents", days=7)
-
-    assert [row["id"] for row in document["incidents"]] == ["INC-over", "INC-undiagnosed"]
-    assert document["notes"] == []

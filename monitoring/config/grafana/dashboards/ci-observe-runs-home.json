@@ -60,7 +60,7 @@
       "type": "link",
       "url": "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests",
       "icon": "dashboard",
-      "includeVars": false,
+      "includeVars": true,
       "keepTime": false,
       "targetBlank": false,
       "asDropdown": false,
@@ -86,7 +86,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Recent E2E runs. Filter by repository, suite or result above, or use a column filter. A row with no test data opens GitHub. **No** under Recorded means no test data. **Failed step** names the exact step the run stopped in, such as Install OSAC or Build and load component images; use its filter to narrow by step. The typical No row is a run that failed before the suite started. **Cause** says why a failed run failed, as *Why runs fail* counts it. Only the VMaaS, CaaS and BMaaS suites are listed."
+        "content": "Recent suite runs. Filter by repository, suite or result above, or use a column filter. A row with no test data opens GitHub. **No** under Recorded means no test data. **Failed step** names the exact step the run stopped in, such as Install OSAC or Build and load component images; use its filter to narrow by step. The typical No row is a run that failed before the suite started. **Cause** says why a failed run failed, as *Why runs fail* counts it. The VMaaS, CaaS and BMaaS E2E suites and the four integration suites (IT fulfillment, IT operator, IT BMF, IT CaaS) are listed."
       },
       "targets": []
     },
@@ -94,7 +94,7 @@
       "type": "table",
       "id": 12,
       "title": "Recent suite runs, last $days days",
-      "description": "One row per E2E run. No under Recorded means no test data. Failed step names the exact step the run stopped in, and the column filter narrows by it.",
+      "description": "One row per suite run. No under Recorded means no test data. Failed step names the exact step the run stopped in, and the column filter narrows by it. Population: the VMaaS, CaaS and BMaaS E2E suite runs and the IT fulfillment, IT operator, IT BMF and IT CaaS integration suite runs the Suite, Repository and Result filters pick. Time: runs created in the last $days days (the Window above). Unit: one row per run.",
       "gridPos": {
         "h": 22,
         "w": 24,
@@ -206,15 +206,15 @@
                     "options": {
                       "success": {
                         "text": "Passed",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "failure": {
                         "text": "Failed",
-                        "color": "red"
+                        "color": "#d03b3b"
                       },
                       "cancelled": {
                         "text": "Canceled",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "skipped": {
                         "text": "Skipped",
@@ -222,7 +222,7 @@
                       },
                       "timed_out": {
                         "text": "Timed out",
-                        "color": "red"
+                        "color": "#d03b3b"
                       }
                     }
                   },
@@ -283,11 +283,11 @@
                     "options": {
                       "capture": {
                         "text": "Yes",
-                        "color": "green"
+                        "color": "#0ca30c"
                       },
                       "not collected": {
                         "text": "No",
-                        "color": "orange"
+                        "color": "#ec835a"
                       },
                       "unknown": {
                         "text": "Unknown",
@@ -642,7 +642,7 @@
                 "value": [
                   {
                     "title": "Open this pull request",
-                    "url": "/d/ci-observe-pull-requests/ci-observe-pull-requests?var-pr_number=${__data.fields.pr_number}&var-pr_repo=${__data.fields.repo}"
+                    "url": "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests?var-pr_number=${__data.fields.pr_number}&var-repo=${__data.fields.repo}"
                   }
                 ]
               }
@@ -765,7 +765,7 @@
           "type": "json",
           "source": "url",
           "format": "table",
-          "url": "http://127.0.0.1:9103/api/ci-observe/runs?days=${days}&repo=${repo}&suite=${suite}&result=${result}",
+          "url": "http://127.0.0.1:9103/api/ci-observe/runs?days=${days}&repo=${repo}&suite=${suite}&result=${result}&end=${end:percentencode}",
           "url_options": {
             "method": "GET",
             "data": ""
@@ -933,10 +933,10 @@
         "label": "Suite",
         "type": "custom",
         "hide": 0,
-        "query": "All suites : core,VMaaS : vmaas,CaaS : caas,BMaaS : bmaas,IT fulfillment : it-fulfillment,IT operator : it-operator,IT BMF : it-bmf,IT CaaS : it-caas",
+        "query": "All in-scope suites : core,VMaaS : vmaas,CaaS : caas,BMaaS : bmaas,IT fulfillment : it-fulfillment,IT operator : it-operator,IT BMF : it-bmf,IT CaaS : it-caas",
         "options": [
           {
-            "text": "All suites",
+            "text": "All in-scope suites",
             "value": "core",
             "selected": true
           },
@@ -977,7 +977,7 @@
           }
         ],
         "current": {
-          "text": "All suites",
+          "text": "All in-scope suites",
           "value": "core",
           "selected": true
         },
@@ -1021,6 +1021,26 @@
         },
         "refresh": 0,
         "description": ""
+      },
+      {
+        "name": "end",
+        "label": "Ends",
+        "type": "textbox",
+        "hide": 0,
+        "query": "",
+        "options": [
+          {
+            "text": "",
+            "value": "",
+            "selected": true
+          }
+        ],
+        "current": {
+          "text": "",
+          "value": "",
+          "selected": true
+        },
+        "description": "Optional: when the window ends, a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z). Empty: the window ends now. A past end shows that window as it was; a value the API cannot read, or a moment in the future, is refused on every panel -- never replaced by another window."
       }
     ]
   },

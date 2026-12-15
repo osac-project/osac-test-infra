@@ -215,8 +215,8 @@ resource "netris_link" "north-south-leaf-to-gpu-server" {
   ]
   ipv4                            = [
 {% if ocp_underlay_enabled | default(false) | bool %}
-                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/31", cidrhost("{{ ocp_underlay_p2p_cidr }}", 1)) : "${var.north-south-fabric.gpu-server-ns-nexthop}",
-                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/31", cidrhost("{{ ocp_underlay_p2p_cidr }}", 0)) : "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"
+                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 1)) : "${var.north-south-fabric.gpu-server-ns-nexthop}",
+                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 2)) : "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"
 {% else %}
                                       "${var.north-south-fabric.gpu-server-ns-nexthop}",
                                       "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"

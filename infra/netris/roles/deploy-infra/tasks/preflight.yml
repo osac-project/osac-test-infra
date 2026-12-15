@@ -81,7 +81,7 @@
         _ocp_underlay_failures
         + ([] if _ocp_underlay_p2p_valid | bool else ['ocp_underlay_p2p_cidr must be a valid IPv4 CIDR; got ' + ocp_underlay_p2p_cidr])
         + ([] if _ocp_underlay_vmaas_pool_valid | bool else ['osac_vmaas_external_ip_pool_cidr must be a valid IPv4 CIDR; got ' + osac_vmaas_external_ip_pool_cidr])
-        + ([] if (_ocp_underlay_p2p_valid | bool and _ocp_underlay_p2p_prefix | int == 31) else ['ocp_underlay_p2p_cidr must be a /31 point-to-point network; got ' + ocp_underlay_p2p_cidr])
+        + ([] if (_ocp_underlay_p2p_valid | bool and _ocp_underlay_p2p_prefix | int == 30) else ['ocp_underlay_p2p_cidr must be a /30 point-to-point network; got ' + ocp_underlay_p2p_cidr])
         + ([] if (ocp_underlay_server_port is match('^eth[0-9]+$')) else ['ocp_underlay_server_port must use the Netris ethN form; got ' + ocp_underlay_server_port])
         + ([] if (ocp_underlay_leaf_port is match('^swp[0-9]+s[0-9]+$')) else ['ocp_underlay_leaf_port must use the Netris swpNsN form; got ' + ocp_underlay_leaf_port])
         + ([] if (ocp_underlay_leaf_index | int >= 0 and ocp_underlay_leaf_index | int < ns_fabric.leaf_count | int) else ['ocp_underlay_leaf_index must be between 0 and ' + ((ns_fabric.leaf_count | int) - 1) | string + '; got ' + (ocp_underlay_leaf_index | string)])
@@ -95,14 +95,14 @@
       }}
   when: ocp_underlay_enabled | bool
 
-- name: Derive OCP underlay endpoints from the configured /31
+- name: Derive OCP underlay endpoints from the configured /30
   ansible.builtin.set_fact:
-    _ocp_underlay_ocp_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('0') | ansible.utils.ipaddr('address') }}"
+    _ocp_underlay_ocp_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('2') | ansible.utils.ipaddr('address') }}"
     _ocp_underlay_leaf_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('1') | ansible.utils.ipaddr('address') }}"
   when:
     - ocp_underlay_enabled | bool
     - _ocp_underlay_p2p_valid | bool
-    - _ocp_underlay_p2p_prefix | int == 31
+    - _ocp_underlay_p2p_prefix | int == 30
 
 - name: Check OCP underlay endpoints are distinct
   ansible.builtin.set_fact:
@@ -110,9 +110,9 @@
   when:
     - ocp_underlay_enabled | bool
     - _ocp_underlay_p2p_valid | bool
-    - _ocp_underlay_p2p_prefix | int == 31
+    - _ocp_underlay_p2p_prefix | int == 30
 
-- name: Reject OCP underlay /31 overlaps with existing lab ranges
+- name: Reject OCP underlay /30 overlaps with existing lab ranges
   ansible.builtin.set_fact:
     _ocp_underlay_failures: >-
       {{
@@ -128,7 +128,7 @@
   when:
     - ocp_underlay_enabled | bool
     - _ocp_underlay_p2p_valid | bool
-    - _ocp_underlay_p2p_prefix | int == 31
+    - _ocp_underlay_p2p_prefix | int == 30
 
 - name: Reject VMaaS fixture pool overlaps with existing lab ranges
   ansible.builtin.set_fact:

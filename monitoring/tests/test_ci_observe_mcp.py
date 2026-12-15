@@ -185,19 +185,32 @@ def test_tools_list_names_every_tool_with_its_required_parameters(config):
     _, answer = rpc(config, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = {tool["name"]: tool for tool in answer["result"]["tools"]}
     assert set(tools) == {
-        "suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_signatures",
-        "time_to_result", "slowest_tests", "time_phases", "waits", "test_history", "run_failed_tests",
-        "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail", "incidents",
+        "suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_hosts",
+        "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits", "test_history",
+        "run_failed_tests", "list_runs", "pull_request_stats", "pull_requests", "pull_request_detail",
+        "runner_status", "runner_health", "ci_queue", "alerts_history",
+        "root_causes", "same_root_cause",
     }
     # Every population dimension is required with no default: the agent
-    # must ask which suite, trigger, repository and window it means.
-    assert tools["suite_health"]["inputSchema"]["required"] == ["suite", "trigger", "repo", "days"]
-    assert tools["suite_health"]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES)
-    assert tools["suite_health"]["inputSchema"]["properties"]["trigger"]["enum"] == list(mcp.TRIGGERS)
-    # The incidents tool asks for a window only: an incident is not per
-    # suite, trigger or repository.
-    assert tools["incidents"]["inputSchema"]["required"] == ["days"]
-
+    # must ask which suite, trigger, repository and window it means -- one
+    # value each, or "all", the value the across-runs pages open on.
+    population = ("suite_health", "failing_tests", "flaky_tests", "failure_causes", "failure_hosts",
+                  "failure_signatures", "time_to_result", "slowest_tests", "time_phases", "waits",
+                  "test_history", "root_causes")
+    for name in population:
+        schema = tools[name]["inputSchema"]
+        assert {"suite", "trigger", "repo", "days"} <= set(schema["required"]), name
+        assert schema["properties"]["suite"]["enum"] == ["all", *mcp.SUITES], name
+        assert schema["properties"]["trigger"]["enum"] == ["all", *mcp.TRIGGERS], name
+        assert schema["properties"]["repo"]["enum"] == ["all", *mcp.REPOS], name
+    assert tools["root_causes"]["inputSchema"]["properties"]["rc_id"]["pattern"] == mcp.RC_ID_RULE
+    assert tools["list_runs"]["inputSchema"]["properties"]["suite"]["enum"] == ["all", *mcp.SUITES]
+    assert tools["same_root_cause"]["inputSchema"]["required"] == ["x", "y"]
+    # The fleet tools ask a snapshot question: no argument to forget means
+    # none is required. The alert record asks only for its window.
+    for name in ("runner_status", "runner_health", "ci_queue"):
+        assert tools[name]["inputSchema"] == {"type": "object", "properties": {}, "required": []}, name
+    assert tools["alerts_history"]["inputSchema"]["required"] == ["days"]
 
 def test_the_suite_vocabulary_covers_the_integration_suites(config):
     """The four Tests-workflow integration suites are askable, and so are
@@ -209,7 +222,33 @@ def test_the_suite_vocabulary_covers_the_integration_suites(config):
     _, answer = rpc(config, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = {tool["name"]: tool for tool in answer["result"]["tools"]}
     for name in ("suite_health", "failing_tests", "test_history", "list_runs"):
-        assert tools[name]["inputSchema"]["properties"]["suite"]["enum"] == list(mcp.SUITES), name
+        assert tools[name]["inputSchema"]["properties"]["suite"]["enum"] == ["all", *mcp.SUITES], name
+
+
+def test_initialize_tells_the_client_the_evidence_rules(config):
+    """The InitializeResult's instructions reach clients that put them in
+    the model's context: claims rest on answers, gaps stay gaps, and a
+    root cause is an id with its evidence."""
+    _, answer = rpc(config, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18"}})
+    assert answer["result"]["instructions"] == mcp.INSTRUCTIONS
+    instructions = " ".join(mcp.INSTRUCTIONS.split())
+    assert "Make no claim that no row supports" in instructions
+    assert "Never fill a gap with an estimate" in instructions
+    assert "unknown means an id is missing, never a weak match" in instructions
+    assert "grafana_url" in instructions
+
+
+def test_all_asks_the_same_population_the_pages_open_on(config, web):
+    """'all' passes through to the API and the page link, and the question
+    says it in words."""
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=all&trigger=all&repo=all",
+            {"suites": [{"suite": "vmaas", "runs": 10}], "about": [{}], "window": [{}], "notes": []})
+    answer = tool_call(config, "suite_health", {"suite": "all", "trigger": "all", "repo": "all", "days": 7})
+    assert answer["question"] == ("Health of every suite's runs started by any trigger in both"
+                                  " repositories, last 7 days")
+    assert answer["grafana_url"].endswith("?var-days=7&var-suite=all&var-trigger=all&var-repo=all")
+    assert answer["not_answerable"] == ""
 
 
 def test_a_notification_answers_nothing(config):
@@ -392,6 +431,25 @@ def pr_row(number, merged_days_ago=None, opened_days_ago=40, closed_days_ago=Non
             "closed_at": moment(closed_days_ago) if closed_days_ago is not None else None}
 
 
+def test_the_pull_requests_rows_carry_how_each_merged(config, web):
+    """merged_via and merged_by survive the keep-list crop, with the kept
+    fields' not-None discipline: what the store measured arrives."""
+    rows = [{**pr_row(2, merged_days_ago=1), "merged_via": "queue", "merged_by": "osac-ci"},
+            {**pr_row(3, merged_days_ago=3), "merged_via": "person", "merged_by": "human5"},
+            {**pr_row(4, merged_days_ago=5), "queue_attempt_count": 9, "ejected_attempt_count": 9}]
+    web.add(f"http://exporter/api/ci-observe/prs?days=7&repo=osac", {"prs": rows, "about": [{}], "notes": []})
+    answer = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "merged"})
+    by_number = {row["number"]: row for row in answer["rows"]}
+    assert by_number[2]["merged_via"] == "queue"
+    assert by_number[2]["merged_by"] == "osac-ci"
+    assert by_number[3]["merged_via"] == "person"
+    assert by_number[3]["merged_by"] == "human5"
+    # A row the store has not measured yet keeps the field out entirely,
+    # rather than answering None.
+    assert "merged_via" not in by_number[4]
+    assert "merged_by" not in by_number[4]
+
+
 def test_the_pull_requests_of_a_past_window_are_its_own(config, web, monkeypatch):
     # Window: the 7 days ending 10 days ago. #1 merged after it, #2 and #3 inside, #4 before it,
     # #5 was closed inside it (the index windows a closed one by its close).
@@ -402,14 +460,27 @@ def test_the_pull_requests_of_a_past_window_are_its_own(config, web, monkeypatch
     clock = datetime.now(timezone.utc)
     monkeypatch.setattr(mcp, "datetime", type("Fixed", (type(clock),), {"now": staticmethod(lambda tz=None: clock)}))
     end = (clock - timedelta(days=10)).strftime("%Y-%m-%d")
-    start = datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(days=7)
-    fetch = math.ceil((clock - start).total_seconds() / 86400)
-    web.add(f"http://exporter/api/ci-observe/prs?days={fetch}&repo=osac", {"prs": rows, "about": [{}], "notes": []})
+    # _need_end normalizes the bare date to the instant it names; the
+    # exporter windows by that instant and the question carries it.
+    end_instant = (datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                   ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The exporter windows the index by end itself; the tool passes the
+    # window through instead of fetching wide and cutting client-side.
+    window_rows = [rows[1], rows[4], rows[2]]
+    web.add(f"http://exporter/api/ci-observe/prs?days=7&repo=osac&end={urllib.parse.quote(end_instant)}",
+            {"prs": window_rows, "about": [{}], "notes": []})
     answer = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "all", "end": end})
     assert [row["number"] for row in answer["rows"]] == [2, 5, 3]
     assert answer["rows_total"] == 3
+    assert answer["question"] == f"all pull requests of osac, last 7 days ending {end_instant}"
+    assert answer["window"]["window_to"] == end_instant
+    assert answer["window"]["window_from"] == (datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                                               - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     merged = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "merged", "end": end})
     assert [row["number"] for row in merged["rows"]] == [2, 3]
+    # state is optional and defaults to all.
+    default = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "end": end})
+    assert [row["number"] for row in default["rows"]] == [2, 5, 3]
 
 
 def test_more_than_twenty_pull_requests_page_through_the_same_window(config, web):
@@ -437,6 +508,24 @@ def test_more_than_twenty_pull_requests_page_through_the_same_window(config, web
     assert sorted(seen) == sorted(row["number"] for row in rows), "every pull request once, no repeats"
     with pytest.raises(mcp.ToolError, match="before"):
         mcp.TOOL_BY_NAME["pull_requests"].handler(config, {**arguments, "before": "yesterday"})
+
+
+def test_a_pull_request_detail_carries_every_attempt_however_many(config, web):
+    """The detail is one pull request's history -- bounded by its merge-queue
+    attempts, not by fleet size -- and the document already carries all of
+    them: a 20-row cap hid a PR's live 15th attempt behind its stages, the
+    exact row a merge-queue investigation needs, and attempts come oldest
+    first, so the cut always dropped the newest ones. The answer passes the
+    whole list through; a fleet-sized list keeps its cap."""
+    web.add("http://exporter/api/ci-observe/prs?number=2502&repo=osac",
+            {"pr": {"number": 2502, "repo": "osac"},
+             "stages": [{"stage": f"s{i}"} for i in range(9)],
+             "attempts": [{"attempt": i, "state": "queued" if i == 14 else "done"} for i in range(15)],
+             "notes": []})
+    answer = tool_call(config, "pull_request_detail", {"number": 2502, "repo": "osac"})
+    assert answer["rows_total"] == len(answer["rows"]) == 1 + 9 + 15
+    assert answer["rows"][-1] == {"attempt": 14, "state": "queued"}
+    assert not any("showing" in note for note in answer["notes"])
 
 
 def test_a_failing_tool_is_an_error_answer_not_a_reset_connection(config, monkeypatch):
@@ -508,6 +597,10 @@ def test_a_tool_error_is_an_error_result_not_a_crash(config, web):
     assert status == HTTPStatus.OK
     assert answer["result"]["isError"] is True
     assert "suite is required" in answer["result"]["content"][0]["text"]
+    # A caller mistake is an error, not "not answerable" -- that field is
+    # reserved for the success paths where the data itself cannot say.
+    assert "suite is required" in answer["result"]["structuredContent"]["error"]
+    assert "not_answerable" not in answer["result"]["structuredContent"]
 
 
 def test_a_test_history_question_passes_the_test(config, web):
@@ -530,6 +623,30 @@ def test_pull_request_rows_come_from_the_kpis_and_the_funnel(config, web):
     assert answer["rows"] == [{"merged": 10}, {"stage": "review"}]
 
 
+def test_every_metric_answer_names_its_window_and_its_definitions(config, web):
+    """The precision contract: a metric answer carries the window it
+    counted (never None), and the definitions of what its numbers count --
+    so "what is the flake rate" is answered by a number that says what a
+    flake is, of which population, over which days."""
+    web.add("http://exporter/api/ci-observe/prs?days=30&repo=osac",
+            {"kpis": [{"merged": 10}], "funnel": [], "about": [{}], "notes": []})
+    answer = tool_call(config, "pull_request_stats", {"repo": "osac", "days": 30})
+    assert answer["question"].startswith("Pull request numbers of osac, last 30 days")
+    assert answer["window"]["window_to"] > answer["window"]["window_from"]
+    assert any("Ejection events" in line for line in answer["definitions"])
+    assert any("whole stored queue history" in line for line in answer["definitions"])
+
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=vmaas&trigger=flake&repo=osac",
+            {"rows": [{"suite": "vmaas"}], "about": [{}],
+             "window": [{"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}],
+             "notes": []})
+    answer = tool_call(config, "suite_health",
+                       {"suite": "vmaas", "trigger": "flake", "repo": "osac", "days": 7})
+    assert "flake-detection campaigns" in answer["question"]
+    assert answer["window"] == {"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}
+    assert any("Pass rate" in line for line in answer["definitions"])
+
+
 def test_the_pull_request_numbers_include_the_real_document_kpis(config, web):
     """The served document, not a hand-made one: its kpis row must reach
     the answer (a dict-only check dropped it)."""
@@ -540,77 +657,13 @@ def test_the_pull_request_numbers_include_the_real_document_kpis(config, web):
     assert "lead_median_s" in answer["rows"][0]
 
 
-# -- the incidents tool ------------------------------------------------------------------
-
-
-def seeded_incident():
-    """One incident record as the exporter's incidents document serves it."""
-    return {
-        "id": "INC-2026-11-install", "title": "Install failures from defective snapshots",
-        "status": "identified", "diagnosis_confidence": "confirmed", "supersedes": "",
-        "window_from": "2026-11-05T00:00:00Z", "window_to": "",
-        "areas": ["install"], "suites": ["vmaas", "caas", "bmaas"], "repos": ["osac", "osac-test-infra"],
-        "summary": "Install failures doubled weekly from Nov 5.",
-        "contributing_factors": ["The flavor freshness check failed silently."],
-        "evidence": [{"label": "the post-mortem", "url": "https://example.com/pm"}],
-        "follow_ups": [{"text": "rebuild the snapshot", "owner": "", "due": "", "ticket": "",
-                        "state": "open", "declined_reason": ""}],
-    }
-
-
-def incidents_document(rows, unavailable=""):
-    document = {
-        "incidents": rows,
-        "about": [{"population": "recorded CI incidents whose window overlaps"}],
-        "window": [{"days": 7}],
-        "notes": [],
-    }
-    if unavailable:
-        document["unavailable"] = unavailable
-    return document
-
-
-def test_an_incidents_question_returns_rows_urls_and_the_about_row(config, web):
-    web.add("http://exporter/api/ci-observe/incidents?days=7",
-            incidents_document([seeded_incident()]))
-    answer = tool_call(config, "incidents", {"days": 7})
-    assert answer["rows"] == [seeded_incident()]
-    assert answer["rows_total"] == 1
-    assert answer["api_url"] == "http://exporter/api/ci-observe/incidents?days=7"
-    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
-                                     "?var-days=7")
-    assert answer["about"] == {"population": "recorded CI incidents whose window overlaps"}
-    assert answer["not_answerable"] == ""
-    assert answer["question"] == "Incidents overlapping the last 7 days"
-
-
-def test_an_incidents_window_may_end_in_the_past_and_is_checked(config, web):
-    end = days_ago(3)
-    web.add(f"http://exporter/api/ci-observe/incidents?days=7&end={end}T00%3A00%3A00Z",
-            incidents_document([]))
-    answer = tool_call(config, "incidents", {"days": 7, "end": end})
-    assert answer["question"] == f"Incidents overlapping the 7 days before {end}T00:00:00Z"
-    assert answer["not_answerable"] == "no recorded incident overlaps this window"
-    for bad in (0, 91):
-        with pytest.raises(mcp.ToolError, match="days"):
-            tool_call(config, "incidents", {"days": bad})
-    assert web.calls == [f"http://exporter/api/ci-observe/incidents?days=7&end={end}T00%3A00%3A00Z"]
-
-
-def test_an_incidents_file_that_cannot_be_read_is_not_answerable(config, web):
-    web.add("http://exporter/api/ci-observe/incidents?days=7",
-            incidents_document([], unavailable="the incidents file /app/incidents.yml cannot be read"))
-    answer = tool_call(config, "incidents", {"days": 7})
-    assert answer["rows"] == []
-    assert answer["not_answerable"] == "the incidents file /app/incidents.yml cannot be read"
-
-
-def test_the_incident_note_reaches_the_failure_answers(config, web):
-    """The exporter writes the one-line incident context into the health and
-    failure documents; the tools carry the documents' notes, so the answers
-    a window-overlap question lands on say what the numbers are."""
+def test_a_note_written_by_the_exporter_reaches_the_failure_answers(config, web):
+    """The exporter can write a one-line context note into any document --
+    at the time of writing, the health and failure documents say when the
+    window was checked against GitHub last; the tools carry the documents'
+    notes, so the notes answer a window question."""
     line = ("this window overlaps incident INC-2026-11-install: Install failures from defective snapshots"
-            " (identified, confirmed) — Install failures doubled weekly from Nov 5. (see the incidents tool)")
+            " (identified, confirmed) — Install failures doubled weekly from Nov 5.")
     web.add("http://exporter/api/ci-observe/failures?days=7&suite=vmaas&trigger=pr&repo=osac", {
         "causes": [{"cause": "install"}], "signatures": [{"signature": "cert-manager cannot get lease"}],
         "about": [{}], "window": [{}], "notes": [line],
@@ -627,11 +680,629 @@ def test_the_incident_note_reaches_the_failure_answers(config, web):
     assert line in health["notes"]
 
 
+# -- the fleet tools -----------------------------------------------------------------
+
+
+def test_runner_status_answers_rows_urls_and_the_about_row(config, web):
+    web.add("http://exporter/api/fleet/runners", {
+        "runners": [{"name": "osac-1-runner-02", "os": "Linux", "labels": "osac-1,osac-ci",
+                     "status": "online", "busy": True}],
+        "totals": {"online": 3, "offline": 1, "busy": 2, "idle": 2},
+        "about": [{"population": "every self-hosted GitHub runner"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "runner_status", {})
+    # The totals row first (the headline survives the cut), then the runners.
+    assert answer["rows"] == [
+        {"totals": True, "online": 3, "offline": 1, "busy": 2, "idle": 2},
+        {"name": "osac-1-runner-02", "os": "Linux", "labels": "osac-1,osac-ci",
+         "status": "online", "busy": True},
+    ]
+    assert answer["api_url"] == "http://exporter/api/fleet/runners"
+    assert answer["grafana_url"] == "https://grafana/d/osac-runner-status/ci-fleet-e28094-runner-status"
+    assert answer["about"] == {"population": "every self-hosted GitHub runner"}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 2
+
+
+def test_runner_status_caps_a_large_fleet_and_keeps_the_headline(config, web):
+    web.add("http://exporter/api/fleet/runners", {
+        "runners": [{"name": f"osac-{i}-runner-01", "os": "Linux", "labels": "osac-ci",
+                     "status": "online", "busy": False} for i in range(172)],
+        "totals": {"online": 172, "offline": 0, "busy": 0, "idle": 172},
+        "about": [{}], "notes": [],
+    })
+    answer = tool_call(config, "runner_status", {})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0] == {"totals": True, "online": 172, "offline": 0, "busy": 0, "idle": 172}
+    assert answer["rows_total"] == 173
+    assert any("showing 20 of 173 runner rows" in note for note in answer["notes"])
+
+
+def test_runner_health_answers_host_rows_and_urls(config, web):
+    web.add("http://exporter/api/fleet/hosts", {
+        "hosts": [{"host": "osac-5", "role": "agent", "up": True, "cpu_busy_pct": 91.2,
+                   "mem_used_pct": 88.0, "load1": 14.42, "uptime_s": 3600,
+                   "disks": [{"mountpoint": "/", "used_pct": 95.5, "free_gb": 4.1}],
+                   "services": {"actions.runner.osac-project.osac-5-runner-01.service": False}}],
+        "about": [{"population": "every machine"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "runner_health", {})
+    assert answer["rows"] == [{"host": "osac-5", "role": "agent", "up": True, "cpu_busy_pct": 91.2,
+                              "mem_used_pct": 88.0, "load1": 14.42, "uptime_s": 3600,
+                              "disks": [{"mountpoint": "/", "used_pct": 95.5, "free_gb": 4.1}],
+                              "services": {"actions.runner.osac-project.osac-5-runner-01.service": False}}]
+    assert answer["api_url"] == "http://exporter/api/fleet/hosts"
+    assert answer["grafana_url"] == "https://grafana/d/osac-runner-health/ci-fleet-e28094-runner-health"
+    assert answer["about"] == {"population": "every machine"}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 1
+
+
+def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
+    web.add("http://exporter/api/fleet/queue", {
+        "queued_org": 2, "in_progress_org": 5, "zombie_org": 18,
+        "queued_by_repo": {"osac": 2, "osac-test-infra": 0},
+        "in_progress_by_repo": {"osac": 4, "osac-test-infra": 1},
+        "zombie_by_repo": {"osac": 18, "osac-test-infra": 0},
+        "rate_limit": {"actions_api_remaining": 14714, "runner_api_remaining": 14794},
+        "runners": {"online": 3, "busy": 2},
+        "about": [{"population": "the workflow queue"}],
+        "notes": [],
+    })
+    answer = tool_call(config, "ci_queue", {})
+    assert answer["rows"] == [
+        {"queued_org": 2, "zombie_org": 18, "in_progress_org": 5, "actions_api_remaining": 14714,
+         "runner_api_remaining": 14794, "runners_online": 3, "runners_busy": 2},
+        {"repo": "osac", "queued": 2, "zombie": 18, "in_progress": 4},
+        {"repo": "osac-test-infra", "queued": 0, "zombie": 0, "in_progress": 1},
+    ]
+    assert answer["api_url"] == "http://exporter/api/fleet/queue"
+    # The workflow-metrics dashboard: its panels show the per-repository
+    # queues and the API rate limits the document carries; the org-wide
+    # queue depth one click away on Workflow Jobs.
+    assert answer["grafana_url"] == "https://grafana/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics"
+    assert answer["about"] == {"population": "the workflow queue"}
+    assert answer["not_answerable"] == ""
+    # Zombies are the one place this answer honestly disagrees with GitHub's
+    # own status=queued total; the note says so before an investigator reads
+    # the 2-vs-20 gap as a stale metric (the 0-vs-18 read of 2026-12-12).
+    assert len(answer["notes"]) == 1
+    assert "18 zombie run(s) are excluded from 'queued'" in answer["notes"][0]
+    assert "GitHub's own status=queued total still counts them" in answer["notes"][0]
+
+
+def test_a_prometheus_the_exporter_cannot_read_is_not_answerable(config, web):
+    """The exporter answers 200 with empty rows and the reason in its notes;
+    the fleet tools turn that into the answer's reason, never into an empty
+    success. The queue document's nulls must not read as an empty -- and
+    healthy -- queue."""
+    for path, document in (
+        ("/api/fleet/runners", {"runners": [], "totals": None,
+                                "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                          "the request failed: connection refused"],
+                                "about": [{}]}),
+        ("/api/fleet/hosts", {"hosts": [],
+                              "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                        "the request failed: connection refused"],
+                              "about": [{}]}),
+        ("/api/fleet/queue", {"queued_org": None, "in_progress_org": None, "zombie_org": None,
+                              "queued_by_repo": {}, "in_progress_by_repo": {}, "zombie_by_repo": {},
+                              "rate_limit": {"actions_api_remaining": None,
+                                             "runner_api_remaining": None},
+                              "runners": {"online": None, "busy": None},
+                              "notes": ["Prometheus could not be read at http://127.0.0.1:9091: "
+                                        "the request failed: connection refused"],
+                              "about": [{}]}),
+    ):
+        web.add(f"http://exporter{path}", document)
+    runners = tool_call(config, "runner_status", {})
+    assert runners["rows"] == []
+    assert "Prometheus could not be read at http://127.0.0.1:9091" in runners["not_answerable"]
+    hosts = tool_call(config, "runner_health", {})
+    assert hosts["rows"] == []
+    assert "Prometheus could not be read" in hosts["not_answerable"]
+    queue = tool_call(config, "ci_queue", {})
+    assert queue["rows"] == []
+    assert "Prometheus could not be read" in queue["not_answerable"]
+
+
+def test_a_fleet_endpoint_503_is_not_answerable(config, web):
+    web.add("http://exporter/api/fleet/hosts", {"message": "down"}, status=503)
+    answer = tool_call(config, "runner_health", {})
+    assert answer["rows"] == []
+    assert "HTTP 503" in answer["not_answerable"]
+
+
+# -- the alert record -------------------------------------------------------------------
+
+
+def alerts_document(episodes=(), counts=None, notes=()):
+    return {
+        "episodes": [
+            {"alertname": episode, "labels": {"alertname": episode, "instance": "osac-1", "severity": "critical"},
+             "state": "firing", "active_since": f"2026-12-11T1{i}:07:33Z",
+             "seen_until": f"2026-12-11T1{i}:27:33Z", "window": f"fired 2026-12-11T1{i}:07:33Z"}
+            for i, episode in enumerate(episodes)
+        ],
+        "counts": counts if counts is not None else {name: 1 for name in episodes},
+        "window": [{"days": 7, "end": "", "window_from": "2026-12-05T00:00:00Z",
+                    "window_to": "2026-12-12T00:00:00Z"}],
+        "about": [{"population": "every alert episode", "missing": "Nothing is missing in this window."}],
+        "notes": list(notes),
+    }
+
+
+def test_alerts_history_answers_the_counts_row_first_then_the_episodes(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(("DiskAlmostFull", "DiskAlmostFull", "HighQueueDepth"),
+                            counts={"DiskAlmostFull": 2, "HighQueueDepth": 1}))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    # The headline first, like the runner totals row: the per-alertname
+    # episode counts survive the cut when the window holds more episodes
+    # than a page.
+    assert answer["rows"][0] == {"totals": True, "episodes": 3, "DiskAlmostFull": 2, "HighQueueDepth": 1}
+    assert [row["alertname"] for row in answer["rows"][1:]] == \
+        ["DiskAlmostFull", "DiskAlmostFull", "HighQueueDepth"]
+    assert answer["api_url"] == "http://exporter/api/ci-observe/alerts-history?days=7"
+    # The CI Fleet Health Overview lists the same episodes over the same
+    # window (its Alert episodes table reads this document).
+    assert answer["grafana_url"] == ("https://grafana/d/osac-ci-health/ci-fleet-e28094-health-overview"
+                                     "?from=now-7d&to=now")
+    assert answer["about"] == {"population": "every alert episode", "missing": "Nothing is missing in this window."}
+    assert answer["window"]["window_to"] == "2026-12-12T00:00:00Z"
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 4
+
+
+def test_alerts_history_caps_the_window_and_keeps_the_counts(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=90",
+            alerts_document(tuple(f"Alert{i}" for i in range(25))))
+    answer = tool_call(config, "alerts_history", {"days": 90})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0]["totals"] is True and answer["rows"][0]["episodes"] == 25
+    assert answer["rows_total"] == 26
+    assert any("showing 20 of 26" in note for note in answer["notes"])
+
+
+def test_a_recorder_that_never_ran_is_not_answerable(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(notes=["no alert recorder pass is recorded in trends.db: the recorder"
+                                   " (ci_observe_alerts.py, the ci-observe-alerts timer) has never"
+                                   " completed a poll Prometheus answered",
+                                   "trends.db has no alerts_history table: the alert recorder has"
+                                   " never written an episode, so this window cannot be answered"]))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert "has never completed a poll Prometheus answered" in answer["not_answerable"]
+    assert "has no alerts_history table" in answer["not_answerable"]
+
+
+def test_a_quiet_window_says_what_it_means(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7",
+            alerts_document(notes=["no alert episode overlaps this window; the record holds episodes"
+                                   " from 2026-11-01T00:00:00Z on (the alert recorder polled"
+                                   " successfully at 2026-12-12T11:59:00Z)"]))
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == ("no alert episode overlaps this window; the record holds episodes"
+                                        " from 2026-11-01T00:00:00Z on (the alert recorder polled"
+                                        " successfully at 2026-12-12T11:59:00Z)")
+
+
+def test_alerts_history_refuses_windows_the_record_cannot_answer(config, web):
+    with pytest.raises(mcp.ToolError, match="days is required"):
+        tool_call(config, "alerts_history", {})
+    with pytest.raises(mcp.ToolError, match="days must be between 1 and 90; got 91"):
+        tool_call(config, "alerts_history", {"days": 91})
+    # 7 days ending 85 days ago reach back 92: past the record's 90 days.
+    with pytest.raises(mcp.ToolError, match="starts before the 90 days the alert episode record keeps"):
+        tool_call(config, "alerts_history", {"days": 7, "end": days_ago(85)})
+    assert web.calls == []
+
+
+def test_an_alert_window_ending_in_the_past_reaches_the_api(config, web):
+    end = days_ago(3)
+    web.add(f"http://exporter/api/ci-observe/alerts-history?days=7&end={end}T00%3A00%3A00Z",
+            alerts_document(("DiskAlmostFull",)))
+    answer = tool_call(config, "alerts_history", {"days": 7, "end": end})
+    assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
+    assert f"the 7 days before {end}T00:00:00Z" in answer["question"]
+    assert answer["not_answerable"] == ""
+    moment = datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    assert answer["grafana_url"].endswith(f"?from={int((moment - timedelta(days=7)).timestamp() * 1000)}"
+                                          f"&to={int(moment.timestamp() * 1000)}")
+
+
+def test_an_alerts_document_that_is_not_json_is_not_answerable(config, web):
+    web.add("http://exporter/api/ci-observe/alerts-history?days=7", {"message": "down"}, status=503)
+    answer = tool_call(config, "alerts_history", {"days": 7})
+    assert answer["rows"] == []
+    assert "HTTP 503" in answer["not_answerable"]
+
+
+# -- the failure hosts -------------------------------------------------------------------
+
+
+def hosts_document(hosts=(), totals=None, notes=()):
+    return {
+        "totals": totals if totals is not None else {"hosts": len(hosts), "runs": 6, "failed": 4,
+                                                     "cancelled": 0},
+        "hosts": [
+            {"host": host, "failed": failed, "runs": runs, "pass_rate": pass_rate,
+             "share_of_failures": share, "test": 1 if failed else 0, "build": 0, "install": 0,
+             "cluster": 0, "prepare": 0, "collect": 0, "timeout": 0, "runner": 0, "blocked": 0,
+             "other": 0, "unknown": 0, "area_tests": 1 if failed else 0, "area_build": 0,
+             "area_install": 0, "area_infra": 0, "area_blocked": 0}
+            for host, failed, runs, pass_rate, share in hosts
+        ],
+        "window": [{"days": 7, "suite": "vmaas", "trigger": "all", "repo": "osac"}],
+        "about": [{"population": "suite runs grouped by host", "missing": "Nothing is missing in this window."}],
+        "notes": list(notes),
+    }
+
+
+def test_failure_hosts_answers_the_totals_row_then_the_hosts(config, web):
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document((("osac-13", 3, 3, 0.0, 0.75), ("osac-1", 1, 2, 0.5, 0.25),
+                            ("osac-2", 0, 1, 1.0, 0.0))))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    # The window's headline first, then the hosts by failing weight: the
+    # cut keeps the headline when the fleet outgrows a page.
+    assert answer["rows"][0] == {"totals": True, "hosts": 3, "runs": 6, "failed": 4, "cancelled": 0}
+    assert [row["host"] for row in answer["rows"][1:]] == ["osac-13", "osac-1", "osac-2"]
+    assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
+                                 "?days=7&suite=vmaas&trigger=pr&repo=osac")
+    # Why runs fail shows the same rows over the same window (its Failures
+    # by host table reads this document).
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                                     "?var-days=7&var-suite=vmaas&var-trigger=pr&var-repo=osac")
+    assert answer["about"] == {"population": "suite runs grouped by host",
+                               "missing": "Nothing is missing in this window."}
+    assert answer["not_answerable"] == ""
+    assert answer["rows_total"] == 4
+
+
+def test_a_bigger_fleet_than_a_page_keeps_the_headline(config, web):
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=30&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document(tuple((f"osac-{i}", 2, 4, 0.5, 0.01) for i in range(25)),
+                           totals={"hosts": 25, "runs": 100, "failed": 50, "cancelled": 0}))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 30})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows"][0] == {"totals": True, "hosts": 25, "runs": 100, "failed": 50, "cancelled": 0}
+    assert answer["rows_total"] == 26
+    assert any("showing 20 of 26 failure_hosts rows" in note for note in answer["notes"])
+
+
+def test_a_window_without_matching_runs_is_not_answerable(config, web):
+    """No host rows means no run matched the population: the totals are
+    zeros over nothing, and the tool must refuse the question instead of
+    answering an all-zero headline."""
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac",
+            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0}))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == ("the failure_hosts document holds no failure_hosts rows"
+                                        " in this window")
+
+
+def test_the_failure_hosts_notes_reach_the_answer(config, web):
+    document = hosts_document((("osac-13", 2, 2, 0.0, 1.0),))
+    document["notes"] = ["1 of 3 finished runs have no runner recorded;"
+                         " they are grouped under the empty host"]
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac", document)
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7})
+    assert answer["not_answerable"] == ""
+    assert answer["notes"] == document["notes"]
+
+
+# -- the root-cause fingerprints ------------------------------------------------------
+#
+# The failures document serves the registry of root-cause ids and the
+# rc_rows lookup that resolves a run -- or a commit's failed latest-attempt
+# runs -- to the id each holds or the reason it holds none. The mocked
+# documents carry the shapes ci_observe_insights serves.
+
+
+ALPHA_ID = "rc-2.2-0123456789abcdef"      # December's build failure: a Go module
+BETA_ID = "rc-2.2-fedcba9876543210"       # December's other one: no cluster nodes
+GAMMA_ID = "rc-2.2-00000000000000aa"      # an uncurated install error
+OLD_ID = "rc-1.2-815b0c0ffee00000"         # a scheme-1 id quoted before the change
+STORM_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+ALL = {"suite": "all", "trigger": "all", "repo": "all"}
+MODULE_LINE = ("internal/kafka/kafka_tool.go:26:2: no required module provides package"
+               " github.com/magiconair/properties; to add it:")
+
+
+def registry_row(rc_id, classes, line, count, source_url):
+    """One registry row in the failures document's shape."""
+    return {
+        "rc_id": rc_id, "tier": 2, "scheme": 2, "auto": classes[0].startswith("auto."),
+        "phase": "build", "step": "build and load component images", "classes": classes,
+        "evidence_lines": [line], "evidence": line,
+        "facts": {"fast_fail": {"true": count, "false": 0, "unknown": 0}},
+        "count": count, "current_count": count,
+        "first_seen": "2026-12-09T16:42:11Z", "last_seen": "2026-12-10T15:12:29Z", "still_active": False,
+        "hosts": {"osac-10": count}, "host_bound": {"pass_elsewhere": True},
+        "host_bound_summary": "6/15 hosts; its commit passed on another host",
+        "bundle_context": [], "bundle_context_summary": "",
+        "example_runs": {"failed": [48575184275], "passed_same_sha": []}, "run": 48575184275,
+        "details_url": "https://grafana/d/ci-observe-runs/x?var-run=48575184275",
+        "source_url": source_url, "affected_prs": [2502], "suites": {"vmaas": count},
+    }
+
+
+def alpha_row():
+    return registry_row(ALPHA_ID, ["go.no-required-module[github.com/magiconair/properties]"], MODULE_LINE, 158,
+                        "https://github.com/osac-project/osac/actions/runs/48575184275/job/1#step:7:1")
+
+
+def beta_row():
+    return registry_row(BETA_ID, ["cluster.nodes.none-loading"],
+                        "No cluster nodes found for loading component images", 61,
+                        "https://github.com/osac-project/osac/actions/runs/48580000001/job/2#step:9:1")
+
+
+def registry_document(rows=(), rc_rows=None, notes=(), rc_lookup=None):
+    document = {
+        "root_causes": list(rows),
+        "about": [{"population": "failed runs of the window and their root-cause ids",
+                   "missing": "Nothing is missing in this window."}],
+        "window": [{"days": 7, "suite": "all", "trigger": "all", "repo": "all"}],
+        "notes": list(notes),
+    }
+    if rc_rows is not None:
+        document["rc_rows"] = rc_rows
+    if rc_lookup is not None:
+        document["rc_lookup"] = [rc_lookup]
+    return document
+
+
+def side(lookup, run, rc_id=None, status="fingerprinted", reason="", suite="vmaas"):
+    """One rc_rows row: a resolved failed run with its id, or the status
+    and reason it holds none."""
+    return {"lookup": lookup, "run": run, "suite": suite, "rc_id": rc_id, "status": status, "reason": reason}
+
+
+def failures_url(days=7, extra=""):
+    return f"http://exporter/api/ci-observe/failures?days={days}&suite=all&trigger=all&repo=all{extra}"
+
+
+def same_root_cause_url(x, y):
+    return failures_url(90, f"&rc_x={x}&rc_y={y}")
+
+
+def test_failure_hosts_narrows_to_one_root_cause(config, web):
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
+            f"&rc_id={ALPHA_ID}", hosts_document((("osac-13", 3, 3, 0.0, 1.0),)))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": ALPHA_ID})
+    assert answer["not_answerable"] == ""
+    assert [row["host"] for row in answer["rows"][1:]] == ["osac-13"]
+    assert answer["api_url"] == ("http://exporter/api/ci-observe/failure_hosts"
+                                 f"?days=7&suite=vmaas&trigger=pr&repo=osac&rc_id={ALPHA_ID}")
+
+
+def test_failure_hosts_names_an_id_no_failed_run_holds(config, web):
+    note = f"root cause '{BETA_ID}' is held by no failed run in this window"
+    web.add("http://exporter/api/ci-observe/failure_hosts?days=7&suite=vmaas&trigger=pr&repo=osac"
+            f"&rc_id={BETA_ID}",
+            hosts_document((), totals={"hosts": 0, "runs": 0, "failed": 0, "cancelled": 0}, notes=[note]))
+    answer = tool_call(config, "failure_hosts",
+                       {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == note
+
+
+def test_a_malformed_rc_id_is_refused_before_any_call(config, web):
+    for bad in ("rc-99", "rc-2.2-0123456789ABCDEF", "rc-2.2-0123456789abcde", 12, True):
+        with pytest.raises(mcp.ToolError, match="rc_id must look like"):
+            tool_call(config, "failure_hosts",
+                      {"suite": "vmaas", "trigger": "pr", "repo": "osac", "days": 7, "rc_id": bad})
+        with pytest.raises(mcp.ToolError, match="rc_id must look like"):
+            tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": bad})
+    assert web.calls == []
+
+
+def test_the_root_causes_registry_passes_through_rows_urls_and_the_about_row(config, web):
+    coverage = ("root-cause fingerprints cover 219 of 230 failed runs in the window: 11 not read yet"
+                " (the hourly logs pass reads 30 failed runs' job logs a pass)")
+    web.add(failures_url(), registry_document([alpha_row(), beta_row()], notes=[coverage]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
+    assert answer["rows"] == [alpha_row(), beta_row()]
+    assert answer["rows"][0]["evidence_lines"] == [MODULE_LINE]
+    assert answer["rows"][0]["source_url"].endswith("#step:7:1")
+    assert answer["rows_total"] == 2 and answer["not_answerable"] == ""
+    assert answer["api_url"] == failures_url()
+    assert answer["grafana_url"] == ("https://grafana/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
+                                     "?var-days=7&var-suite=all&var-trigger=all&var-repo=all")
+    assert coverage in answer["notes"]
+    assert answer["question"] == ("Root causes of every suite's runs started by any trigger in both"
+                                  " repositories, last 7 days")
+
+
+def test_root_causes_requires_the_population_like_every_insight_tool(config, web):
+    for bad in ({"days": 7}, {"suite": "all", "trigger": "all", "days": 7},
+                {**ALL, "days": 0}, {**ALL, "days": 91}, {**ALL, "suite": "nosuch", "days": 7},
+                {**ALL, "days": 30, "end": days_ago(80)}):
+        with pytest.raises(mcp.ToolError):
+            tool_call(config, "root_causes", bad)
+    assert web.calls == []
+    web.add("http://exporter/api/ci-observe/failures?days=30&suite=vmaas&trigger=pr&repo=osac",
+            registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes", {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
+    assert answer["question"] == ("Root causes of the vmaas suite's runs started by pull requests"
+                                   " (presubmit) in osac, last 30 days")
+
+
+def test_root_causes_picks_one_id_and_cites_the_request_that_did(config, web):
+    web.add(failures_url(extra=f"&rc_id={BETA_ID}"),
+            registry_document([alpha_row(), beta_row()], rc_lookup={"rc_id": BETA_ID, "current": True,
+                                                                    "replaced_by": []}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == [beta_row()]
+    assert answer["api_url"] == failures_url(extra=f"&rc_id={BETA_ID}")
+
+
+def test_an_earlier_scheme_s_id_answers_with_the_ids_its_runs_carry_now(config, web):
+    web.add(failures_url(extra=f"&rc_id={OLD_ID}"),
+            registry_document([alpha_row(), beta_row()],
+                              rc_lookup={"rc_id": OLD_ID, "current": False, "replaced_by": [ALPHA_ID]}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": OLD_ID})
+    assert answer["rows"] == [alpha_row()]
+    assert f"{OLD_ID} is an earlier scheme's id; the runs it named carry {ALPHA_ID} now" in answer["notes"]
+
+
+def test_an_rc_id_no_failed_run_holds_is_named_not_empty(config, web):
+    web.add(failures_url(extra=f"&rc_id={BETA_ID}"),
+            registry_document([alpha_row()], rc_lookup={"rc_id": BETA_ID, "current": True, "replaced_by": []}))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "rc_id": BETA_ID})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == f"no failed run of this window holds {BETA_ID}"
+
+
+def test_root_causes_caps_the_registry_at_twenty_rows(config, web):
+    rows = [dict(alpha_row(), rc_id=f"rc-2.2-{i:016x}") for i in range(25)]
+    web.add(failures_url(), registry_document(rows))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
+    assert len(answer["rows"]) == mcp.MAX_ROWS == 20
+    assert answer["rows_total"] == 25
+    assert any("showing 20 of 25 root_causes rows" in note for note in answer["notes"])
+
+
+def test_a_window_whose_failed_runs_hold_no_id_is_not_answerable_and_says_why(config, web):
+    reason = ("root-cause fingerprints cover 0 of 4 failed runs in the window: 4 not read yet (the hourly"
+              " logs pass reads 30 failed runs' job logs a pass)")
+    web.add(failures_url(), registry_document([], notes=[reason]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7})
+    assert answer["rows"] == []
+    assert answer["not_answerable"] == "no failed run of this window holds a root-cause id; the notes say why"
+    assert reason in answer["notes"]
+
+
+def test_an_end_reaches_the_root_causes_window_and_its_page(config, web):
+    end = days_ago(3)
+    web.add(failures_url(extra=f"&end={end}T00%3A00%3A00Z"), registry_document([alpha_row()]))
+    answer = tool_call(config, "root_causes", {**ALL, "days": 7, "end": end})
+    assert answer["api_url"].endswith(f"end={end}T00%3A00%3A00Z")
+    assert answer["grafana_url"].endswith(f"&var-end={end}T00%3A00%3A00Z")
+    assert f"last 7 days ending {end}T00:00:00Z" in answer["question"]
+
+
+def test_two_runs_holding_one_id_are_the_same_failure(config, web):
+    rc_rows = [side("x", 48575184275, ALPHA_ID), side("y", 48573881162, ALPHA_ID, suite="caas")]
+    web.add(same_root_cause_url("48575184275", "48573881162"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48573881162})
+    assert answer["verdict"] == "same"
+    assert answer["not_answerable"] == ""
+    # The shared id's registry row is the answer's row: what the two runs
+    # failed on, with the line it was read from.
+    assert answer["rows"] == [alpha_row()]
+    assert answer["sides"] == {
+        "x": [{"run": 48575184275, "suite": "vmaas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
+        "y": [{"run": 48573881162, "suite": "caas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
+    }
+    assert answer["question"] == ("Whether run 48575184275 and run 48573881162 failed for the same root"
+                                   " cause, over the window of the 90 days ending now")
+    assert answer["api_url"] == same_root_cause_url("48575184275", "48573881162")
+    assert answer["grafana_url"].endswith("?var-days=90&var-suite=all&var-trigger=all&var-repo=all")
+
+
+def test_two_different_failures_say_so_and_show_both_rows(config, web):
+    rc_rows = [side("x", 48575184275, ALPHA_ID), side("y", 48580000001, BETA_ID)]
+    web.add(same_root_cause_url("48575184275", "48580000001"),
+            registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 48575184275, "y": 48580000001})
+    assert answer["verdict"] == "different"
+    assert answer["rows"] == [alpha_row(), beta_row()]
+
+
+def test_a_commit_whose_runs_failed_two_ways_is_partly_the_other_side(config, web):
+    rc_rows = [side("x", 101, ALPHA_ID), side("x", 102, BETA_ID, suite="caas"), side("y", 103, ALPHA_ID)]
+    web.add(same_root_cause_url(STORM_SHA, "103"), registry_document([alpha_row(), beta_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA.upper(), "y": 103})
+    assert answer["verdict"] == "partly"
+    assert f"shared: {ALPHA_ID}; only x: {BETA_ID}" in answer["notes"]
+    assert answer["question"] == (f"Whether commit {STORM_SHA[:8]}... and run 103 failed for the same"
+                                  " root cause, over the window of the 90 days ending now")
+
+
+def test_one_run_without_an_id_makes_the_verdict_unknown_with_its_reason(config, web):
+    """Scheme 1 answered from the tier-1 shape when a side lacked a tier-2
+    id, and called two different failures the same. A missing id is now
+    the verdict: unknown, the run and why."""
+    reason = "its failing step reported no error beyond GitHub's own exit message"
+    rc_rows = [side("x", 701, ALPHA_ID), side("y", 705, status="no_error_text", reason=reason)]
+    web.add(same_root_cause_url("701", "705"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": 701, "y": 705})
+    assert answer["verdict"] == "unknown"
+    assert answer["not_answerable"] == ""
+    assert f"y: run 705 (vmaas) holds no root-cause id: {reason}" in answer["notes"]
+    assert answer["rows"] == [alpha_row()], "the side that holds an id still shows what it is"
+
+
+def test_a_commit_with_one_unread_run_waits_for_it(config, web):
+    rc_rows = [side("x", 101, ALPHA_ID), side("x", 102, status="not_read",
+                                              reason="the hourly logs pass has not read its job log yet"),
+               side("y", 103, ALPHA_ID)]
+    web.add(same_root_cause_url(STORM_SHA, "103"), registry_document([alpha_row()], rc_rows=rc_rows))
+    answer = tool_call(config, "same_root_cause", {"x": STORM_SHA, "y": 103})
+    assert answer["verdict"] == "unknown"
+    assert any(note.startswith("x: run 102 (vmaas) holds no root-cause id") for note in answer["notes"])
+    assert f"the runs that hold an id share {ALPHA_ID}; the verdict waits for the others" in answer["notes"]
+
+
+def test_a_side_that_is_no_failed_run_is_unknown(config, web):
+    web.add(same_root_cause_url("701", "799"),
+            registry_document([alpha_row()], rc_rows=[side("x", 701, ALPHA_ID)]))
+    answer = tool_call(config, "same_root_cause", {"x": 701, "y": 799})
+    assert answer["verdict"] == "unknown"
+    assert ("y (run 799) is not a failed latest-attempt run of the window of the 90 days ending now, so"
+            " it holds no root cause to compare") in answer["notes"]
+
+
+def test_neither_side_resolving_is_not_answerable(config, web):
+    web.add(same_root_cause_url("1", "2"), registry_document([], rc_rows=[]))
+    answer = tool_call(config, "same_root_cause", {"x": 1, "y": 2})
+    assert answer["rows"] == [] and "verdict" not in answer
+    assert answer["not_answerable"] == ("neither run 1 nor run 2 is a failed latest-attempt run of the"
+                                        " window of the 90 days ending now")
+    web.add(same_root_cause_url("3", "4"), registry_document([alpha_row()]))
+    answer = tool_call(config, "same_root_cause", {"x": 3, "y": 4})
+    assert "verdict" not in answer
+    assert "serves no root-cause lookup" in answer["not_answerable"]
+
+
+def test_a_same_root_cause_502_is_not_answerable(config, web):
+    web.add(same_root_cause_url("5", "6"), {"message": "down"}, status=502)
+    answer = tool_call(config, "same_root_cause", {"x": 5, "y": 6})
+    assert answer["rows"] == []
+    assert "HTTP 502" in answer["not_answerable"]
+    assert "verdict" not in answer
+
+
+def test_same_root_cause_refuses_sides_it_cannot_read(config, web):
+    for bad in ({"x": "run 12", "y": 13}, {"x": 12}, {"y": 13}, {"x": True, "y": 13},
+                {"x": "a1b2c3", "y": 13}, {"x": -5, "y": 13}):
+        with pytest.raises(mcp.ToolError, match="must be a workflow run number or a 40-hex"):
+            tool_call(config, "same_root_cause", bad)
+    assert web.calls == []
+
+
 # -- the HTTP server and the OAuth gate ----------------------------------------------
 
 
 @pytest.fixture
 def server(config, monkeypatch):
+    # Grafana admits every login unless a test says otherwise: the gate's
+    # own tests below replace this.
+    monkeypatch.setattr(mcp, "grafana_admission", lambda config, login: "")
     state = mcp.McpState(config)
     mcp.McpHandler.state = state
     httpd = mcp.McpServer(("127.0.0.1", 0), mcp.McpHandler)
@@ -734,6 +1405,80 @@ def test_a_service_token_admits_a_call(server, config):
                                        "Authorization": f"Bearer {config.service_token}"})
     assert answer.status == 200
     assert json.loads(payload)["result"]["serverInfo"]["name"] == "ci-observe"
+
+
+def mcp_call(server, token, payload):
+    return request(server, "POST", "/mcp", body=json.dumps(payload),
+                   headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+
+
+PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+
+def test_a_login_grafana_no_longer_admits_loses_access_within_the_recheck(server, config, monkeypatch):
+    """A 90-day token no longer outlives its Grafana user: the login is
+    checked again at most ADMISSION_RECHECK_SECONDS after the last check,
+    and a user Grafana disabled or removed is refused with Grafana's
+    reason."""
+    checks = []
+    refusal = {"dev": ""}
+
+    def admission(config, login):
+        checks.append(login)
+        return refusal[login]
+
+    monkeypatch.setattr(mcp, "grafana_admission", admission)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(mcp.time, "time", lambda: clock[0])
+    token = mcp.mint_token(config.session_secret, "dev", clock[0])
+    assert mcp_call(server, token, PING)[0].status == 200
+    refusal["dev"] = "dev is disabled in Grafana"
+    clock[0] += mcp.ADMISSION_RECHECK_SECONDS - 1
+    assert mcp_call(server, token, PING)[0].status == 200, "the check of 299 s ago still stands"
+    assert checks == ["dev"]
+    clock[0] += 2
+    answer, payload = mcp_call(server, token, PING)
+    assert answer.status == 403
+    assert json.loads(payload) == {"error": "dev is disabled in Grafana"}
+    assert checks == ["dev", "dev"]
+
+
+def test_a_login_whose_admission_cannot_be_checked_is_refused_not_served(server, config, monkeypatch):
+    def unreachable(config, login):
+        raise mcp.AuthError("Grafana could not be reached at https://grafana: timed out")
+
+    monkeypatch.setattr(mcp, "grafana_admission", unreachable)
+    token = mcp.mint_token(config.session_secret, "dev", time.time())
+    answer, payload = mcp_call(server, token, PING)
+    assert answer.status == 503
+    assert "your Grafana access could not be checked" in json.loads(payload)["error"]
+
+
+def test_the_service_token_is_not_a_grafana_login(server, config, monkeypatch):
+    """The service token stands for no Grafana user: it is not checked,
+    and rotating MCP_SERVICE_TOKEN is what revokes it."""
+    def no_call(config, login):
+        raise AssertionError("the service token was checked against Grafana")
+
+    monkeypatch.setattr(mcp, "grafana_admission", no_call)
+    assert mcp_call(server, config.service_token, PING)[0].status == 200
+
+
+def test_every_tool_call_is_logged_with_its_login_arguments_and_outcome(server, config, web, caplog):
+    """An investigation can be traced back to the answers it was built on:
+    who asked which tool with which arguments, and what came back."""
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=all&trigger=all&repo=all",
+            {"suites": [{"suite": "vmaas", "runs": 10}], "about": [{}], "window": [{}], "notes": []})
+    token = mcp.mint_token(config.session_secret, "dev", time.time())
+    arguments = {"suite": "all", "trigger": "all", "repo": "all", "days": 7}
+    with caplog.at_level("INFO", logger="ci_observe_mcp"):
+        answer, _ = mcp_call(server, token, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                             "params": {"name": "suite_health", "arguments": arguments}})
+    assert answer.status == 200
+    [line] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("tool call ")]
+    assert json.loads(line[len("tool call "):]) == {
+        "login": "dev", "tool": "suite_health", "arguments": arguments, "rows_total": 1, "verdict": "",
+        "not_answerable": "", "error": False}
 
 
 def test_a_wrong_service_token_is_refused(server):

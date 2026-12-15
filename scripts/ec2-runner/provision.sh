@@ -105,6 +105,13 @@
 #                        for this, the default 10 minutes of capacity waits
 #                        and a normal boot.
 #   QUOTA_RETRY_WAIT_SECONDS  wait between quota retries (default 60)
+#   ROOT_VOLUME_IOPS / ROOT_VOLUME_THROUGHPUT  gp3 IOPS (3000-16000) and MB/s
+#                        (125-1000); empty keeps AWS's gp3 baseline (3000 /
+#                        125). The VAST storage runs set them: every lab disk
+#                        shares this volume, and at the baseline the
+#                        appliance's clustered-DB copy outlasted VAST's own
+#                        10-minute wait (NO_NFS_EXPORT) and the SNO's etcd
+#                        timed out under the boot-disk imports.
 #   ROOT_VOLUME_SIZE_GB  root EBS volume size in GB (default 500). The CaaS/
 #                        Netris flow alone needs a one-time ~60GB OCP
 #                        snapshot download (infra/netris/README.md) plus a
@@ -182,6 +189,23 @@ ROOT_VOLUME_SIZE_GB="${ROOT_VOLUME_SIZE_GB:-500}"
 if [[ ! "$ROOT_VOLUME_SIZE_GB" =~ ^[1-9][0-9]*$ ]]; then
     echo -e "${RED}${BOLD}ERROR: ROOT_VOLUME_SIZE_GB '${ROOT_VOLUME_SIZE_GB}' is not a positive integer.${RESET}" >&2
     exit 1
+fi
+ROOT_VOLUME_IOPS="${ROOT_VOLUME_IOPS:-}"
+ROOT_VOLUME_THROUGHPUT="${ROOT_VOLUME_THROUGHPUT:-}"
+ROOT_VOLUME_PERF=""
+if [ -n "$ROOT_VOLUME_IOPS" ]; then
+    if [[ ! "$ROOT_VOLUME_IOPS" =~ ^[0-9]+$ ]] || (( ROOT_VOLUME_IOPS < 3000 || ROOT_VOLUME_IOPS > 16000 )); then
+        echo -e "${RED}${BOLD}ERROR: ROOT_VOLUME_IOPS '${ROOT_VOLUME_IOPS}' must be 3000-16000 for gp3.${RESET}" >&2
+        exit 1
+    fi
+    ROOT_VOLUME_PERF+=",\"Iops\":${ROOT_VOLUME_IOPS}"
+fi
+if [ -n "$ROOT_VOLUME_THROUGHPUT" ]; then
+    if [[ ! "$ROOT_VOLUME_THROUGHPUT" =~ ^[0-9]+$ ]] || (( ROOT_VOLUME_THROUGHPUT < 125 || ROOT_VOLUME_THROUGHPUT > 1000 )); then
+        echo -e "${RED}${BOLD}ERROR: ROOT_VOLUME_THROUGHPUT '${ROOT_VOLUME_THROUGHPUT}' must be 125-1000 MB/s for gp3.${RESET}" >&2
+        exit 1
+    fi
+    ROOT_VOLUME_PERF+=",\"Throughput\":${ROOT_VOLUME_THROUGHPUT}"
 fi
 INSTANCE_NAME="osac-ephemeral-${RUN_ID}"
 
@@ -353,7 +377,7 @@ launch_instance() {
     local i="$1" instance_type="$2" subnet="$3"
     local region="${REGIONS[$i]}" key="${REGION_KEY[$i]}"
     region_root_device "$i" || return 4
-    echo -e "${GREEN}Launching ${instance_type} in ${region}, subnet ${subnet} (root volume: ${ROOT_VOLUME_SIZE_GB}GB on ${REGION_ROOT_DEVICE[$i]})...${RESET}"
+    echo -e "${GREEN}Launching ${instance_type} in ${region}, subnet ${subnet} (root volume: ${ROOT_VOLUME_SIZE_GB}GB gp3, ${ROOT_VOLUME_IOPS:-3000} IOPS, ${ROOT_VOLUME_THROUGHPUT:-125} MB/s on ${REGION_ROOT_DEVICE[$i]})...${RESET}"
     if aws ec2 run-instances \
         --region "$region" \
         --image-id "${REGION_AMI[$i]}" \
@@ -362,7 +386,7 @@ launch_instance() {
         --security-group-ids "${REGION_SG[$i]}" \
         --user-data "file://${USER_DATA_FILE}" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${INSTANCE_NAME}},{Key=osac-ephemeral,Value=true},{Key=osac-run-id,Value=${RUN_ID}}]" \
-        --block-device-mappings "[{\"DeviceName\":\"${REGION_ROOT_DEVICE[$i]}\",\"Ebs\":{\"VolumeSize\":${ROOT_VOLUME_SIZE_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+        --block-device-mappings "[{\"DeviceName\":\"${REGION_ROOT_DEVICE[$i]}\",\"Ebs\":{\"VolumeSize\":${ROOT_VOLUME_SIZE_GB},\"VolumeType\":\"gp3\"${ROOT_VOLUME_PERF},\"DeleteOnTermination\":true}}]" \
         ${key:+--key-name "$key"} \
         --count 1 \
         --output json \

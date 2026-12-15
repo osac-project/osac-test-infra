@@ -35,6 +35,29 @@ import re
 from datetime import UTC, datetime
 from urllib.parse import quote
 
+
+# -- refusals -----------------------------------------------------------------
+
+class FilterRefused(ValueError):
+    """A filter value that names no window or population the stores can
+    answer. The API answers HTTP 400 with its message: a document for a
+    window or population the caller did not ask for would pass for the one
+    they did. Shared by every ci-observe store so one error shape answers
+    every endpoint."""
+
+
+def parse_end(value):
+    """A UTC date (2026-11-01) or a UTC second-precision time
+    (2026-11-01T12:00:00Z), or None when the value is neither. The one
+    parser for every window's end, so the pages and the API accept and
+    refuse the same values."""
+    for pattern in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(value, pattern).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
 # -- pages --------------------------------------------------------------------
 
 # Grafana paths of the ci-observe pages, /d/<uid>/<slug>. The slug is
@@ -48,17 +71,6 @@ TEST_PAGE = "/d/ci-observe-test/ci-observe-e28094-test-history"
 PR_PAGE = "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
 RUNS_PAGE = "/d/ci-observe-runs-home/ci-observe-e28094-runs"
 RUN_PAGE = "/d/ci-observe-runs/ci-observe-e28094-e2e-run"
-# The windows the pages offer, in days.
-WINDOW_DAYS = (7, 14, 30, 90)
-
-
-def window_days(days) -> int:
-    """The page window that covers `days`."""
-    try:
-        days = int(days)
-    except (TypeError, ValueError):
-        return 30
-    return next((option for option in WINDOW_DAYS if option >= days), WINDOW_DAYS[-1])
 
 # -- suites -------------------------------------------------------------------
 
@@ -149,6 +161,23 @@ IT_JOB_SUITES = {
     "it-bare-metal-fulfillment-operator": "it-bmf",
     "it-caas": "it-caas",
 }
+# The CI workflow runs its fulfillment legs sharded: tests.yml names each
+# called job after its kind plus the group number
+# ("it-fulfillment-service-group-2"), while the Tests and flake callers
+# pass no group. The shard is an execution detail of the same suite -- one
+# run+suite holds every group's bundle -- so the kind a leg job name gives
+# up has it stripped.
+IT_LEG_GROUP_RE = re.compile(r"-group-\d+$")
+
+
+def integration_leg_kind(job_name: str) -> str:
+    """The integration-test kind of a leg job's name ("it-fulfillment-service"):
+    the last " / " part, lowercased, with any Fulfillment group number
+    stripped (see IT_LEG_GROUP_RE). The unit, installer and preflight legs
+    keep their last part and simply match no suite."""
+    return IT_LEG_GROUP_RE.sub("", (job_name or "").strip().rsplit(" / ", 1)[-1].lower())
+
+
 # The stored workflow name of one integration suite's Tests runs (display
 # case; suite_key reads the lowercased form through SUITE_WORKFLOWS).
 IT_SUITE_WORKFLOWS = {
@@ -325,20 +354,27 @@ def test_for_link_value(value: str, keys) -> str:
     return next((key for key in keys if test_link_value(key) == value), "")
 
 
-def link_to_test(test_id: str | None, days=30, suite: str = "") -> str:
-    """The Test history page of one test, from any of its three names."""
+def link_to_test(test_id: str | None, days=30, suite: str = "", end: str = "") -> str:
+    """The Test history page of one test, from any of its three names, over
+    the same window: its days and, for a past window, its end (a validated
+    date or UTC time, which a data link carries as it is)."""
     key = canonical_test_key(test_id)
     if suite not in SUITES:
         suite = describe_test(key)["suite"] or "all"
-    return f"{TEST_PAGE}?var-test={test_link_value(key)}&var-days={window_days(days)}&var-suite={suite}"
+    return (f"{TEST_PAGE}?var-test={test_link_value(key)}&var-days={int(days)}&var-suite={suite}"
+            + (f"&var-end={end}" if end else ""))
 
 
-def link_to_suite(page: str, suite: str = "all", days=7, repo: str = "", trigger: str = "all") -> str:
-    """A page filtered to one suite (or all), keeping the reader's filters."""
+def link_to_suite(page: str, suite: str = "all", days=7, repo: str = "", trigger: str = "all",
+                  end: str = "") -> str:
+    """A page filtered to one suite (or all), keeping the reader's filters
+    and window: the pages' Window takes any whole number of days, so the
+    page counts the same days the link was made from."""
     suite = suite if suite in SUITES else "all"
     return (
-        f"{page}?var-suite={suite}&var-days={window_days(days)}"
+        f"{page}?var-suite={suite}&var-days={int(days)}"
         f"&var-repo={quote(repo or 'all', safe='')}&var-trigger={quote(trigger or 'all', safe='')}"
+        + (f"&var-end={end}" if end else "")
     )
 
 
@@ -523,6 +559,15 @@ MESSAGE_SIGNATURE_RES = (
 )
 
 
+# A line that reports an error: the strong patterns the gather script's own
+# summary greps for, minus its noise filter (a zero counter is not an
+# error). The artifact-log rollup reads bundles with them and the
+# root-cause fingerprint reads a failing step's job log with them, so a
+# line is an error line in both or in neither.
+ERROR_LINE_RE = re.compile(r"(?i)\b(errors?|panick?|fatal|fail(ed|ure)?|unreachable|exception|traceback)\b")
+NOT_ERROR_RE = re.compile(r"(?i)\b(fail(ed|ure)?|unreachable|errors?)\s*[=:]\s*0\b")
+
+
 def message_signature(message):
     """A failure message with its instance-specific parts replaced, so the
     same error in two runs groups together."""
@@ -664,7 +709,8 @@ ROLLUP_PASSES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rollup_passes (
     job TEXT PRIMARY KEY,
     finished_at TEXT NOT NULL,
-    summary TEXT NOT NULL DEFAULT ''
+    summary TEXT NOT NULL DEFAULT '',
+    pending INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -673,7 +719,22 @@ def record_pass(conn, job: str, now: datetime, summary: str = "", pending: int =
     """Remember that `job` ("trends", "spans", "logs") finished a pass at
     `now`, and how many runs it had to read are left for its next passes
     (`pending`: the shared GitHub budget or the pass's own bound stopped its
-    reads), which the pages say next to the pass's time."""
+    reads), which the pages say next to the pass's time.
+
+    `pending` is also a migration run here for stores older than the column
+    (fresh stores carry it from ROLLUP_PASSES_SCHEMA). Two openers can be
+    inside this function at once -- two timer fires overlap, or a deploy
+    restarts the unit next to an on-time fire, in another thread or another
+    process -- and the migration must survive that. A loose check-then-add
+    does not: both openers read the old schema, both run the ALTER TABLE,
+    and the second dies on "duplicate column name: pending", taking its
+    whole pass with it. BEGIN IMMEDIATE takes the store's write lock
+    BEFORE the schema is read, so a second opener waits for the migration
+    in flight and then finds the column already there, whatever the
+    interleaving. That also frames the contract: the connection must
+    arrive outside any transaction -- sqlite refuses a second BEGIN
+    loudly, and no caller may hold the lock this check depends on."""
+    conn.execute("BEGIN IMMEDIATE")
     with conn:
         conn.execute(ROLLUP_PASSES_SCHEMA)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(rollup_passes)")}

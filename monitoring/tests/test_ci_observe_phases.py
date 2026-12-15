@@ -214,6 +214,27 @@ def test_the_integration_suites_trigger_on_pushes_too(phases):
     assert set(phases.IT_FLAKE_SUITE_WORKFLOWS) == set(phases.IT_JOB_SUITES.values())
 
 
+def test_a_legs_kind_strips_the_fulfillment_group_number(phases):
+    """The CI workflow's fulfillment legs are sharded, the group number
+    appended to the called job's kind (osac run 49137609153 held
+    "it-fulfillment-service-group-1" and -2). The group is an execution
+    detail of the same suite, so the kind gives it up; every other name
+    keeps its last " / " part, deep or short."""
+    assert phases.integration_leg_kind(
+        "Integration test (fulfillment-service) / it-fulfillment-service-group-1"
+    ) == "it-fulfillment-service"
+    assert phases.integration_leg_kind("it-fulfillment-service-group-12") == "it-fulfillment-service"
+    assert phases.integration_leg_kind("Integration test (CaaS) / it-caas") == "it-caas"
+    assert phases.integration_leg_kind(
+        "Integration test (bare-metal-fulfillment-operator) / Metal3 / it-bare-metal-fulfillment-operator"
+    ) == "it-bare-metal-fulfillment-operator"
+    assert phases.integration_leg_kind(
+        "Integration repetition 4 / Integration test (CaaS) / it-caas") == "it-caas"
+    assert phases.integration_leg_kind("Unit tests (fulfillment-service) / fulfillment-service"
+                                       ) == "fulfillment-service"
+    assert phases.integration_leg_kind("") == ""
+
+
 def test_the_started_by_filter_leaves_the_flake_campaigns_out_of_all(phases):
     """A campaign re-runs one fixed commit a hundred-plus times: "all" is
     the suite-health population without them, and "flake" the only
@@ -341,9 +362,14 @@ def test_load_timeline_tolerates_junk(phases):
 # -- pages and colors ---------------------------------------------------------
 
 
-@pytest.mark.parametrize(("days", "window"), [(1, 7), (7, 7), (8, 14), (30, 30), (31, 90), (400, 90), ("x", 30)])
-def test_a_link_opens_the_smallest_window_that_covers_it(phases, days, window):
-    assert phases.window_days(days) == window
+def test_a_link_keeps_its_window_exactly(phases):
+    """The pages' Window takes any whole number of days and the Ends box a
+    past end: a link opens the window it was made from, never a wider one."""
+    assert "&var-days=10&" in phases.link_to_suite(phases.TIME_PAGE, "caas", 10)
+    assert phases.link_to_suite(phases.TIME_PAGE, "caas", 10, end="2026-11-01T12:00:00Z").endswith(
+        "&var-end=2026-11-01T12:00:00Z")
+    assert phases.link_to_test("test_x", 10, "bmaas", "2026-11-01").endswith(
+        "&var-days=10&var-suite=bmaas&var-end=2026-11-01")
 
 
 def test_a_test_link_opens_its_history_under_its_canonical_key(phases):
@@ -354,7 +380,7 @@ def test_a_test_link_opens_its_history_under_its_canonical_key(phases):
     assert url == (
         phases.TEST_PAGE
         + "?var-test=tests.e2e.caas.test_cluster::TestCluster::test_create[a b]"
-        + "&var-days=14&var-suite=caas"
+        + "&var-days=10&var-suite=caas"
     )
     assert phases.link_to_test("test_x", suite="bmaas").endswith("&var-suite=bmaas")
     assert phases.link_to_test("test_x").endswith("&var-suite=all"), "a test outside the suites opens all"
@@ -375,6 +401,7 @@ def test_every_url_a_data_link_carries_is_free_of_percent_escapes(phases):
     for url in (
         phases.link_to_test("tests/e2e/caas/test_cluster.py::TestCluster::test_create[a b]"),
         phases.link_to_suite(phases.TIME_PAGE, "caas", 30, "osac-test-infra", "merge_queue"),
+        phases.link_to_suite(phases.TIME_PAGE, "caas", 30, end="2026-11-01T12:00:00Z"),
     ):
         assert "%" not in url, url
 

@@ -55,6 +55,22 @@ score as a perfect failure discriminator while saying nothing about any
 run. What is filtered is counted, per run in artifact_logs and in the
 pass summary.
 
+A failed run also gets its root-cause fingerprint (rc_fingerprint.py),
+from one source: its failed suite-leg job's own GitHub log, the failing
+step's error annotations and the lines just before them. Each pass reads
+the logs of at most RC_STEPLOG_RUNS_PER_PASS failed runs that hold no
+fingerprint of the current scheme, newest first, after the bundle work and
+off the same budget, whose reserve floor stops it like it stops the bundle
+lookups. A fetch GitHub refuses leaves the run for the next pass; a log the
+read bound cut, a job listing with no failed leg job, a log with no error
+annotation or a failing step that said nothing beyond GitHub's exit
+message is recorded in rc_lane_markers with that reason, so the pages can
+say why the run holds no id, and an id is never written without its
+evidence. The bundles are not read for it: they are the cluster's view,
+context beside an id. Writing a run's id records every id an earlier
+scheme gave it in rc_aliases; --refingerprint reads the window's failed
+runs unbounded, markers or not, after a scheme change.
+
 Population: the in-scope suites (ci_observe_phases.SUITE_WORKFLOWS), every
 trigger, the latest attempt of each run. Failed runs are indexed fully;
 passing runs contribute their signatures.
@@ -73,6 +89,22 @@ State lives in trends.db:
                           the run is read again.
     artifact_log_signatures per (run, suite, signature): occurrence count,
                           of the attempt the state names
+    run_root_causes       the failed runs' root-cause fingerprints (see
+                          rc_fingerprint.py), one row per run, suite and
+                          attempt, with the evidence lines each class was
+                          read from and the failing step's log URL. Rows of
+                          scheme 1 (#962) stay as they are until this pass
+                          or the sweep writes the run's current id.
+    rc_aliases            every id a run held under an earlier scheme, and
+                          the id its current row carries (reason
+                          "rescheme"): an id quoted before a scheme change
+                          still resolves.
+    rc_lane_markers       why the lane could not sign a run's attempt (see
+                          rc_fingerprint.LANE_OUTCOMES). A pass tries a
+                          transient outcome again after
+                          RC_LANE_MARKER_RETRY_HOURS and a final one never
+                          (the same log says the same thing); the marker is
+                          deleted when the lane signs the run.
     rollup_passes          the job "logs": when a pass last ran to its end,
                           which the pages and CiObserveHourlyStoreStale read,
                           and how many runs it left for the next passes
@@ -85,19 +117,24 @@ counted on the pages. A pass that read nothing it had to read is not a pass.
 
 Usage:
     ci_observe_logs.py [--days N] [--limit N] [--force] [--dry-run]
-                        [--failures-only] [--resign]
+                        [--failures-only] [--resign] [--refingerprint]
 
 Exit status: 0 when the pass ran and every run's bundle was read; 1 when
 GitHub or Loki refused the pass (it stops: the refusal is the same for
 every following run, and the next hour retries) or when a run's bundle
 could not be read or was rejected (the pass goes on; the failure must be
-visible, never silent).
+visible, never silent). The job-log lane refusing GitHub is the same
+kind of visible failure: what the pass read and wrote stands, the exit
+says the rest was left, and the next pass retries the lane. A
+--refingerprint sweep that stopped early (the shared budget's floor)
+also exits 1, to say it did not finish the window.
 """
 
 from __future__ import annotations
 
 import argparse
 import io
+import json
 import logging
 import os
 import re
@@ -111,6 +148,7 @@ import requests
 
 import ci_observe_phases as phases
 import github_credentials
+import rc_fingerprint
 from ci_observe_run_evidence import (
     SUITE_ARTIFACTS,
     EvidenceError,
@@ -162,10 +200,32 @@ MISSING_RETRY_HOURS = 6
 # bundles and the next pass goes on (see ci_observe_run_evidence.GitHubBudget).
 GITHUB_RESERVE = int(os.getenv("CI_OBSERVE_LOGS_GITHUB_RESERVE", "1000"))
 
-# The strong error patterns the gather script's own summary greps for,
-# minus its noise filter: a zero counter is not an error.
-ERROR_LINE_RE = re.compile(r"(?i)\b(errors?|panick?|fatal|fail(ed|ure)?|unreachable|exception|traceback)\b")
-NOT_ERROR_RE = re.compile(r"(?i)\b(fail(ed|ure)?|unreachable|errors?)\s*[=:]\s*0\b")
+# The job-log lane fetches the failed job's GitHub log for at most this many
+# failed runs a pass, newest first: the backlog is worked off pass by pass,
+# and the shared budget stays shared.
+RC_STEPLOG_RUNS_PER_PASS = int(os.getenv("RC_STEPLOG_RUNS_PER_PASS", "30"))
+# A transient outcome (rc_fingerprint.LANE_OUTCOMES: no cause named yet, no
+# failed leg job listed, a log over the bound) holds the candidate back this
+# long, so the newest inconclusive runs cannot eat every pass's slots.
+RC_LANE_MARKER_RETRY_HOURS = 24
+# The lane reads at most this much of one job's step log, streamed: the
+# classes, the cache hits and the error annotations live in the steps'
+# own lines, and an unbounded read would buffer a whole log to read its
+# tail. A log cut at the bound says so, loudly.
+RC_STEPLOG_MAX_BYTES = 2 * 1024 * 1024
+# The job of the run whose log the lane reads: the run's own suite leg,
+# named by its marker -- the full-install jobs are named after their leg
+# (e2e-vmaas-full-install), and the Tests workflow's called leg jobs
+# after their kind input (ci_observe_phases.IT_JOB_SUITES is the shared
+# vocabulary). A merge-queue run holds three suites' jobs, and only the
+# failed leg's log says why this suite failed.
+SUITE_LEG_MARKERS = {
+    "vmaas": "e2e-vmaas-full-install",
+    "caas": "e2e-caas-full-install",
+    "bmaas": "e2e-bmaas-full-install",
+    **{suite: leg for leg, suite in phases.IT_JOB_SUITES.items()},
+}
+
 # Gatherer boilerplate the error patterns match but no run's health says
 # anything about. The gather script reads failed runs fully and passing runs
 # not at all, so these lines score 100 percent of failed and 0 percent of
@@ -258,7 +318,7 @@ def is_error_line(line):
     # words the error patterns grep for, and they say nothing failed.
     if stripped.startswith("===") or stripped.startswith("---") or stripped == "PLAY RECAP":
         return False
-    return bool(ERROR_LINE_RE.search(line)) and not NOT_ERROR_RE.search(line)
+    return bool(phases.ERROR_LINE_RE.search(line)) and not phases.NOT_ERROR_RE.search(line)
 
 
 def is_gatherer_line(line):
@@ -322,6 +382,10 @@ def open_state(db_path):
         " outcome TEXT NOT NULL, phase TEXT NOT NULL,"
         " lines INTEGER NOT NULL, PRIMARY KEY (run_id, suite, kind, signature))"
     )
+    # The fingerprint tables every writer and reader opens on the same
+    # store (see rc_fingerprint.ensure_tables). The DDL commits inside,
+    # and this is the pass's open: no half-written pass state exists yet.
+    rc_fingerprint.ensure_tables(conn)
     return conn
 
 
@@ -350,7 +414,7 @@ def runs_in_window(days, now, failures_only):
     try:
         rows = conn.execute(
             "SELECT run_id, repo, workflow, event, trigger, failed_step, conclusion, created_at, updated_at,"
-            f" run_attempt FROM jobs WHERE category = 'e2e' {conclusion}"
+            f" run_attempt, timeline_json FROM jobs WHERE category = 'e2e' {conclusion}"
             " AND updated_at >= ? ORDER BY updated_at DESC", (since,)).fetchall()
     finally:
         conn.close()
@@ -368,6 +432,10 @@ def runs_in_window(days, now, failures_only):
             "attempt": str(row["run_attempt"] or 1),
             "created_at": phases.parse_time(row["created_at"]) or finished,
             "finished_at": finished,
+            # The timeline the facts beside a root-cause id are read from
+            # (see rc_fingerprint.run_facts): kept as stored, including
+            # None for a row from before the column existed.
+            "timeline_json": row["timeline_json"],
         }
         key = (run["run_id"], suite)
         held = latest.get(key)
@@ -437,7 +505,8 @@ def read_bundle(archive, run, now=None):
         summary's context lines); the labels are few (see the module
         docstring), the run and the signature ride as structured metadata
     signatures -- [(signature, kind, lines)] for the presence table, the
-        same for failed and passing runs
+        same for failed and passing runs; the file each line came from
+        rides beside them
     counts -- files, error_lines, skipped_files, lines
     A file over MAX_FILE_BYTES is skipped and counted, never truncated."""
     now = now or datetime.now(timezone.utc)
@@ -491,7 +560,9 @@ def read_bundle(archive, run, now=None):
                 continue
             labels = {"source": "artifact", "repo": run["repo"], "suite": run["suite"],
                       "kind": "error" if error_line else "summary"}
-            metadata = {"run_id": run["run_id"], "attempt": run["attempt"]}
+            # The bundle file the line came from: a line on a page or in an
+            # MCP answer traces back to the file that holds it.
+            metadata = {"run_id": run["run_id"], "attempt": run["attempt"], "file": info.filename}
             if error_line:
                 metadata["signature"] = signature
             moment = parse_line_time(line, finished, earliest, latest)
@@ -584,6 +655,306 @@ def record_signatures(state, run, signatures):
     state.commit()
 
 
+# -- root-cause fingerprints -------------------------------------------------
+# (see rc_fingerprint.py: the id, the classes, the facts and the tables are
+# defined there; this pass is their only writer, hourly and as the
+# --refingerprint sweep)
+
+
+def fingerprint_cause(run):
+    """(cause, phase, step) of a failed run by the shared taxonomy, the same
+    call every page makes, so the id's phase and step are the ones the pages
+    show for the run."""
+    cause = phases.failure_cause(run.get("conclusion"), run.get("failed_step"),
+                                 phases.load_timeline(run.get("timeline_json")))
+    return cause["cause"], cause["phase"], cause["step"]
+
+
+def current_root_cause(state, run):
+    """The run's fingerprint id of the current scheme at this attempt, None
+    when it holds none."""
+    row = state.execute(
+        "SELECT rc_id FROM run_root_causes"
+        " WHERE run_id = ? AND suite = ? AND attempt = ? AND rc_tier = ? AND rc_scheme = ?",
+        (run["run_id"], run["suite"], run["attempt"], rc_fingerprint.TIER, rc_fingerprint.SCHEME)).fetchone()
+    return row["rc_id"] if row is not None else None
+
+
+def write_root_cause(state, run, classes, evidence_lines, source_url, facts, now):
+    """Write the run's current-scheme row and alias to it every id an
+    earlier scheme gave the same attempt, so an id quoted before the change
+    still resolves. Committed at once: no write transaction is held while
+    the lane's next fetch runs (trends.db has one writer, and the trends
+    pass must not wait out a stalled download). Returns the id."""
+    _, phase, step = fingerprint_cause(run)
+    description = rc_fingerprint.canonical(phase, step, classes)
+    rcid = rc_fingerprint.rc_id(description)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    earlier = [row["rc_id"] for row in state.execute(
+        "SELECT rc_id FROM run_root_causes WHERE run_id = ? AND suite = ? AND attempt = ? AND rc_scheme != ?",
+        (run["run_id"], run["suite"], run["attempt"], rc_fingerprint.SCHEME))]
+    for old in earlier:
+        state.execute("INSERT OR REPLACE INTO rc_aliases (old_id, new_id, reason, at) VALUES (?, ?, 'rescheme', ?)",
+                      (old, rcid, stamp))
+    state.execute(
+        "INSERT OR REPLACE INTO run_root_causes (run_id, suite, attempt, rc_tier, rc_scheme, rc_id, phase, step,"
+        " classes, flags, evidence, computed_at, evidence_lines, source_url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run["run_id"], run["suite"], run["attempt"], rc_fingerprint.TIER, rc_fingerprint.SCHEME, rcid, phase,
+         description["step"], json.dumps(description["classes"]), json.dumps(facts, sort_keys=True),
+         rc_fingerprint.EVIDENCE_STEPLOG, stamp, json.dumps(evidence_lines), source_url))
+    state.commit()
+    return rcid
+
+
+def failed_step_url(job):
+    """The failed job's page at its first failed step, the place a reader
+    checks the evidence lines; the job's page when GitHub listed no failed
+    step; "" when GitHub named no page."""
+    url = job.get("html_url") or ""
+    if not url:
+        return ""
+    for step in job.get("steps") or []:
+        if (step.get("conclusion") or "") in phases.FAILED_CONCLUSIONS and isinstance(step.get("number"), int):
+            return f"{url}#step:{step['number']}:1"
+    return url
+
+
+def list_failed_job(run, headers, budget=None):
+    """The run's failed job of its own suite leg, from GitHub's jobs
+    listing pinned to the run's stored attempt: the job dict, or None
+    when the run holds none. The attempt-specific listing answers the
+    attempt the exporter DB read named the candidate by; the run-level
+    endpoint serves GitHub's latest attempt, which a rerun can push past
+    the stored one after the DB read, and a newer attempt's job log
+    classified into the older attempt's row would be evidence the stored
+    attempt never produced. The leg marker picks the job (a merge-queue
+    run holds three suites' jobs, and only the failed leg's log says why
+    this suite failed) and only a job that failed holds an error worth
+    reading. GitHub refusing raises (a spent budget as
+    GitHubRateLimited), the same refusal vocabulary the bundle lookups
+    use."""
+    marker = SUITE_LEG_MARKERS[run["suite"]]
+    url = (f"{API_URL}/repos/{ORG}/{run['repo']}/actions/runs/{run['run_id']}"
+           f"/attempts/{int(run['attempt'])}/jobs?per_page=100")
+    observe = budget.observe if budget is not None else (lambda response: response)
+    try:
+        response = observe(requests.get(url, headers=headers, timeout=60))
+    except requests.exceptions.RequestException as error:
+        raise GitHubRefused(f"listing the jobs of run {run['run_id']} failed: {error}") from None
+    limited = rate_limit_refusal(response, "GitHub", "the run's job listing")
+    if limited is not None:
+        raise limited
+    if not response.ok:
+        raise GitHubRefused(f"the run's job listing answered HTTP {response.status_code}")
+    try:
+        listing = response.json()
+    except ValueError:
+        listing = None
+    jobs = listing.get("jobs") if isinstance(listing, dict) else None
+    if not isinstance(jobs, list):
+        raise GitHubRefused("the run's job listing answered something that is not a job listing")
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        if marker in (job.get("name") or "").lower() \
+                and (job.get("conclusion") or "") in phases.FAILED_CONCLUSIONS:
+            return job
+    return None
+
+
+def fetch_job_log(job, run, headers, budget=None):
+    """The job's log text and whether it was read whole:
+    (text, complete). The endpoint answers a 302 to a short-lived blob;
+    requests follows it, and it is the redirect hop that carries the rate
+    headers (the blob does not), so the hop is observed too -- a lane
+    that did not count its own reads would eat the reserve it promised
+    to leave. GitHub refusing raises (a spent budget as
+    GitHubRateLimited), and the body is read inside that guarded path: a
+    stream that dies mid-body (a ChunkedEncodingError after the headers)
+    is the same refusal as a listing that never answered -- no partial
+    text, no row. A body longer than RC_STEPLOG_MAX_BYTES is cut at the
+    bound and answered complete=False -- never a log that only looks
+    whole: a truncated log's missing half may hold the only class, and
+    the id it would sign is not the id the whole text signs. A text of
+    exactly the bound was read to its end and is complete."""
+    observe = budget.observe if budget is not None else (lambda response: response)
+    url = f"{API_URL}/repos/{ORG}/{run['repo']}/actions/jobs/{job.get('id')}/logs"
+    try:
+        response = requests.get(url, headers=headers, timeout=120, stream=True)
+    except requests.exceptions.RequestException as error:
+        raise GitHubRefused(f"reading the job log of run {run['run_id']} failed: {error}") from None
+    try:
+        for hop in getattr(response, "history", ()):
+            observe(hop)
+        observe(response)
+        limited = rate_limit_refusal(response, "GitHub", "the job log read")
+        if limited is not None:
+            raise limited
+        if not response.ok:
+            raise GitHubRefused(f"the job log read answered HTTP {response.status_code}")
+        chunks = []
+        read = 0
+        complete = True
+        try:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                chunks.append(chunk)
+                read += len(chunk)
+                if read > RC_STEPLOG_MAX_BYTES:
+                    logger.warning("  %s run %s: the job log passed the %d-byte bound and was cut",
+                                   run["repo"], run["run_id"], RC_STEPLOG_MAX_BYTES)
+                    complete = False
+                    break
+        except requests.exceptions.RequestException as error:
+            raise GitHubRefused(
+                f"reading the body of run {run['run_id']}'s job log failed: {error}") from None
+        return b"".join(chunks)[:RC_STEPLOG_MAX_BYTES].decode("utf-8", "replace"), complete
+    finally:
+        response.close()
+
+
+def lane_marker(state, run):
+    """The lane's marker row for this run at this attempt, None when the
+    lane never recorded one."""
+    return state.execute(
+        "SELECT outcome, at FROM rc_lane_markers WHERE run_id = ? AND suite = ? AND attempt = ?",
+        (run["run_id"], run["suite"], run["attempt"])).fetchone()
+
+
+def lane_marker_blocks(marker, now):
+    """Whether an hourly pass skips the marked candidate: always for a final
+    outcome (the same log says the same thing), while the retry wait runs
+    for a transient one. A marker whose `at` will not parse is past the
+    wait: a retried candidate costs a slot, a starved one costs the run."""
+    if marker["outcome"] in rc_fingerprint.FINAL_OUTCOMES:
+        return True
+    moment = phases.parse_time(marker["at"])
+    return moment is not None and now - moment < timedelta(hours=RC_LANE_MARKER_RETRY_HOURS)
+
+
+def record_lane_marker(state, run, outcome, now):
+    """Record why the lane could not sign this run's attempt (one of
+    rc_fingerprint.LANE_OUTCOMES), committed on its own."""
+    state.execute(
+        "INSERT OR REPLACE INTO rc_lane_markers (run_id, suite, attempt, outcome, at) VALUES (?,?,?,?,?)",
+        (run["run_id"], run["suite"], run["attempt"], outcome, now.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    state.commit()
+
+
+def clear_lane_marker(state, run):
+    """Drop the run's marker: the lane signed the run."""
+    state.execute("DELETE FROM rc_lane_markers WHERE run_id = ? AND suite = ? AND attempt = ?",
+                  (run["run_id"], run["suite"], run["attempt"]))
+    state.commit()
+
+
+def steplog_lane(state, runs, budget, now, bound=None, markers=True):
+    """The job-log lane, the fingerprint's one source. For the failed `runs`
+    (newest first) it lists the stored attempt's jobs, reads the failed
+    suite-leg job's log and writes the run's id from the failing step's
+    error annotations and the lines before them (rc_fingerprint), with the
+    evidence lines, the step's log URL and the run's facts. At most `bound`
+    runs are read (the pass's RC_STEPLOG_RUNS_PER_PASS; 0: all, for the
+    sweep), and the shared budget's reserve floor stops the lane the way it
+    stops the bundle lookups. A run the lane cannot sign gets a marker with
+    the reason (see lane_marker_blocks for when it is tried again; the
+    sweep, markers=False, tries every run). GitHub refusing stops the lane
+    and leaves the run for the next pass. Returns (written, stopped,
+    refused): ids written, why the lane stopped (None when it did not),
+    and whether GitHub refused it (a spent budget is neither a fault nor
+    the run's)."""
+    written = 0
+    stopped = None
+    refused = False
+    limit = RC_STEPLOG_RUNS_PER_PASS if bound is None else bound
+    taken = 0
+    for run in runs:
+        if limit and taken >= limit:
+            break
+        if budget.low():
+            stopped = budget.describe()
+            break
+        if markers:
+            marker = lane_marker(state, run)
+            if marker is not None and lane_marker_blocks(marker, now):
+                continue
+        cause, _, _ = fingerprint_cause(run)
+        if cause in ("", "unknown"):
+            # No failed step named yet (the timeline that names a timeout or
+            # a lost runner may still come): nothing to hash a phase and a
+            # step from, and no fetch spent on it.
+            record_lane_marker(state, run, "no_cause", now)
+            continue
+        taken += 1
+        try:
+            job = list_failed_job(run, github_headers(), budget)
+            if job is None:
+                logger.warning("  %s run %s (%s): no failed job named %s in the run's job listing;"
+                               " no fingerprint this pass",
+                               run["repo"], run["run_id"], run["suite"], SUITE_LEG_MARKERS[run["suite"]])
+                record_lane_marker(state, run, "no_failed_job", now)
+                continue
+            text, complete = fetch_job_log(job, run, github_headers(), budget)
+        except GitHubRateLimited as error:
+            logger.warning("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
+            stopped = str(error)
+            break
+        except GitHubRefused as error:
+            logger.error("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
+            stopped = str(error)
+            refused = True
+            break
+        if not complete:
+            # The missing half may hold the error; an id over the prefix
+            # would be an id no retry could fix.
+            record_lane_marker(state, run, "truncated_log", now)
+            continue
+        step = rc_fingerprint.failing_step(text)
+        if step is None:
+            record_lane_marker(state, run, "no_error_annotation", now)
+            continue
+        classes, evidence_lines = rc_fingerprint.classify_step(step)
+        if not classes:
+            record_lane_marker(state, run, "no_error_text", now)
+            continue
+        facts = {**rc_fingerprint.run_facts(run), **rc_fingerprint.log_facts(text.splitlines())}
+        rcid = write_root_cause(state, run, classes, evidence_lines, failed_step_url(job), facts, now)
+        clear_lane_marker(state, run)
+        written += 1
+        logger.info("  %s run %s (%s): root cause %s from the job log: %s",
+                    run["repo"], run["run_id"], run["suite"], rcid, ", ".join(classes))
+    return written, stopped, refused
+
+
+def fingerprint_catchup(state, runs, budget, now):
+    """The root-cause catch-up riding every pass, after its bundle work:
+    the job-log lane over the window's failed runs that hold no id of the
+    current scheme. Returns the pass-summary fragment ("" when the lane
+    wrote nothing and did not stop) and whether GitHub refused the lane
+    (the pass's exit status says so)."""
+    candidates = [run for run in runs
+                  if run["conclusion"] == "failure" and current_root_cause(state, run) is None]
+    written, stopped, refused = steplog_lane(state, candidates, budget, now)
+    fragment = f", {written} root-cause fingerprint(s) written from job logs" if written else ""
+    if stopped is not None:
+        fragment += f", the job-log lane stopped: {stopped}"
+    return fragment, refused
+
+
+def refingerprint(state, runs, budget, now):
+    """--refingerprint: read the job log of every failed latest-attempt run
+    in `runs` that holds no id of the current scheme, unbounded and markers
+    or not -- after a scheme change, or to retry what the hourly lane gave
+    up on. Returns (written, stopped, refused, left): ids written, why the
+    sweep stopped before the window's end (None when it did not), whether
+    GitHub refused it, and how many of the window's failed runs still hold
+    no current id (their markers say why)."""
+    failed = [run for run in runs if run["conclusion"] == "failure"]
+    candidates = [run for run in failed if current_root_cause(state, run) is None]
+    written, stopped, refused = steplog_lane(state, candidates, budget, now, bound=0, markers=False)
+    left = sum(1 for run in failed if current_root_cause(state, run) is None)
+    return written, stopped, refused, left
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Index the artifact logs of ci-observe's suite runs.")
     parser.add_argument("--days", type=int, default=1, help="read runs updated in the last N days")
@@ -602,6 +973,16 @@ def main(argv=None):
                              " normalization changes, or for runs rejected before 2026-11-22, whose"
                              " signatures were not recorded; a plain re-index would duplicate"
                              " every line in Loki.")
+    parser.add_argument("--refingerprint", action="store_true",
+                        help="recompute both fingerprint tiers of every failed latest-attempt run"
+                             " in the window under the current scheme, reading and pushing no"
+                             " bundles: run by hand after a scheme bump. An id that changed is"
+                             " recorded in rc_aliases; the sweep replaces each in-window row in"
+                             " place, and the alias is what carries the old id; it reads"
+                             " job logs for the runs no bundle answered and stops at the shared"
+                             " budget's reserve floor, exiting 1 when it did not finish;"
+                             " its summary names any signed rows it still left on an earlier"
+                             " scheme -- the migration is unfinished, rerun it later")
     args = parser.parse_args(argv)
 
     if not github_credentials.token(TOKEN):
@@ -609,15 +990,36 @@ def main(argv=None):
         return 1
     now = datetime.now(timezone.utc)
     session = requests.Session()
+    budget = GitHubBudget(GITHUB_RESERVE)
 
     state = open_state(TRENDS_DB)
+    if args.refingerprint:
+        if args.dry_run:
+            # Refusing, not quietly honoring: a sweep that wrote rows would
+            # contradict what --dry-run promises, and one that computed and
+            # wrote nothing would be a pretend answer.
+            logger.error("--refingerprint recomputes and writes rows; --dry-run records nothing."
+                         " Run them one at a time")
+            return 1
+        runs = runs_in_window(args.days, now, True)
+        logger.info("refingerprinting the root causes of %d failed latest-attempt run(s) of the"
+                    " last %d day(s) under scheme %d", len(runs), args.days, rc_fingerprint.SCHEME)
+        written, stopped, refused, left = refingerprint(state, runs, budget, now)
+        summary = f"{written} fingerprint(s) written"
+        if left:
+            summary += (f"; {left} failed run(s) of the window hold no scheme-{rc_fingerprint.SCHEME}"
+                        " fingerprint (rc_lane_markers says why)")
+        if stopped is not None:
+            summary += f"; the sweep stopped before the window's end: {stopped}"
+        logger.info("%s", summary)
+        state.close()
+        return 1 if stopped is not None else 0
     runs = runs_in_window(args.days, now, args.failures_only)
     logger.info("%d in-scope suite run(s) in the last %d day(s)", len(runs), args.days)
 
     indexed = skipped = failed = missing = unavailable = 0
     looked_up = 0
     filtered_gatherer_lines = 0
-    budget = GitHubBudget(GITHUB_RESERVE)
     stopped = ""
     left = 0
     for position, run in enumerate(runs):
@@ -726,8 +1128,14 @@ def main(argv=None):
         summary += f", {filtered_gatherer_lines} gatherer boilerplate line(s) filtered (not errors)"
     if left:
         summary += f", {left} left for the next passes ({stopped})"
+    lane_refused = False
     if not args.dry_run:
         flush_loki(session)
+        # The root-cause catch-up riding this pass (see fingerprint_catchup):
+        # after the bundle work, off the same shared budget. A dry run
+        # records nothing, so there is nothing for it to do.
+        fingerprints, lane_refused = fingerprint_catchup(state, runs, budget, now)
+        summary += fingerprints
         if left and not looked_up:
             # It read none of what it had to read: not a pass. The pages and
             # CiObserveHourlyStoreStale say the signatures are stale.
@@ -737,7 +1145,7 @@ def main(argv=None):
         phases.record_pass(state, "logs", now, summary, pending=left)
     state.close()
     logger.info("%s%s", summary, " (dry run, nothing pushed or recorded)" if args.dry_run else "")
-    return 1 if failed else 0
+    return 1 if failed or lane_refused else 0
 
 
 def needs_lookup(row, run, args):

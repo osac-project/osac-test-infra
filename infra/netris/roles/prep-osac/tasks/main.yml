@@ -233,7 +233,7 @@
 # ipaddr('subnet') keeps every entry canonical, also when an uplink address is
 # not the network address.
 #
-# The uplink /31 and the active-backup /30 come from the Ansible variables, not
+# The numbered uplinks come from the Ansible variables, not
 # from .evpn-values.yaml, because an unnumbered uplink carries no `address`.
 # The node uplink addresses in the values file still cover any numbered uplink
 # whose network is not one of those two.

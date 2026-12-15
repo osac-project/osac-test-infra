@@ -61,6 +61,20 @@ Internet access for OCP image pulls flows through: hgx-00 → NS VNet → softga
 
 All system packages, tools, and SSH keys are installed automatically by `make setup-infra`. A pre-flight check validates all required files, KVM support, and minimum memory before deploying.
 
+## Resource footprint
+
+CPU, memory and storage per deployment scenario, measured on a real lab, with the inventory script
+to re-measure it on another one: [`docs/netris-lab-resource-footprint.md`](../../docs/netris-lab-resource-footprint.md).
+
+Short version: `vmaas` with the storage endpoint configures **87 vCPU / 275 GiB** across 16 domains
+and needs roughly 305 GiB of host disk (it leaves the three HGX worker slots idle), while `full` with
+storage wants **~96 vCPU / 320 GiB** over the `caas` workers, roughly 400 GiB of host disk, and a
+larger `ocp_lvm_disk_gb`; the "32+ cores, 128+ GB RAM" above only covers the smallest scenario. The
+operators differ per scenario too — MCE and Metal3 add ~2 vCPU / ~8 GiB of requests inside the same
+64 GiB SNO that KubeVirt already fills — and a live lab **cannot** be flipped from one scenario to
+another (the fulfillment service refuses to enable CaaS/BMaaS once VirtualNetworks exist), so size
+for the scenario before the first install.
+
 ## Quick Start
 
 This section describes the standalone Netris backend workflow: it deploys the
@@ -222,10 +236,9 @@ The PR E2E commands use the same split:
 |---|---|---|---|---|
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
-| `/test stretched-netris` | `full` | `stretched` | `full-ci` | `E2E / Stretched Netris Full Install` |
-| `/test vmaas-netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris VAST Full Install` |
+| `/test netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / Netris VAST Full Install` |
 
-`vmaas-netris-vast` is manual-only in the policy (checkbox or `/test vmaas-netris-vast`) and also runs nightly from `e2e-vmaas-netris-vast-caller.yml`; no pull request runs it automatically.
+`netris-vast` is manual-only in the policy (checkbox or `/test netris-vast`) and also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC); no pull request runs it automatically.
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
@@ -281,7 +294,7 @@ This loads the environment saved by `deploy-osac` and invokes `test-vmaas`.
 For stretched tests against a full-ci deployment, use
 `make run-tests INFRA=netris DEPLOY_SUITE=full TEST_SUITE=stretched`.
 
-The Netris VMaaS and full paths use the single-node OCP 4.22 OVNKubernetes cluster with the `None` platform type. For `DEPLOY_SUITE=vmaas` or `DEPLOY_SUITE=full`, `deploy-infra` reuses h00's Netris-managed leaf-1 link (`eth10` ↔ `swp1s0`) for the `/31` underlay and enables underlay on that link; leaf-0's `eth9` link remains the `br-ex` data path. h00's Linux interface names are resolved from the MAC addresses correlated across Netris, the leaf interface, and the libvirt tunnel, so the guest NIC enumeration may change without changing which path carries data or underlay. It sets h00's server ASN and keeps its Netris server role at `generic`; the server ASN and the underlay-enabled link are unchanged, so the role is the only rendered Terraform difference and the fabric-side BGP inputs stay the same. `deploy-ocp` validates the OpenShift inputs and writes an ignored, site-specific `infra/netris/.evpn-values.yaml`; the fresh `deploy-osac` path passes those values to `osac-installer` `install-infra`, which configures OVN route advertisements, NMState, the unmanaged VTEP, node uplink addresses, and OCP-side FRR. The separate Netris deployment configures the fabric side; this flow does not install or rely on the Netris host agent. No standalone VLAN-backed BGP object is created for the routed `/31`. `vmaas-ci` enables VMaaS only; `full-ci` enables every service, so VM and bare-metal instances can attach to one subnet. BMaaS continues to use the Netris server-port names and its separate per-BMH MAC mapping for `eth9`/`eth10`; assigning h00's `eth10` to the underlay does not change h01–h03 provisioning NIC selection. `setup-bmaas` publishes the configured BMI guest interface name as `OSAC_BMI_NETWORK_INTERFACE`; BMaaS and stretched networking tests consume that value instead of embedding a server-port name in the test code.
+The Netris VMaaS and full paths use the single-node OCP 4.22 OVNKubernetes cluster with the `None` platform type. For `DEPLOY_SUITE=vmaas` or `DEPLOY_SUITE=full`, `deploy-infra` reuses h00's Netris-managed leaf-1 link (`eth10` ↔ `swp1s0`) for the `/30` underlay and enables underlay on that link; leaf-0's `eth9` link remains the `br-ex` data path. h00's Linux interface names are resolved from the MAC addresses correlated across Netris, the leaf interface, and the libvirt tunnel, so the guest NIC enumeration may change without changing which path carries data or underlay. It sets h00's server ASN and keeps its Netris server role at `generic`; the server ASN and the underlay-enabled link are unchanged, so the role is the only rendered Terraform difference and the fabric-side BGP inputs stay the same. `deploy-ocp` validates the OpenShift inputs and writes an ignored, site-specific `infra/netris/.evpn-values.yaml`; the fresh `deploy-osac` path passes those values to `osac-installer` `install-infra`, which configures OVN route advertisements, NMState, the unmanaged VTEP, node uplink addresses, and OCP-side FRR. The separate Netris deployment configures the fabric side; this flow does not install or rely on the Netris host agent. No standalone VLAN-backed BGP object is created for the routed `/30`. `vmaas-ci` enables VMaaS only; `full-ci` enables every service, so VM and bare-metal instances can attach to one subnet. BMaaS continues to use the Netris server-port names and its separate per-BMH MAC mapping for `eth9`/`eth10`; assigning h00's `eth10` to the underlay does not change h01–h03 provisioning NIC selection. `setup-bmaas` publishes the configured BMI guest interface name as `OSAC_BMI_NETWORK_INTERFACE`; BMaaS and stretched networking tests consume that value instead of embedding a server-port name in the test code.
 
 The lab pins the Netris controller at 4.16.0 (chart `2.8.1`). Netris documents the explicit unmanaged-VTEP contract — Role `Generic` plus at least one underlay-enabled switch link, with the server AS Number defining the BGP session toward the device — starting with 4.21.0 ([Unmanaged EVPN VTEP](https://www.netris.io/docs/en/latest/unmanaged-evpn-vtep.html)). The 4.16.x inventory documentation instead calls `Generic` the agentless generic-node role and documents automatic EVPN/BGP configuration for `EVPN-VTEP` servers that run the Netris EVPN-on-Host agent; this lab installs no host agent under either role, so `generic` is the correct server role, and `evpn_vtep` applies only when Netris manages the host VTEP. This change leaves the server AS Number (`ocp_underlay_ocp_asn`) and the underlay-enabled `eth10` link in place, so the rendered Terraform differs only in the role and the fabric-side BGP inputs are unchanged. A live 4.16.x controller was not available while preparing this change, so verify the `ocp-evpn-underlay` E-BGP session after apply; the pre-OCP E-BGP wait already excludes that session from its required set.
 
@@ -306,7 +319,7 @@ Unnumbered BGP is also opt-in. Set `ocp_evpn_bgp_unnumbered=true` when running
 `.evpn-values.yaml` then omits `address` and `peerAddress`, and the installer
 configures FRR to peer by the local interface name. The matching fabric port
 must already support unnumbered BGP and provide the required link-local
-underlay. Leave this setting false for the existing numbered `/31` contract.
+underlay. Leave this setting false for the existing numbered `/30` contract.
 For unnumbered neighbors the IPv4 unicast policy comes from the frr-k8s
 generated `<peer>-in`/`<peer>-out` route-maps for the interface, which are the
 only ones FRR keeps attached in `address-family ipv4 unicast`. frr-k8s still
@@ -450,7 +463,7 @@ The full-profile invocation is:
 make e2e INFRA=netris DEPLOY_SUITE=full EXTRA_VARS="$IMG"
 ```
 
-`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflow exposes `bmaas-netris`, `vmaas-netris`, and `stretched-netris`; the stretched check runs only the shared-subnet BMI/ComputeInstance test.
+`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflows expose `bmaas-netris` and `vmaas-netris`; the stretched suite runs only by hand.
 
 Suite fixtures create their own tenant `VirtualNetwork`, `Subnet`, `SecurityGroup`, and `ExternalIPPool` resources. Lab setup owns the cluster/fabric prerequisites and must not pre-create fixture-owned tenant resources. PodNetwork route advertisements support shared-subnet VMaaS/BMaaS traffic. Only the out-of-job `external_ip/` and `references/` tests of older osac checkouts require a separately provisioned and acknowledged route/return path for `172.27.0.0/16`; enable `ocp_vmaas_external_ip_tests_enabled` only after verifying that path. The NAT and ExternalIP tests of the main module and the billing files use the routed `198.51.100.24/29` pool and do not.
 
@@ -737,7 +750,7 @@ tenants to the appliance. In short:
 | `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
 | `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
 | `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
-| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
+| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
 | `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
 | `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
 | `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
@@ -768,12 +781,17 @@ OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
 OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
 ```
 
-`setup-storage` then appends the two tier names a consumer selects:
+`setup-storage` then appends the two VAST tier names:
 
 ```
-OSAC_STORAGE_TIER=vast-nfs
-OSAC_STORAGE_BLOCK_TIER=vast-block
+OSAC_VAST_NFS_TIER=vast-nfs
+OSAC_VAST_BLOCK_TIER=vast-block
 ```
+
+Only `make test-vmaas-storage` maps them onto `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`.
+The regular suite (`run-tests`) also loads `.env.infra` and keeps the installer's `local`
+tier: with the VAST tier there, every one of its VMs copied a 20 GiB boot disk into the
+appliance, on the disk the SNO's etcd shares, and the control plane stalled.
 
 ### Full cycle with the storage endpoint
 
@@ -781,17 +799,29 @@ The canonical order, which is what this lab was built with:
 
 ```bash
 cd infra/netris
-make setup-infra                      # prerequisites, OCP SNO image cached
+make setup-infra \
+  EXTRA_VARS="netris_storage_endpoint_enabled=true lab_vast_golden_ref=quay.io/osac-project/osac-vast-golden:latest"
+                                      # prerequisites, OCP SNO image cached, and the
+                                      # published golden pulled (~20 min on the lab)
 make deploy-infra                     # netris-lab, ~12 min
 make deploy-ocp                       # restore OCP + DNS, ~15 min
 make deploy-osac DEPLOY_SUITE=vmaas \
   EXTRA_VARS="netris_storage_endpoint_enabled=true ..."   # appliance can stay off
-make deploy-storage                   # appliance: clone of the golden, ~6 min
+make deploy-storage EXTRA_VARS="lab_vast_golden_ref=quay.io/osac-project/osac-vast-golden:latest"
+                                      # appliance: clone of the golden, ~6 min
 make verify-storage                   # ONLINE, management DB, NFSv4 export
 make prepare-suite DEPLOY_SUITE=vmaas  # setup-vmaas, then setup-storage (appliance running)
 ```
 
 Why that order, and what actually constrains it:
+
+- **`setup-infra` pulls the golden; `deploy-storage` only checks for it.** The
+  pull runs only with both `netris_storage_endpoint_enabled=true` and a
+  `lab_vast_golden_ref`. Pass the same ref to `deploy-storage`: with a ref set and
+  no local golden it fails with "run `make setup-infra`" instead of quietly doing
+  the ~2.5 h full install. The registry credentials come from `quay_username` /
+  `quay_password` in `config` (or `lab_vast_golden_registry_config`). A host that
+  already has `vast_5_4-golden.qcow2` skips the pull.
 
 - **`deploy-osac` must be told `netris_storage_endpoint_enabled=true`.** That is
   what makes `prep-osac` add `192.168.124.0/24` to
@@ -873,10 +903,13 @@ leaves them behind.
 
 ### Host wiring the role adds
 
-- **Data-bridge isolation**: firewalld direct rules allow only the tenant SNAT
-  slice plus `ocp_snat_ip`/`ocp_dnat_ip` from `br-public` into `br-vast`, DROP
-  everything else, and MASQUERADE the appliance's own traffic out to the
-  fabric. `deploy-storage` asserts the rules exist. This is what keeps a
+- **Data-bridge isolation**: iptables rules (chain `OSAC-VAST-DATA`) allow only
+  the tenant SNAT slice plus `ocp_snat_ip`/`ocp_dnat_ip` from `br-public` into
+  `br-vast`, DROP everything else, and MASQUERADE the appliance's own traffic
+  out to the fabric. `deploy-storage` asserts the rules exist. They are
+  deliberately not firewalld direct rules: the first runtime direct rule makes
+  firewalld flush every iptables table, which erased the lab's own masquerade
+  and cut the fabric off the internet. This is what keeps a
   VirtualNetwork without a NATGateway off the storage path (FR5-02) while still
   letting the SNO node mount a volume for its virt-launcher pods.
 - **VIP route timer**: tenant VIP pools are created by OSAC during tenant
@@ -886,9 +919,9 @@ leaves them behind.
   it once immediately.
 - **DNS**: the host's dnsmasq binds only `lo`, so `configure-dns` writes
   `/etc/dnsmasq.d/netris-lab-mgmt.conf` with `interface=br-mgmt`. Pass
-  `EXTRA_VARS="dns_server=<host br-mgmt address>"` (this lab:
-  `10.11.5.160`) so OCP and bare metal resolve through the host instead of the
-  `8.8.8.8` default.
+  `EXTRA_VARS="dns_server=<host br-mgmt address>"` so OCP, bare metal and the
+  VAST guest resolve through the host instead of the `8.8.8.8` default. One
+  variable covers all three: `lab_vast_dns_servers` follows `dns_server`.
 - **Syncing a checkout to the lab**: use
   `infra/netris/scripts/sync-lab.sh user@host:/path/to/osac-test-infra`. It
   rsyncs without any delete, so the lab-only `config`, `.env.infra`,
