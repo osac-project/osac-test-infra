@@ -291,37 +291,72 @@ bridge_is_present() {
 # bridge filtering for the runner or the separate CaaS br-host1/br-host2 bridges.
 bmaas_forward_rule_args() {
     local veth="$1" direction="$2"
-    BMAAS_FORWARD_RULE_ARGS=(-m physdev --physdev-is-bridged "$direction" "$veth"
+    BMAAS_FORWARD_RULE_ARGS=(-m physdev "$direction" "$veth" --physdev-is-bridged
         -m comment --comment "$BMAAS_FORWARD_COMMENT" -j ACCEPT)
 }
 
-forward_rule_line() {
-    local veth="$1" direction="$2" argument
-    bmaas_forward_rule_args "$veth" "$direction"
-    printf -- '-A FORWARD'
-    for argument in "${BMAAS_FORWARD_RULE_ARGS[@]}"; do
-        printf ' %s' "$argument"
-    done
-    printf '\n'
-}
-
 forward_rule_is_listed() {
-    local veth="$1" direction="$2" rules expected
+    local veth="$1" direction="$2" rules line index comment
+    local -a fields=()
     if ! rules="$(sudo iptables -w -S FORWARD)"; then
         echo "ERROR: could not inspect the host FORWARD chain." >&2
         return 2
     fi
-    expected="$(forward_rule_line "$veth" "$direction")"
-    if grep -Fqx -- "$expected" <<<"$rules"; then
+    while IFS= read -r line; do
+        fields=()
+        read -r -a fields <<<"$line"
+        [[ "${fields[0]:-}" == "-A" && "${fields[1]:-}" == "FORWARD" ]] || continue
+        local has_physdev=0 has_port=0 has_bridged=0 has_comment=0 has_accept=0
+        for ((index = 0; index < ${#fields[@]}; index++)); do
+            if [[ "${fields[$index]}" == "-m" && "${fields[$((index + 1))]:-}" == "physdev" ]]; then
+                has_physdev=1
+            elif [[ "${fields[$index]}" == "$direction" && "${fields[$((index + 1))]:-}" == "$veth" ]]; then
+                has_port=1
+            elif [[ "${fields[$index]}" == "--physdev-is-bridged" ]]; then
+                has_bridged=1
+            elif [[ "${fields[$index]}" == "--comment" ]]; then
+                comment="${fields[$((index + 1))]:-}"
+                comment="${comment#\"}"
+                comment="${comment%\"}"
+                [[ "$comment" == "$BMAAS_FORWARD_COMMENT" ]] && has_comment=1
+            elif [[ "${fields[$index]}" == "-j" && "${fields[$((index + 1))]:-}" == "ACCEPT" ]]; then
+                has_accept=1
+            fi
+        done
+        if [[ "$has_physdev" -eq 1 && "$has_port" -eq 1 && "$has_bridged" -eq 1 &&
+            "$has_comment" -eq 1 && "$has_accept" -eq 1 ]]; then
+            return 0
+        fi
+    done <<<"$rules"
+    return 1
+}
+
+forward_rule_exists() {
+    local veth="$1" direction="$2" check_output check_status
+    bmaas_forward_rule_args "$veth" "$direction"
+    if check_output="$(sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>&1)"; then
         return 0
+    else
+        check_status=$?
     fi
+    if [[ "$check_status" -ne 1 || -n "$check_output" ]]; then
+        echo "ERROR: iptables could not check the BMaaS forwarding rule for ${veth}." >&2
+        return 2
+    fi
+    # Re-read the chain after a non-match to distinguish absence from a failed check.
+    if forward_rule_is_listed "$veth" "$direction"; then
+        echo "ERROR: iptables listed the BMaaS rule for ${veth} although its check failed." >&2
+        return 2
+    else
+        check_status=$?
+    fi
+    [[ "$check_status" -eq 1 ]] || return 2
     return 1
 }
 
 add_bmaas_forward_rule() {
     local veth="$1" direction="$2" rule_status
-    bmaas_forward_rule_args "$veth" "$direction"
-    if forward_rule_is_listed "$veth" "$direction"; then
+    if forward_rule_exists "$veth" "$direction"; then
         return 0
     else
         rule_status=$?
@@ -342,7 +377,7 @@ remove_bmaas_forward_rule() {
     local veth="$1" direction="$2" rule_status
     bmaas_forward_rule_args "$veth" "$direction"
     while :; do
-        if forward_rule_is_listed "$veth" "$direction"; then
+        if forward_rule_exists "$veth" "$direction"; then
             if ! sudo iptables -w -D FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}"; then
                 echo "ERROR: could not remove the BMaaS firewall rule for ${veth}." >&2
                 return 1
@@ -393,7 +428,7 @@ has_bmaas_forward_rule() {
     local veth direction rule_status
     for veth in "${VETHS[@]}"; do
         for direction in --physdev-in --physdev-out; do
-            if forward_rule_is_listed "$veth" "$direction"; then
+            if forward_rule_exists "$veth" "$direction"; then
                 return 0
             else
                 rule_status=$?
