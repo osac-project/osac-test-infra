@@ -4,8 +4,6 @@
 # arbitrary cluster-tool arguments.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
 CLUSTER_TOOL=/usr/local/bin/cluster-tool
 
 fail() {
