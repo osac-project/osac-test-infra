@@ -259,26 +259,20 @@ cat > "$USER_DATA_FILE" <<EOF
 disable_root: false
 ssh_authorized_keys:
   - ${ORCHESTRATOR_PUBKEY}
-write_files:
-  - path: /etc/ssh/ssh_host_ed25519_key
-    permissions: '0600'
-    owner: root:root
-    content: |
-$(sed 's/^/      /' "${HOST_KEY_DIR}/host_key")
-  - path: /etc/ssh/ssh_host_ed25519_key.pub
-    permissions: '0644'
-    owner: root:root
-    content: |
-      $(cat "${HOST_KEY_DIR}/host_key.pub")
+# cloud-init's ssh module installs exactly this pair as the instance's host
+# keys (replacing the image's defaults), so the pair the orchestrator pinned
+# before first contact is the one sshd serves.
+ssh_keys:
+  ed25519_private: |
+$(sed 's/^/    /' "${HOST_KEY_DIR}/host_key")
+  ed25519_public: |
+$(sed 's/^/    /' "${HOST_KEY_DIR}/host_key.pub")
 runcmd:
   - |
     mkdir -p /root/.ssh
     echo "${ORCHESTRATOR_PUBKEY}" >> /root/.ssh/authorized_keys
     chmod 700 /root/.ssh
     chmod 600 /root/.ssh/authorized_keys
-    rm -f /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub \
-          /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key \
-          /etc/ssh/ssh_host_dsa_key /etc/ssh/ssh_host_dsa_key.pub
     restorecon -R /etc/ssh 2>/dev/null || true
     systemctl restart sshd || systemctl restart ssh || systemctl try-restart ssh.socket
 EOF
