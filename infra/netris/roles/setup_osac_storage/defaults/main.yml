@@ -1,9 +1,9 @@
 ---
 # OSAC storage setup for the lab VAST endpoint (OSAC-8073).
 #
-# Registers the VAST backend and the NFS/BLOCK tiers through the private API so
-# the E2E storage suite does not need manual API calls after an install. The
-# tenants and their storage classes are created later by the suite fixtures.
+# Names exported to .env.infra; the E2E session fixture creates the backend and
+# the NFS/BLOCK tiers from them. Tenants and storage classes come later from
+# the suite fixtures.
 osac_storage_backend_name: "vast-lab"
 osac_storage_nfs_tier: "vast-nfs"
 osac_storage_block_tier: "vast-block"

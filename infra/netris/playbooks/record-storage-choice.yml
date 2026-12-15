@@ -1,0 +1,15 @@
+---
+# Record the install choice that netris_storage_endpoint_enabled made for
+# prep-osac, so the storage setup exports backend and tier keys only for an
+# install that has the storage endpoint. Run by deploy-osac with the same
+# EXTRA_VARS as the install; .env.infra stays at its existing mode.
+- name: Record whether OSAC was installed with the storage endpoint
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Write OSAC_E2E_STORAGE_ENABLED to .env.infra  # noqa: risky-file-permissions
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: '^OSAC_E2E_STORAGE_ENABLED='
+        line: "OSAC_E2E_STORAGE_ENABLED={{ (netris_storage_endpoint_enabled | default(false) | bool) | string | lower }}"
+        create: true
