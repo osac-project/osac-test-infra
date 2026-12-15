@@ -78,7 +78,10 @@ jobs:
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
-      tooling-check-cmds: "command -v podman"
+      # The stock AMI ships nothing but dnf; podman and everything else is
+      # installed by scripts/ec2-runner/bootstrap-box.sh on the box itself,
+      # so the pre-registration check gates only what the AMI must provide.
+      tooling-check-cmds: "command -v dnf"
 
   stage-secrets:
     needs: provision
