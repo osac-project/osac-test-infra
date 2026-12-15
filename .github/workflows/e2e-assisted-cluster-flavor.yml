@@ -136,8 +136,14 @@ jobs:
         run: |
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-assisted-secrets.sh
+          echo "Assisted secrets copied to the box."
+
+      - name: Remove Assisted secrets from the orchestrator runner
+        if: always()
+        shell: bash
+        run: |
           rm -f -- "$RUNNER_TEMP/pull-secret.json" "$RUNNER_TEMP/aap-license.zip"
-          echo "Assisted secrets copied to the box and removed from the orchestrator runner."
+          echo "Assisted secrets removed from the orchestrator runner temp."
 
   build-and-test:
     needs: [provision, stage-secrets]
