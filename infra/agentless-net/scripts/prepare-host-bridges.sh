@@ -142,33 +142,47 @@ bridge_alias() {
 }
 
 bridge_is_recorded() {
-    local bridge="$1" awk_status
-    if sudo test -L "$BRIDGE_STATE_FILE"; then
+    local bridge="$1" result
+    if [[ -L "$BRIDGE_STATE_FILE" ]]; then
         echo "ERROR: ${BRIDGE_STATE_FILE} is a symlink; refusing to inspect it." >&2
         return 2
     fi
-    if ! sudo test -e "$BRIDGE_STATE_FILE"; then
+    if [[ ! -e "$BRIDGE_STATE_FILE" ]]; then
         return 1
     fi
-    if ! sudo test -f "$BRIDGE_STATE_FILE"; then
+    if [[ ! -f "$BRIDGE_STATE_FILE" ]]; then
         echo "ERROR: ${BRIDGE_STATE_FILE} is not a regular file." >&2
         return 2
     fi
-    if sudo awk -F'|' -v name="$bridge" '$1 == name { found = 1 } END { exit !found }' "$BRIDGE_STATE_FILE"; then
-        return 0
-    else
-        awk_status=$?
+    if ! result="$(sudo awk -F'|' -v name="$bridge" \
+        '$1 == name { found = 1 } END { if (found) print "found"; else print "absent" }' \
+        "$BRIDGE_STATE_FILE" 2>/dev/null)"; then
+        echo "ERROR: could not read ${BRIDGE_STATE_FILE}." >&2
+        return 2
     fi
-    if [[ "$awk_status" -eq 1 ]]; then
-        return 1
-    fi
-    echo "ERROR: could not read ${BRIDGE_STATE_FILE}." >&2
-    return 2
+    case "$result" in
+        found) return 0 ;;
+        absent) return 1 ;;
+        *) echo "ERROR: ${BRIDGE_STATE_FILE} returned an invalid lookup result." >&2; return 2 ;;
+    esac
 }
 
 bridge_recorded_alias() {
-    local bridge="$1"
-    sudo awk -F'|' -v name="$bridge" '$1 == name { print $2; exit }' "$BRIDGE_STATE_FILE"
+    local bridge="$1" result
+    if [[ -L "$BRIDGE_STATE_FILE" || ! -f "$BRIDGE_STATE_FILE" ]]; then
+        echo "ERROR: ${BRIDGE_STATE_FILE} cannot be read as a regular ledger file." >&2
+        return 1
+    fi
+    if ! result="$(sudo awk -F'|' -v name="$bridge" \
+        '$1 == name { print "found|" $2; found = 1; exit } END { if (!found) exit 3 }' \
+        "$BRIDGE_STATE_FILE" 2>/dev/null)"; then
+        echo "ERROR: could not read the recorded owner for ${bridge}." >&2
+        return 1
+    fi
+    case "$result" in
+        found\|*) printf '%s\n' "${result#found|}" ;;
+        *) echo "ERROR: ${BRIDGE_STATE_FILE} returned an invalid owner record." >&2; return 1 ;;
+    esac
 }
 
 record_created_bridge() {
@@ -223,7 +237,11 @@ record_created_bridge() {
 
 retire_bridge_record() {
     local bridge="$1" contents filtered
-    if ! sudo test -e "$BRIDGE_STATE_FILE" && ! sudo test -L "$BRIDGE_STATE_FILE"; then
+    if [[ -L "$BRIDGE_STATE_FILE" ]]; then
+        echo "ERROR: ${BRIDGE_STATE_FILE} is a symlink; refusing to retire an ownership record." >&2
+        return 1
+    fi
+    if [[ ! -e "$BRIDGE_STATE_FILE" ]]; then
         return 0
     fi
     bridge_state_file_is_trusted || return 1
@@ -277,23 +295,63 @@ bmaas_forward_rule_args() {
         -m comment --comment "$BMAAS_FORWARD_COMMENT" -j ACCEPT)
 }
 
-add_bmaas_forward_rule() {
-    local veth="$1" direction="$2"
+forward_rule_line() {
+    local veth="$1" direction="$2" argument
     bmaas_forward_rule_args "$veth" "$direction"
-    if sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; then
+    printf -- '-A FORWARD'
+    for argument in "${BMAAS_FORWARD_RULE_ARGS[@]}"; do
+        printf ' %s' "$argument"
+    done
+    printf '\n'
+}
+
+forward_rule_is_listed() {
+    local veth="$1" direction="$2" rules expected
+    if ! rules="$(sudo iptables -w -S FORWARD)"; then
+        echo "ERROR: could not inspect the host FORWARD chain." >&2
+        return 2
+    fi
+    expected="$(forward_rule_line "$veth" "$direction")"
+    if grep -Fqx -- "$expected" <<<"$rules"; then
         return 0
     fi
-    sudo iptables -w -I FORWARD 1 "${BMAAS_FORWARD_RULE_ARGS[@]}"
+    return 1
+}
+
+add_bmaas_forward_rule() {
+    local veth="$1" direction="$2" rule_status
+    bmaas_forward_rule_args "$veth" "$direction"
+    if forward_rule_is_listed "$veth" "$direction"; then
+        return 0
+    else
+        rule_status=$?
+    fi
+    if [[ "$rule_status" -ne 1 ]]; then
+        return 1
+    fi
+    # Register rollback ownership before insertion so TERM cannot leave an
+    # accepted rule behind between iptables returning and the bookkeeping append.
     ADDED_FORWARD_RULES+=("${veth}|${direction}")
+    if ! sudo iptables -w -I FORWARD 1 "${BMAAS_FORWARD_RULE_ARGS[@]}"; then
+        echo "ERROR: could not add the BMaaS firewall rule for ${veth}." >&2
+        return 1
+    fi
 }
 
 remove_bmaas_forward_rule() {
-    local veth="$1" direction="$2"
+    local veth="$1" direction="$2" rule_status
     bmaas_forward_rule_args "$veth" "$direction"
-    # Confirm the host firewall is readable before treating a missing rule as clean.
-    sudo iptables -w -S FORWARD >/dev/null
-    while sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; do
-        sudo iptables -w -D FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}"
+    while :; do
+        if forward_rule_is_listed "$veth" "$direction"; then
+            if ! sudo iptables -w -D FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}"; then
+                echo "ERROR: could not remove the BMaaS firewall rule for ${veth}." >&2
+                return 1
+            fi
+        else
+            rule_status=$?
+            [[ "$rule_status" -eq 1 ]] && return 0
+            return 1
+        fi
     done
 }
 
@@ -332,16 +390,15 @@ remove_bmaas_forward_rules() {
 }
 
 has_bmaas_forward_rule() {
-    local veth direction
-    if ! sudo iptables -w -S FORWARD >/dev/null 2>&1; then
-        return 2
-    fi
+    local veth direction rule_status
     for veth in "${VETHS[@]}"; do
         for direction in --physdev-in --physdev-out; do
-            bmaas_forward_rule_args "$veth" "$direction"
-            if sudo iptables -w -C FORWARD "${BMAAS_FORWARD_RULE_ARGS[@]}" 2>/dev/null; then
+            if forward_rule_is_listed "$veth" "$direction"; then
                 return 0
+            else
+                rule_status=$?
             fi
+            [[ "$rule_status" -eq 1 ]] || return 2
         done
     done
     return 1
@@ -349,7 +406,7 @@ has_bmaas_forward_rule() {
 
 forward_rule_state() {
     local status
-    command -v iptables >/dev/null 2>&1 || return 1
+    command -v iptables >/dev/null 2>&1 || return 2
     if has_bmaas_forward_rule; then
         return 0
     else
@@ -360,7 +417,7 @@ forward_rule_state() {
 }
 
 remove_created_bridges() {
-    local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status
+    local bridge veth members owner_alias verified_alias links cleanup_failed=0 bridge_status record_status
     local ledger_exists=0 contents=""
     BRIDGE_CLEANUP_ACTIVE=1
     if ! command -v ip >/dev/null 2>&1; then
@@ -379,7 +436,7 @@ remove_created_bridges() {
         fi
     done
     BRIDGE_CLEANUP_ACTIVE=0
-    if sudo test -e "$BRIDGE_STATE_FILE" || sudo test -L "$BRIDGE_STATE_FILE"; then
+    if [[ -e "$BRIDGE_STATE_FILE" || -L "$BRIDGE_STATE_FILE" ]]; then
         bridge_state_file_is_trusted || return 1
         ledger_exists=1
         if ! contents="$(sudo cat "$BRIDGE_STATE_FILE")"; then
@@ -409,12 +466,20 @@ remove_created_bridges() {
             bridge_status=$?
         fi
         if [[ "$bridge_status" -eq 1 ]]; then
-            if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
-                if ! retire_bridge_record "$bridge"; then
-                    cleanup_failed=1
-                    continue
+            if [[ "$ledger_exists" -eq 1 ]]; then
+                if bridge_is_recorded "$bridge"; then
+                    if ! retire_bridge_record "$bridge"; then
+                        cleanup_failed=1
+                        continue
+                    fi
+                    info "The recorded lab bridge ${bridge} is already absent."
+                else
+                    record_status=$?
+                    if [[ "$record_status" -ne 1 ]]; then
+                        cleanup_failed=1
+                        continue
+                    fi
                 fi
-                info "The recorded lab bridge ${bridge} is already absent."
             fi
             continue
         fi
@@ -428,16 +493,27 @@ remove_created_bridges() {
             continue
         fi
         if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
-            if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
-                recorded_alias="$(bridge_recorded_alias "$bridge")"
-                if [[ -n "$recorded_alias" && "$recorded_alias" != "$owner_alias" ]]; then
-                    echo "WARN: ${bridge} is a replacement for the recorded lab bridge; preserving the replacement and retiring the old record." >&2
-                    if ! retire_bridge_record "$bridge"; then
+            if [[ "$ledger_exists" -eq 1 ]]; then
+                if bridge_is_recorded "$bridge"; then
+                    if ! recorded_alias="$(bridge_recorded_alias "$bridge")"; then
+                        cleanup_failed=1
+                        continue
+                    fi
+                    if [[ -n "$recorded_alias" && "$recorded_alias" != "$owner_alias" ]]; then
+                        echo "WARN: ${bridge} is a replacement for the recorded lab bridge; preserving the replacement and retiring the old record." >&2
+                        if ! retire_bridge_record "$bridge"; then
+                            cleanup_failed=1
+                        fi
+                    else
+                        echo "WARN: ${bridge} has a legacy name-only record; preserving the bridge because its instance cannot be verified." >&2
                         cleanup_failed=1
                     fi
                 else
-                    echo "WARN: ${bridge} has a legacy name-only record; preserving the bridge because its instance cannot be verified." >&2
-                    cleanup_failed=1
+                    record_status=$?
+                    if [[ "$record_status" -ne 1 ]]; then
+                        cleanup_failed=1
+                        continue
+                    fi
                 fi
             fi
             continue
@@ -513,6 +589,7 @@ host_bridge_state_is_pending() {
     # A leftover firewall rule also needs cleanup when bridge creation failed
     # before its ownership record was published.
     if [[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+        command -v iptables >/dev/null 2>&1 || return 1
         if forward_rule_state; then
             return 0
         else

@@ -173,6 +173,14 @@ for i in "${!HOST_VMS[@]}"; do
     br="${HOST_BRIDGES[$i]}"
     veth="${HOST_VETHS[$i]}"
 
+    # Do not move a live BMaaS uplink onto a CaaS bridge; CaaS can repair the
+    # same veth after destroy-fabric removes the dedicated BMaaS bridge.
+    if ! link_info="$(ip -o link show "$veth" 2>/dev/null)"; then
+        echo "ERROR: cannot inspect ${veth}; deploy the fabric before setting up CaaS VMs." >&2
+        exit 1
+    fi
+    caas_veth_is_safe_to_attach "$veth" "$link_info" || exit 1
+
     if ! ip link show "$br" &>/dev/null; then
         sudo ip link add "$br" type bridge
     fi

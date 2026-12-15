@@ -69,6 +69,15 @@ assert_rc "cluster-namespace skips approval" 1 should_approve_agents
 unset CAAS_AGENT_FLOW 2>/dev/null || true
 assert_rc "default (hot-pool) approves agents" 0 should_approve_agents
 
+# BMaaS owns the switch-facing uplinks until fabric teardown; CaaS must refuse
+# to move them, while still repairing an unowned or down CaaS connection.
+assert_rc "CaaS refuses a BMaaS-owned uplink" 1 caas_veth_is_safe_to_attach \
+  "leaf1-swp2" "5: leaf1-swp2@if6: <UP> mtu 1500 master br-bmaas1 state UP"
+assert_rc "CaaS accepts its own bridge uplink" 0 caas_veth_is_safe_to_attach \
+  "leaf1-swp2" "5: leaf1-swp2@if6: <UP> mtu 1500 master br-host1 state UP"
+assert_rc "CaaS accepts an unowned uplink after fabric teardown" 0 caas_veth_is_safe_to_attach \
+  "leaf1-swp2" "5: leaf1-swp2@if6: <DOWN> mtu 1500 state DOWN"
+
 # ── Structural: setup-caas.sh does not log VM names ───────────────
 # VM creation/start messages must use index-only labels.
 # Detect both $vm and ${vm} — either form leaks the configured hostname.

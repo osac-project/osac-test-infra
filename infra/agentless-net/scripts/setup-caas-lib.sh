@@ -36,3 +36,26 @@ validate_agent_flow() {
         *) return 1 ;;
     esac
 }
+
+# Refuse a CaaS attach if the switch-facing veth still belongs to the BMaaS
+# fabric. Once destroy-fabric removes that bridge, normal CaaS repair can run.
+caas_veth_is_safe_to_attach() {
+    local veth="$1" link_info="$2" current_master
+    current_master="$(awk '{
+        for (field = 1; field < NF; field++) {
+            if ($field == "master") {
+                print $(field + 1)
+                exit
+            }
+        }
+    }' <<<"$link_info")"
+    case "$current_master" in
+        br-bmaas1|br-bmaas2)
+            echo "ERROR: ${veth} is attached to ${current_master}; tear down the BMaaS fabric before CaaS setup." >&2
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
