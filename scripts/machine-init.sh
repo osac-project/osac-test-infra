@@ -152,6 +152,56 @@ create_runner_user() {
         echo "    User ${RUNNER_USER} created."
     fi
 
+    # Install a tmpfiles rule so the shared AgentlessNet host lock is recreated
+    # after reboot, and apply it now for new and already-provisioned hosts.
+    HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
+    HOST_BRIDGE_TMPFILES_RULE=/etc/tmpfiles.d/osac-agentless-net-host-bridge.conf
+    HOST_BRIDGE_TMPFILES_STAGING="$(mktemp /etc/tmpfiles.d/.osac-agentless-net-host-bridge.XXXXXX)"
+    if [[ -L /run/lock || ! -d /run/lock ]]; then
+        echo "ERROR: /run/lock is not a stable lock directory." >&2
+        exit 1
+    fi
+    if [[ -L "${HOST_BRIDGE_TMPFILES_RULE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_TMPFILES_RULE} is a symlink." >&2
+        exit 1
+    fi
+    cat >"${HOST_BRIDGE_TMPFILES_STAGING}" <<'EOF'
+# Keep one lock inode for every account that manages the AgentlessNet host fabric.
+f /run/lock/osac-agentless-net-host-bridge.lock 0666 root root -
+EOF
+    install -o root -g root -m 0644 "${HOST_BRIDGE_TMPFILES_STAGING}" "${HOST_BRIDGE_TMPFILES_RULE}"
+    rm -f "${HOST_BRIDGE_TMPFILES_STAGING}"
+    systemd-tmpfiles --create "${HOST_BRIDGE_TMPFILES_RULE}"
+    if [[ -L "${HOST_BRIDGE_LOCK_FILE}" || ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is not a regular lock file." >&2
+        exit 1
+    fi
+    chown root:root "${HOST_BRIDGE_LOCK_FILE}"
+    chmod 666 "${HOST_BRIDGE_LOCK_FILE}"
+
+    # Existing bridge checkpoints stay private, while mode 711 lets the
+    # scoped runner test the two known state paths before a no-op teardown.
+    HOST_BRIDGE_STATE_DIR=/var/lib/osac-host-bridges
+    if [[ -L "${HOST_BRIDGE_STATE_DIR}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_STATE_DIR} is a symlink." >&2
+        exit 1
+    fi
+    if [[ -e "${HOST_BRIDGE_STATE_DIR}" ]]; then
+        if [[ ! -d "${HOST_BRIDGE_STATE_DIR}" ]]; then
+            echo "ERROR: ${HOST_BRIDGE_STATE_DIR} is not a directory." >&2
+            exit 1
+        fi
+        state_dir_owner="$(stat -c '%u' "${HOST_BRIDGE_STATE_DIR}")"
+        state_dir_mode="$(stat -c '%a' "${HOST_BRIDGE_STATE_DIR}")"
+        if [[ "${state_dir_owner}" != "0" || ( "${state_dir_mode}" != "700" && "${state_dir_mode}" != "711" ) ]]; then
+            echo "ERROR: ${HOST_BRIDGE_STATE_DIR} must be root-owned and mode 700 or 711." >&2
+            exit 1
+        fi
+        if [[ "${state_dir_mode}" == "700" ]]; then
+            chmod 711 "${HOST_BRIDGE_STATE_DIR}"
+        fi
+    fi
+
     # Add to libvirt group for VM management (group is created by libvirt package)
     if ! getent group libvirt &>/dev/null; then
         groupadd libvirt

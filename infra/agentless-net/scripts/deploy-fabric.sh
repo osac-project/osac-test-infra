@@ -10,6 +10,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
+# Serialize containerlab changes with CaaS setup/teardown that share the host bridges.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 # shellcheck source=/dev/null
 source "${INFRA_DIR}/.mgmt-network"
 

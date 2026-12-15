@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Serialize every operation that changes the shared AgentlessNet host topology
+# or its bridge sysctl checkpoint, regardless of which account starts the job.
+
+HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
+
+acquire_agentless_host_lock() {
+    if [[ "${OSAC_AGENTLESS_HOST_LOCK_HELD:-}" == "yes" ]]; then
+        # The deploy or destroy entry point owns descriptor 9 for this process tree.
+        if [[ ! -e "/proc/$$/fd/9" ]]; then
+            echo "ERROR: inherited host lock marker has no open lock descriptor." >&2
+            return 1
+        fi
+        return 0
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "ERROR: flock is required to serialize AgentlessNet host changes." >&2
+        return 1
+    fi
+    if [[ -L /run/lock || ! -d /run/lock ]]; then
+        echo "ERROR: /run/lock is not a stable lock directory." >&2
+        return 1
+    fi
+    local lock_dir_owner
+    lock_dir_owner="$(stat -c '%u' /run/lock)"
+    if [[ "$lock_dir_owner" != "0" ]]; then
+        echo "ERROR: /run/lock must be root-owned so every operator shares the same host lock." >&2
+        return 1
+    fi
+    if [[ -L "$HOST_BRIDGE_LOCK_FILE" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is a symlink; refusing to use it." >&2
+        return 1
+    fi
+    if [[ ! -e "$HOST_BRIDGE_LOCK_FILE" ]]; then
+        # Bootstrap creates this before the runner starts. A root-run manual
+        # deployment can create it too, without replacing another lock inode.
+        if [[ "$EUID" -eq 0 ]]; then
+            if ! (umask 000; set -C; : >"$HOST_BRIDGE_LOCK_FILE") 2>/dev/null; then
+                if [[ ! -f "$HOST_BRIDGE_LOCK_FILE" ]]; then
+                    echo "ERROR: could not create ${HOST_BRIDGE_LOCK_FILE}." >&2
+                    return 1
+                fi
+            fi
+        else
+            echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is missing; rerun machine-init.sh runner-user to initialize the shared lock." >&2
+            return 1
+        fi
+    fi
+    if [[ -L "$HOST_BRIDGE_LOCK_FILE" || ! -f "$HOST_BRIDGE_LOCK_FILE" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is not a regular lock file." >&2
+        return 1
+    fi
+    local owner mode
+    owner="$(stat -c '%u' "$HOST_BRIDGE_LOCK_FILE")"
+    mode="$(stat -c '%a' "$HOST_BRIDGE_LOCK_FILE")"
+    if [[ "$owner" != "0" || "$mode" != "666" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} must be root-owned and mode 666 so all lab operators share one lock." >&2
+        return 1
+    fi
+    exec 9>>"$HOST_BRIDGE_LOCK_FILE"
+    flock --exclusive 9
+    OSAC_AGENTLESS_HOST_LOCK_HELD=yes
+    export OSAC_AGENTLESS_HOST_LOCK_HELD
+}
