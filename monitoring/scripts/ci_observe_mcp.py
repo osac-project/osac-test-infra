@@ -76,7 +76,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import secrets
@@ -89,6 +88,18 @@ from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
+
+# The sibling modules this one imports are in this file's directory, which
+# a plain import does not put on sys.path the way a package import would,
+# so the directory goes first: the container serves everything from /app
+# and the tests load each script from its path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# The one true vocabulary is ci_observe_phases: the suites, triggers and
+# the window parser come from there, so a value the pages know and a value
+# the tools accept can never drift apart again.
+import ci_observe_phases as phases
+from ci_observe_phases import parse_end
 
 import requests
 import urllib3
@@ -156,13 +167,17 @@ MAX_LOGINS_IN_FLIGHT = 500
 MAX_CODES_IN_FLIGHT = 500
 MAX_REDIRECT_URIS = 10
 
-SUITES = ("vmaas", "caas", "bmaas", "it-fulfillment", "it-operator", "it-bmf", "it-caas")
+# The one true vocabulary is ci_observe_phases: the suites, triggers and
+# the window parser come from there, asserted at import so a value the
+# pages know and a value the tools accept can never drift apart again.
+SUITES = phases.SUITES
 # The triggers a tool may ask for. The integration suites of the Tests
 # workflow are pull-request, merge-queue and push triggered, and the
 # flake-detection campaigns are the only population "all" leaves out -- a
 # hundred-plus repetitions of one fixed commit -- so "flake" is askable by
-# name.
-TRIGGERS = ("pr", "merge_queue", "scheduled", "manual", "push", "flake")
+# name. "other" is every trigger the exporter files outside the named
+# ones; a run nothing can select is a run no question can reach.
+TRIGGERS = phases.TRIGGERS
 REPOS = ("osac", "osac-test-infra")
 RESULTS = ("success", "failure", "cancelled")
 # The population values every insight tool takes: one suite, trigger or
@@ -170,9 +185,96 @@ RESULTS = ("success", "failure", "cancelled")
 # and the page its grafana_url opens can show the same population.
 POPULATION = {"suite": ("all", *SUITES), "trigger": ("all", *TRIGGERS), "repo": ("all", *REPOS)}
 POPULATION_WORDS = {"suite": "every suite", "trigger": "any trigger", "repo": "both repositories"}
+# The trigger values, as a reader meets them: the GitHub enum stays the
+# parameter, the answer spells out what it means -- presubmit, the merge
+# queue, periodics -- so a population is never a word the reader has to
+# look up.
+TRIGGER_WORDS = {
+    "pr": "pull requests (presubmit)",
+    "merge_queue": "the merge queue",
+    "scheduled": "periodics (scheduled)",
+    "manual": "manual runs",
+    "push": "pushes",
+    "flake": "flake-detection campaigns",
+    "other": "other triggers",
+}
+
+# What each tool's numbers count, one line per metric. The definition
+# travels with the answer: a number without its definition asks the reader
+# to guess what it included, and the model.md tables these lines come from
+# are where they are maintained.
+DEFINITIONS = {
+    "suite_health": [
+        "Pass rate: passed runs over the runs that ended in a result; cancelled runs are excluded from both sides.",
+        "First-try pass rate: runs whose first attempt passed, over the runs that ended in a result.",
+        "Runs re-run: runs with more than one attempt, over the runs that ended in a result.",
+    ],
+    "time_to_result": [
+        "Time to result: from run creation to its conclusion, the median and p90 of the runs that ended in a result.",
+        "Wait for a runner: from run creation to the first job starting.",
+    ],
+    "time_phases": [
+        "Each phase spans its steps' start to end; a run that never reached a phase does not measure it.",
+    ],
+    "failure_causes": [
+        "A cause is the phase of the first step that failed in a run; one run counts once.",
+    ],
+    "failure_signatures": [
+        "A signature is the failed runs' own log lines with ids and numbers replaced; it is ranked by how much"
+        " more of the window's failed runs show it than of its passing ones.",
+    ],
+    "root_causes": [
+        "A root cause is one distinct failure fingerprint (rc-<scheme>.<tier>-<hash>), minted from the failing"
+        " step's own job log; the pull requests it blocked are the ones it held in the queue.",
+    ],
+    "failing_tests": [
+        "A test's failure rate is its failed runs over its runs that hold a recorded result in this window.",
+    ],
+    "flaky_tests": [
+        "A flaky test passed and failed on the same commit: the code did not change between the two results.",
+    ],
+    "slowest_tests": [
+        "A test's time is the median of its recorded durations in this window.",
+    ],
+    "waits": [
+        "A wait is what a test's poll_until spans waited on, grouped by the resource kind it polled.",
+    ],
+    "test_history": [
+        "One test's failure rate and durations over the window; its runs are the suite runs that hold a"
+        " recorded result for it.",
+    ],
+    "failure_hosts": [
+        "A host is the machine a fleet runner name points at; its pass rate is over the failed runs that name"
+        " a runner.",
+    ],
+    "alerts_history": [
+        "An episode is one alert alive from its active_since to the last poll that saw it; it counts when its"
+        " lifetime overlaps the window.",
+    ],
+    "pull_request_stats": [
+        "Ejection events: GitHub's own removed-from-merge-queue events in the window, the queue's bookkeeping"
+        " removal at merge time excluded; every pull request with queue activity counts, however long ago it"
+        " opened, and the reason classes name what the queue removed each entry for.",
+        "Ejected and re-queued attempts: how the merged pull requests' whole stored queue history ended,"
+        " however long ago those attempts ran.",
+        "Lead time: opening to merge, of the merged pull requests.",
+    ],
+    "pull_requests": [
+        "Each row is one pull request; its attempt counts cover its whole stored queue history, not only the"
+        " window.",
+    ],
+    "list_runs": [
+        "Each row is one workflow run's latest attempt; a merge-queue row's conclusion is the gate job's own,"
+        " not the run-level cancellation GitHub shows.",
+    ],
+    "ci_queue": [
+        "Zombies are queue entries older than the grace with no jobs ever created; they will never run, so"
+        " they are named beside the queued count, not counted inside it.",
+    ],
+}
 # A capture id names the suite whose artifact holds the run's JUnit file:
 # the three E2E suites and the Tests workflow's four integration suites.
-CAPTURE_ID_RULE = "^(vmaas|caas|bmaas|it-fulfillment|it-operator|it-bmf|it-caas)-(?:pr\\d+|main)-\\d+-a\\d+$"
+CAPTURE_ID_RULE = "^(" + "|".join(SUITES) + r")-(?:pr\d+|main)-\d+-a\d+$"
 # A root-cause fingerprint id as the failures document's registry serves it:
 # rc-<scheme>.<tier>-<16 hex> (see rc_fingerprint.py, the id's own module).
 RC_ID_RULE = r"^rc-\d+\.\d+-[0-9a-f]{16}$"
@@ -543,7 +645,9 @@ class Answer:
     window: dict | None
     not_answerable: str
     notes: list[str]
-    # How many rows the source held; rows is at most MAX_ROWS of them.
+    # How many rows the source held; rows is at most MAX_ROWS of them,
+    # except pull_request_detail, whose one PR's history passes through
+    # whole (bounded by its attempts, not by fleet size).
     rows_total: int = field(default=-1)
     # The arguments that ask for the next page of the same window, when
     # there is one: the same call with these added.
@@ -553,6 +657,11 @@ class Answer:
     # for every other tool, whose answer is its rows.
     verdict: str = field(default="")
     sides: dict | None = field(default=None)
+    # What the numbers count, one line per metric: the definition travels
+    # with the answer, so "what is the flake rate" never has to be guessed
+    # from the numbers' names. Empty for the tools whose rows carry their
+    # own meanings (the point tools and the fleet snapshots).
+    definitions: list[str] = field(default_factory=list)
 
     def document(self) -> dict:
         document = {
@@ -565,6 +674,7 @@ class Answer:
             "window": self.window,
             "not_answerable": self.not_answerable,
             "notes": self.notes,
+            "definitions": self.definitions,
         }
         if self.verdict:
             document["verdict"] = self.verdict
@@ -633,21 +743,6 @@ def _need_run_or_sha(arguments: dict, name: str) -> str:
     raise ToolError(f"{name} must be a workflow run number or a 40-hex commit SHA; got {value!r}")
 
 
-END_FORMATS = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_end(value: str) -> datetime | None:
-    """A UTC date or second-precision UTC time: the two spellings the
-    exporter API reads. Anything else would be answered there for a window
-    ending now, which is not the question that was asked."""
-    for pattern in END_FORMATS:
-        try:
-            return datetime.strptime(value, pattern).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
-
-
 def _need_end(arguments: dict, days: int, keep_days: int, store: str, now: datetime | None = None) -> str:
     """The optional window end as the API spells it ("" for now), refused
     unless it is a past moment whose window [end - days, end] lies inside
@@ -656,7 +751,7 @@ def _need_end(arguments: dict, days: int, keep_days: int, store: str, now: datet
     value = arguments.get("end", "")
     if value in ("", None):
         return ""
-    moment = _parse_end(value.strip()) if isinstance(value, str) else None
+    moment = parse_end(value.strip()) if isinstance(value, str) else None
     if moment is None:
         raise ToolError("end must be a UTC date (2026-11-01) or time (2026-11-01T12:00:00Z);"
                         f" got {value!r}")
@@ -692,7 +787,7 @@ def _grafana_vars(pop: dict) -> str:
 def _population_question(kind: str, pop: dict, joiner: str = "of") -> str:
     end = f" ending {pop['end']}" if pop["end"] else ""
     suite = POPULATION_WORDS["suite"] if pop["suite"] == "all" else f"the {pop['suite']} suite"
-    trigger = POPULATION_WORDS["trigger"] if pop["trigger"] == "all" else pop["trigger"]
+    trigger = POPULATION_WORDS["trigger"] if pop["trigger"] == "all" else TRIGGER_WORDS[pop["trigger"]]
     repo = POPULATION_WORDS["repo"] if pop["repo"] == "all" else pop["repo"]
     return f"{kind} {joiner} {suite}'s runs started by {trigger} in {repo}, last {pop['days']} days{end}"
 
@@ -766,6 +861,7 @@ def _insight_tool(name: str, description: str, kind: str,
             not_answerable=not_answerable,
             notes=notes,
             rows_total=total,
+            definitions=DEFINITIONS.get(name, []),
         )
 
     return Tool(
@@ -1104,9 +1200,10 @@ def _list_runs(config: Config, arguments: dict) -> Answer:
         # the same window. A page neither repeats nor skips a run.
         params["before"] = before
     described = (f"{'' if result == 'all' else result + ' '}runs of"
-                 f" {POPULATION_WORDS['suite'] if suite == 'all' else 'the ' + suite + ' suite'}"
+                 f" {'every in-scope suite' if suite == 'all' else 'the ' + suite + ' suite'}"
                  f" in {POPULATION_WORDS['repo'] if repo == 'all' else repo}")
     question = f"{described[0].upper()}{described[1:]}, last {days} days"
+    window_to = parse_end(end) if end else datetime.now(timezone.utc)
     if end:
         # A window ending in the past: the runs of the week a regression
         # started, without paging past everything newer.
@@ -1135,13 +1232,16 @@ def _list_runs(config: Config, arguments: dict) -> Answer:
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/runs?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-runs-home/ci-observe-e28094-runs"
-                     f"?var-days={days}&var-repo={repo}&var-suite={table_suite}&var-result={result}"),
+                     f"?var-days={days}&var-repo={repo}&var-suite={table_suite}&var-result={result}"
+                     + (f"&var-end={urllib.parse.quote(end)}" if end else "")),
         about=None,
-        window=None,
+        window={"window_from": (window_to - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "window_to": window_to.strftime("%Y-%m-%dT%H:%M:%SZ")},
         not_answerable=not_answerable,
         notes=notes,
         rows_total=total,
         next_page=next_page,
+        definitions=DEFINITIONS["list_runs"],
     )
 
 
@@ -1152,10 +1252,14 @@ def _dict_rows(value: object) -> list[dict]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _pull_request_stats(config: Config, arguments: dict) -> Answer:
-    repo = _need_str(arguments, "repo", REPOS)
+def _pull_request_stats(config: Config, arguments: dict, now: datetime | None = None) -> Answer:
+    repo = _need_str(arguments, "repo", ("all", *REPOS))
     days = _need_int(arguments, "days", 1, PRS_MAX_DAYS)
+    now = now or datetime.now(timezone.utc)
+    end = _need_end(arguments, days, PRS_MAX_DAYS, "the pull request store", now)
     params = {"days": str(days), "repo": repo}
+    if end:
+        params["end"] = end
     status, body = fetch_json(config, f"/api/ci-observe/prs?{urllib.parse.urlencode(params)}")
     rows = []
     not_answerable = ""
@@ -1171,17 +1275,24 @@ def _pull_request_stats(config: Config, arguments: dict) -> Answer:
             not_answerable = "the pull request store holds no rows in this window"
     else:
         not_answerable = f"the exporter answered HTTP {status} for the pull request document"
+    window_to = parse_end(end) if end else now
+    window_from = window_to - timedelta(days=days)
+    whose = POPULATION_WORDS["repo"] if repo == "all" else repo
+    question = (f"Pull request numbers of {whose}, last {days} days"
+                + (f" ending {end}" if end else ""))
     return Answer(
-        question=f"Pull request numbers of {repo}, last {days} days",
+        question=question,
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/prs?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
-                     f"?var-days={days}&var-pr_repo={repo}"),
+                     f"?var-days={days}&var-repo={repo}" + (f"&var-end={urllib.parse.quote(end)}" if end else "")),
         about=(body.get("about") or [None])[0] if isinstance(body, dict) else None,
-        window=None,
+        window={"window_from": window_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "window_to": window_to.strftime("%Y-%m-%dT%H:%M:%SZ")},
         not_answerable=not_answerable,
         notes=(list(body.get("notes") or []) if isinstance(body, dict) else []) + notes,
         rows_total=total,
+        definitions=DEFINITIONS["pull_request_stats"],
     )
 
 
@@ -1201,11 +1312,11 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
     """The window's pull requests as rows: number, title, author, when it
     merged, its queue attempts and ejections. This is the "what merged
     around the drop" tool -- the change list behind a pass-rate move."""
-    repo = _need_str(arguments, "repo", REPOS)
+    repo = _need_str(arguments, "repo", ("all", *REPOS))
     days = _need_int(arguments, "days", 1, PRS_MAX_DAYS)
-    state = arguments.get("state")
+    state = arguments.get("state", "all")
     if not isinstance(state, str) or state not in ("all", "merged", "open", "closed"):
-        raise ToolError("state is required: all, merged, open or closed")
+        raise ToolError("state must be all, merged, open or closed")
     now = now or datetime.now(timezone.utc)
     end = _need_end(arguments, days, PRS_MAX_DAYS, "the pull request store", now)
     before = arguments.get("before")
@@ -1217,16 +1328,16 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
             raise ToolError("before must be the next_page.before of the previous answer"
                             " (a moment and a number: 2026-11-06T12:00:00Z|2311)")
         cursor = (match.group(1), int(match.group(2)))
-    window_to = _parse_end(end) if end else now
+    window_to = parse_end(end) if end else now
     window_from = window_to - timedelta(days=days)
-    # The index windows by the same moment from now; a window ending in the
-    # past is fetched back to its start and cut to it here.
-    fetch_days = max(1, math.ceil((now - window_from).total_seconds() / 86400))
-    params = {"days": str(fetch_days), "repo": repo}
+    # The exporter windows the index by the same moment and honors end, so
+    # the document is exactly the window that was asked for.
+    params = {"days": str(days), "repo": repo}
     if end:
-        question = f"{state} pull requests of {repo}, the {days} days before {end}"
-    else:
-        question = f"{state} pull requests of {repo}, last {days} days"
+        params["end"] = end
+    whose = POPULATION_WORDS["repo"] if repo == "all" else repo
+    question = (f"{state} pull requests of {whose}, last {days} days"
+                + (f" ending {end}" if end else ""))
     notes = []
     next_page = None
     status, body = fetch_json(config, f"/api/ci-observe/prs?{urllib.parse.urlencode(params)}")
@@ -1234,9 +1345,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
     total = 0
     not_answerable = ""
     if status == 200 and isinstance(body, dict):
-        low, high = window_from.strftime("%Y-%m-%dT%H:%M:%SZ"), window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
-        every = [row for row in _dict_rows(body.get("pull_requests") or body.get("prs"))
-                 if low <= _pull_request_moment(row) <= high]
+        every = _dict_rows(body.get("pull_requests") or body.get("prs"))
         if state != "all":
             every = [row for row in every if (row.get("state") or "") == state]
         # Latest first, ties by number: the order a cursor pages through, so
@@ -1252,7 +1361,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
             notes.append(f"this page holds {len(rows)} of the {total} pull requests in the window, latest"
                          f" first; the same call with before={next_page['before']} returns the next page")
         if not rows:
-            not_answerable = f"the pull request store holds no {state} pull requests of {repo} in this window"
+            not_answerable = f"the pull request store holds no {state} pull requests of {whose} in this window"
     else:
         not_answerable = f"the exporter answered HTTP {status} for the pull request document"
     keep = ("number", "repo", "title", "author", "state", "opened_at", "merged_at", "closed_at",
@@ -1264,7 +1373,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/prs?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
-                     f"?var-days={days}&var-pr_repo={repo}"),
+                     f"?var-days={days}&var-repo={repo}" + (f"&var-end={urllib.parse.quote(end)}" if end else "")),
         about=(body.get("about") or [None])[0] if isinstance(body, dict) else None,
         window={"window_from": window_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "window_to": window_to.strftime("%Y-%m-%dT%H:%M:%SZ")},
@@ -1272,6 +1381,7 @@ def _pull_requests(config: Config, arguments: dict, now: datetime | None = None)
         notes=notes + (list(body.get("notes") or []) if isinstance(body, dict) else []),
         rows_total=total,
         next_page=next_page,
+        definitions=DEFINITIONS["pull_requests"],
     )
 
 
@@ -1279,7 +1389,7 @@ def _pull_request_detail(config: Config, arguments: dict) -> Answer:
     number = arguments.get("number")
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise ToolError("number is required, the pull request number as an integer")
-    repo = _need_str(arguments, "repo", REPOS)
+    repo = _need_str(arguments, "repo", ("all", *REPOS))
     params = {"number": str(number), "repo": repo}
     status, body = fetch_json(config, f"/api/ci-observe/prs?{urllib.parse.urlencode(params)}")
     rows = []
@@ -1289,8 +1399,13 @@ def _pull_request_detail(config: Config, arguments: dict) -> Answer:
     if status == 200 and isinstance(body, dict):
         every = _dict_rows(body.get("pr")) + _dict_rows(body.get("stages")) + _dict_rows(body.get("attempts"))
         total = len(every)
-        rows, notes = _capped(every, "rows (the pull request, its stages, then its queue attempts)",
-                              "in that order")
+        # No MAX_ROWS cap here: this is one pull request's history, bounded
+        # by its merge-queue attempts rather than by fleet size, and the
+        # document carries all of them. A cap hid a PR's live 15th attempt
+        # behind its stages -- exactly the row a merge-queue investigation
+        # asks for -- and attempts come oldest first, so the cut always
+        # dropped the newest ones.
+        rows = every
         if not rows:
             not_answerable = f"pull request {repo}#{number} is not in the store"
     else:
@@ -1300,7 +1415,7 @@ def _pull_request_detail(config: Config, arguments: dict) -> Answer:
         rows=rows,
         api_url=f"{config.exporter_url}/api/ci-observe/prs?{urllib.parse.urlencode(params)}",
         grafana_url=(f"{config.grafana_url}/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
-                     f"?var-pr_number={number}&var-pr_repo={repo}"),
+                     f"?var-pr_number={number}&var-repo={repo}"),
         about=None,
         window=None,
         not_answerable=not_answerable,
@@ -1351,7 +1466,9 @@ TOOLS.extend([
             "type": "object",
             "properties": {
                 "suite": {"type": "string", "enum": list(POPULATION["suite"]),
-                          "description": "One suite, or all for every in-scope suite (All runs' default)."},
+                          "description": "One suite, or all for the seven in-scope suites; the"
+                                         " netris and stretched suites ci-observe does not cover"
+                                         " are left out (All runs' default)."},
                 "result": {"type": "string", "enum": ["all", *RESULTS]},
                 "repo": {"type": "string", "enum": list(POPULATION["repo"])},
                 "days": {"type": "integer", "minimum": 1, "maximum": RUNS_MAX_DAYS},
@@ -1369,12 +1486,18 @@ TOOLS.extend([
     Tool(
         name="pull_request_stats",
         description="The pull request numbers of a window: lead times, review and queue medians,"
-                    " ejections, reruns (the store keeps 90 days).",
+                    " ejections, reruns (the store keeps 90 days). end moves the window into the"
+                    " past (a UTC date like 2026-11-06 or time like 2026-11-06T12:00:00Z), so the"
+                    " pull-request funnel of the week a regression started is one call.",
         schema={
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "enum": list(REPOS)},
-                "days": {"type": "integer", "minimum": 1, "maximum": PRS_MAX_DAYS},
+                "repo": {"type": "string", "enum": ["all", *REPOS],
+                         "description": "One repository, or all for both."},
+                "days": {"type": "integer", "minimum": 1, "maximum": PRS_MAX_DAYS,
+                         "description": "The window length in days."},
+                "end": {"type": "string",
+                        "description": "window end: a UTC date (2026-11-06) or time (2026-11-06T12:00:00Z)"},
             },
             "required": ["repo", "days"],
         },
@@ -1393,28 +1516,33 @@ TOOLS.extend([
         schema={
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "enum": list(REPOS)},
-                "days": {"type": "integer", "minimum": 1, "maximum": PRS_MAX_DAYS},
-                "state": {"type": "string", "enum": ["all", "merged", "open", "closed"]},
+                "repo": {"type": "string", "enum": ["all", *REPOS],
+                         "description": "One repository, or all for both."},
+                "days": {"type": "integer", "minimum": 1, "maximum": PRS_MAX_DAYS,
+                         "description": "The window length in days."},
+                "state": {"type": "string", "enum": ["all", "merged", "open", "closed"],
+                          "description": "Which pull requests; all when left out."},
                 "end": {"type": "string",
                         "description": "window end: a UTC date (2026-11-06) or time (2026-11-06T12:00:00Z)"},
                 "before": {"type": "string",
                            "description": "the next page: next_page.before of the previous answer"},
             },
-            "required": ["repo", "days", "state"],
+            "required": ["repo", "days"],
         },
         handler=_pull_requests,
     ),
     Tool(
         name="pull_request_detail",
-        description="One pull request: its stages, queue attempts and how each ended, and for a merged"
-                    " pull request who merged it and how (merged_via: queue or person, merged_by: the"
-                    " GitHub merger).",
+        description="One pull request: its stages, every queue attempt and how each ended"
+                    " (the answer carries the whole attempt list, however many), and for a merged"
+                    " pull request who merged it and how (merged_via: queue or person, merged_by:"
+                    " the GitHub merger).",
         schema={
             "type": "object",
             "properties": {
                 "number": {"type": "integer", "description": "The pull request number."},
-                "repo": {"type": "string", "enum": list(REPOS)},
+                "repo": {"type": "string", "enum": ["all", *REPOS],
+                         "description": "One repository, or all to look in both."},
             },
             "required": ["number", "repo"],
         },
@@ -1662,6 +1790,7 @@ def _alerts_history(config: Config, arguments: dict) -> Answer:
         not_answerable=not_answerable,
         notes=notes,
         rows_total=total,
+        definitions=DEFINITIONS["alerts_history"],
     )
 
 
@@ -1682,8 +1811,9 @@ TOOLS.extend([
                     " query step is a sampling artifact this record exists to prevent. The first"
                     " row counts the episodes per alert name. The notes say when the recorder last"
                     " polled, so 'no episodes' never reads as 'recorder not running'. The Grafana"
-                    " link opens Why runs fail over the same window: Grafana shows the window's"
-                    " failures, the record holds the alerts.",
+                    " link opens the CI Fleet Health Overview, whose Alert episodes panel lists"
+                    " the same episodes over the same window: Grafana shows the fleet, the record"
+                    " holds the alerts.",
         schema={
             "type": "object",
             "properties": {
@@ -1809,16 +1939,21 @@ def _verdict(sides: dict[str, list[dict]]) -> tuple[str, list[str]]:
     return "partly", ["; ".join(parts)]
 
 
-def _same_root_cause(config: Config, arguments: dict) -> Answer:
+def _same_root_cause(config: Config, arguments: dict, now: datetime | None = None) -> Answer:
     """Whether two failures are one failure. Each side is a workflow run
     number or a 40-hex SHA, resolved by the failures document over the
-    archive's 90 days to its failed latest-attempt runs (a SHA: every
-    failed run that tested it, any suite). The verdict compares the ids
-    those runs hold (see _verdict); a side that is no failed run of the
-    archive is unknown, and neither side being one refuses the question."""
+    asked window (the archive's whole 90 days by default) to its failed
+    latest-attempt runs (a SHA: every failed run that tested it, any
+    suite). The verdict compares the ids those runs hold (see _verdict);
+    a side that is no failed run of the window is unknown, and neither
+    side being one refuses the question."""
     x = _need_run_or_sha(arguments, "x")
     y = _need_run_or_sha(arguments, "y")
-    pop = {"suite": "all", "trigger": "all", "repo": "all", "days": INSIGHT_MAX_DAYS, "end": ""}
+    now = now or datetime.now(timezone.utc)
+    days = _need_int(arguments, "days", 1, INSIGHT_MAX_DAYS) if "days" in arguments else INSIGHT_MAX_DAYS
+    end = _need_end(arguments, days, INSIGHT_MAX_DAYS, "the suite-run archive", now)
+    pop = {"suite": "all", "trigger": "all", "repo": "all", "days": days, "end": end}
+    window_words = f"the window of the {days} days ending {end or 'now'}"
     status, document, api_url = _fetch_document(config, "failures", pop, extra={"rc_x": x, "rc_y": y})
     not_answerable = _refusals(status, document, "failures")
     sides: dict[str, list[dict]] = {"x": [], "y": []}
@@ -1837,12 +1972,12 @@ def _same_root_cause(config: Config, arguments: dict) -> Answer:
                     sides[row["lookup"]].append(row)
             if not sides["x"] and not sides["y"]:
                 not_answerable = (f"neither {_lookup_label(x)} nor {_lookup_label(y)} is a failed"
-                                  " latest-attempt run of the archive's 90 days")
+                                  f" latest-attempt run of {window_words}")
             elif not sides["x"] or not sides["y"]:
                 empty, value = ("x", x) if not sides["x"] else ("y", y)
                 verdict = "unknown"
-                notes.append(f"{empty} ({_lookup_label(value)}) is not a failed latest-attempt run of the"
-                             " archive's 90 days, so it holds no root cause to compare")
+                notes.append(f"{empty} ({_lookup_label(value)}) is not a failed latest-attempt run of"
+                             f" {window_words}, so it holds no root cause to compare")
             else:
                 verdict, verdict_notes = _verdict(sides)
                 notes += verdict_notes
@@ -1854,7 +1989,8 @@ def _same_root_cause(config: Config, arguments: dict) -> Answer:
             rows, cut = _capped(summaries, "root_causes rows", "the registry's order (heaviest first)")
             notes += cut
     return Answer(
-        question=f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root cause",
+        question=(f"Whether {_lookup_label(x)} and {_lookup_label(y)} failed for the same root cause,"
+                  f" over {window_words}"),
         rows=rows,
         api_url=api_url,
         grafana_url=(f"{config.grafana_url}/d/ci-observe-failures/ci-observe-e28094-why-runs-fail"
@@ -1916,6 +2052,11 @@ TOOLS.extend([
                                      " commit SHA standing for its failed latest-attempt runs."},
                 "y": {"type": ["string", "integer"],
                       "description": "The other side: a workflow run number or a 40-hex commit SHA."},
+                "days": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAX_DAYS,
+                         "description": "The window the sides are resolved in (the archive's whole"
+                                        f" {INSIGHT_MAX_DAYS} days by default)."},
+                "end": {"type": "string",
+                        "description": "window end: a UTC date (2026-11-06) or time (2026-11-06T12:00:00Z)"},
             },
             "required": ["x", "y"],
         },
@@ -1978,7 +2119,7 @@ def handle_rpc(config: Config, payload: dict, now: float) -> tuple[HTTPStatus, d
             return HTTPStatus.OK, {
                 "jsonrpc": "2.0", "id": message_id,
                 "result": {"content": [{"type": "text", "text": str(error)}],
-                           "structuredContent": {"not_answerable": str(error), "rows": []},
+                           "structuredContent": {"error": str(error), "rows": []},
                            "isError": True},
             }
         except ExporterError as error:
@@ -1987,7 +2128,7 @@ def handle_rpc(config: Config, payload: dict, now: float) -> tuple[HTTPStatus, d
             return HTTPStatus.OK, {
                 "jsonrpc": "2.0", "id": message_id,
                 "result": {"content": [{"type": "text", "text": f"not answerable: {error}"}],
-                           "structuredContent": {"not_answerable": str(error), "rows": []},
+                           "structuredContent": {"error": str(error), "rows": []},
                            "isError": True},
             }
         except Exception as error:  # a defect here must be an answer, not a reset connection
@@ -1997,7 +2138,7 @@ def handle_rpc(config: Config, payload: dict, now: float) -> tuple[HTTPStatus, d
             return HTTPStatus.OK, {
                 "jsonrpc": "2.0", "id": message_id,
                 "result": {"content": [{"type": "text", "text": f"the server failed answering: {error!r}"}],
-                           "structuredContent": {"not_answerable": f"the server failed answering: {error!r}",
+                           "structuredContent": {"error": f"the server failed answering: {error!r}",
                                                  "rows": []},
                            "isError": True},
             }

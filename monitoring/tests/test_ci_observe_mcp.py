@@ -460,14 +460,27 @@ def test_the_pull_requests_of_a_past_window_are_its_own(config, web, monkeypatch
     clock = datetime.now(timezone.utc)
     monkeypatch.setattr(mcp, "datetime", type("Fixed", (type(clock),), {"now": staticmethod(lambda tz=None: clock)}))
     end = (clock - timedelta(days=10)).strftime("%Y-%m-%d")
-    start = datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(days=7)
-    fetch = math.ceil((clock - start).total_seconds() / 86400)
-    web.add(f"http://exporter/api/ci-observe/prs?days={fetch}&repo=osac", {"prs": rows, "about": [{}], "notes": []})
+    # _need_end normalizes the bare date to the instant it names; the
+    # exporter windows by that instant and the question carries it.
+    end_instant = (datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                   ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The exporter windows the index by end itself; the tool passes the
+    # window through instead of fetching wide and cutting client-side.
+    window_rows = [rows[1], rows[4], rows[2]]
+    web.add(f"http://exporter/api/ci-observe/prs?days=7&repo=osac&end={urllib.parse.quote(end_instant)}",
+            {"prs": window_rows, "about": [{}], "notes": []})
     answer = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "all", "end": end})
     assert [row["number"] for row in answer["rows"]] == [2, 5, 3]
     assert answer["rows_total"] == 3
+    assert answer["question"] == f"all pull requests of osac, last 7 days ending {end_instant}"
+    assert answer["window"]["window_to"] == end_instant
+    assert answer["window"]["window_from"] == (datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                                               - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     merged = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "state": "merged", "end": end})
     assert [row["number"] for row in merged["rows"]] == [2, 3]
+    # state is optional and defaults to all.
+    default = tool_call(config, "pull_requests", {"repo": "osac", "days": 7, "end": end})
+    assert [row["number"] for row in default["rows"]] == [2, 5, 3]
 
 
 def test_more_than_twenty_pull_requests_page_through_the_same_window(config, web):
@@ -495,6 +508,24 @@ def test_more_than_twenty_pull_requests_page_through_the_same_window(config, web
     assert sorted(seen) == sorted(row["number"] for row in rows), "every pull request once, no repeats"
     with pytest.raises(mcp.ToolError, match="before"):
         mcp.TOOL_BY_NAME["pull_requests"].handler(config, {**arguments, "before": "yesterday"})
+
+
+def test_a_pull_request_detail_carries_every_attempt_however_many(config, web):
+    """The detail is one pull request's history -- bounded by its merge-queue
+    attempts, not by fleet size -- and the document already carries all of
+    them: a 20-row cap hid a PR's live 15th attempt behind its stages, the
+    exact row a merge-queue investigation needs, and attempts come oldest
+    first, so the cut always dropped the newest ones. The answer passes the
+    whole list through; a fleet-sized list keeps its cap."""
+    web.add("http://exporter/api/ci-observe/prs?number=2502&repo=osac",
+            {"pr": {"number": 2502, "repo": "osac"},
+             "stages": [{"stage": f"s{i}"} for i in range(9)],
+             "attempts": [{"attempt": i, "state": "queued" if i == 14 else "done"} for i in range(15)],
+             "notes": []})
+    answer = tool_call(config, "pull_request_detail", {"number": 2502, "repo": "osac"})
+    assert answer["rows_total"] == len(answer["rows"]) == 1 + 9 + 15
+    assert answer["rows"][-1] == {"attempt": 14, "state": "queued"}
+    assert not any("showing" in note for note in answer["notes"])
 
 
 def test_a_failing_tool_is_an_error_answer_not_a_reset_connection(config, monkeypatch):
@@ -566,6 +597,10 @@ def test_a_tool_error_is_an_error_result_not_a_crash(config, web):
     assert status == HTTPStatus.OK
     assert answer["result"]["isError"] is True
     assert "suite is required" in answer["result"]["content"][0]["text"]
+    # A caller mistake is an error, not "not answerable" -- that field is
+    # reserved for the success paths where the data itself cannot say.
+    assert "suite is required" in answer["result"]["structuredContent"]["error"]
+    assert "not_answerable" not in answer["result"]["structuredContent"]
 
 
 def test_a_test_history_question_passes_the_test(config, web):
@@ -586,6 +621,30 @@ def test_pull_request_rows_come_from_the_kpis_and_the_funnel(config, web):
             {"kpis": [{"merged": 10}], "funnel": [{"stage": "review"}], "about": [{}], "notes": []})
     answer = tool_call(config, "pull_request_stats", {"repo": "osac", "days": 30})
     assert answer["rows"] == [{"merged": 10}, {"stage": "review"}]
+
+
+def test_every_metric_answer_names_its_window_and_its_definitions(config, web):
+    """The precision contract: a metric answer carries the window it
+    counted (never None), and the definitions of what its numbers count --
+    so "what is the flake rate" is answered by a number that says what a
+    flake is, of which population, over which days."""
+    web.add("http://exporter/api/ci-observe/prs?days=30&repo=osac",
+            {"kpis": [{"merged": 10}], "funnel": [], "about": [{}], "notes": []})
+    answer = tool_call(config, "pull_request_stats", {"repo": "osac", "days": 30})
+    assert answer["question"].startswith("Pull request numbers of osac, last 30 days")
+    assert answer["window"]["window_to"] > answer["window"]["window_from"]
+    assert any("Ejection events" in line for line in answer["definitions"])
+    assert any("whole stored queue history" in line for line in answer["definitions"])
+
+    web.add("http://exporter/api/ci-observe/health?days=7&suite=vmaas&trigger=flake&repo=osac",
+            {"rows": [{"suite": "vmaas"}], "about": [{}],
+             "window": [{"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}],
+             "notes": []})
+    answer = tool_call(config, "suite_health",
+                       {"suite": "vmaas", "trigger": "flake", "repo": "osac", "days": 7})
+    assert "flake-detection campaigns" in answer["question"]
+    assert answer["window"] == {"window_from": "2026-11-01T00:00:00Z", "window_to": "2026-11-08T00:00:00Z"}
+    assert any("Pass rate" in line for line in answer["definitions"])
 
 
 def test_the_pull_request_numbers_include_the_real_document_kpis(config, web):
@@ -700,8 +759,9 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
         {"repo": "osac-test-infra", "queued": 0, "zombie": 0, "in_progress": 1},
     ]
     assert answer["api_url"] == "http://exporter/api/fleet/queue"
-    # The workflow-metrics dashboard: its panels show the queue depth, the
-    # per-repository queues and the API rate limits the document carries.
+    # The workflow-metrics dashboard: its panels show the per-repository
+    # queues and the API rate limits the document carries; the org-wide
+    # queue depth one click away on Workflow Jobs.
     assert answer["grafana_url"] == "https://grafana/d/osac-workflow-metrics/ci-fleet-e28094-workflow-metrics"
     assert answer["about"] == {"population": "the workflow queue"}
     assert answer["not_answerable"] == ""
@@ -1076,7 +1136,8 @@ def test_root_causes_requires_the_population_like_every_insight_tool(config, web
     web.add("http://exporter/api/ci-observe/failures?days=30&suite=vmaas&trigger=pr&repo=osac",
             registry_document([alpha_row()]))
     answer = tool_call(config, "root_causes", {"days": 30, "suite": "vmaas", "trigger": "pr", "repo": "osac"})
-    assert answer["question"] == "Root causes of the vmaas suite's runs started by pr in osac, last 30 days"
+    assert answer["question"] == ("Root causes of the vmaas suite's runs started by pull requests"
+                                   " (presubmit) in osac, last 30 days")
 
 
 def test_root_causes_picks_one_id_and_cites_the_request_that_did(config, web):
@@ -1147,7 +1208,8 @@ def test_two_runs_holding_one_id_are_the_same_failure(config, web):
         "x": [{"run": 48575184275, "suite": "vmaas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
         "y": [{"run": 48573881162, "suite": "caas", "rc_id": ALPHA_ID, "status": "fingerprinted", "reason": ""}],
     }
-    assert answer["question"] == "Whether run 48575184275 and run 48573881162 failed for the same root cause"
+    assert answer["question"] == ("Whether run 48575184275 and run 48573881162 failed for the same root"
+                                   " cause, over the window of the 90 days ending now")
     assert answer["api_url"] == same_root_cause_url("48575184275", "48573881162")
     assert answer["grafana_url"].endswith("?var-days=90&var-suite=all&var-trigger=all&var-repo=all")
 
@@ -1168,7 +1230,7 @@ def test_a_commit_whose_runs_failed_two_ways_is_partly_the_other_side(config, we
     assert answer["verdict"] == "partly"
     assert f"shared: {ALPHA_ID}; only x: {BETA_ID}" in answer["notes"]
     assert answer["question"] == (f"Whether commit {STORM_SHA[:8]}... and run 103 failed for the same"
-                                  " root cause")
+                                  " root cause, over the window of the 90 days ending now")
 
 
 def test_one_run_without_an_id_makes_the_verdict_unknown_with_its_reason(config, web):
@@ -1201,8 +1263,8 @@ def test_a_side_that_is_no_failed_run_is_unknown(config, web):
             registry_document([alpha_row()], rc_rows=[side("x", 701, ALPHA_ID)]))
     answer = tool_call(config, "same_root_cause", {"x": 701, "y": 799})
     assert answer["verdict"] == "unknown"
-    assert ("y (run 799) is not a failed latest-attempt run of the archive's 90 days, so it holds no root"
-            " cause to compare") in answer["notes"]
+    assert ("y (run 799) is not a failed latest-attempt run of the window of the 90 days ending now, so"
+            " it holds no root cause to compare") in answer["notes"]
 
 
 def test_neither_side_resolving_is_not_answerable(config, web):
@@ -1210,7 +1272,7 @@ def test_neither_side_resolving_is_not_answerable(config, web):
     answer = tool_call(config, "same_root_cause", {"x": 1, "y": 2})
     assert answer["rows"] == [] and "verdict" not in answer
     assert answer["not_answerable"] == ("neither run 1 nor run 2 is a failed latest-attempt run of the"
-                                        " archive's 90 days")
+                                        " window of the 90 days ending now")
     web.add(same_root_cause_url("3", "4"), registry_document([alpha_row()]))
     answer = tool_call(config, "same_root_cause", {"x": 3, "y": 4})
     assert "verdict" not in answer

@@ -63,6 +63,7 @@ jobs:
           python3 -I .github/scripts/netris_lab_apt_test.py
           python3 -I .github/scripts/netris_no_direct_rules_test.py
           python3 -I .github/scripts/netris_storage_tier_scope_test.py
+          python3 -I .github/scripts/load_image_onto_node_test.py
       - name: Shell script tests
         run: |
           set -euo pipefail
@@ -71,6 +72,7 @@ jobs:
           bash .github/scripts/fabric-snapshot-test.sh
           bash .github/scripts/build-components-test.sh
           bash .github/scripts/router_gather_test.sh
+          bash .github/scripts/install-hook-gather-test.sh
           bash .github/scripts/ec2-provision-launch-test.sh
           bash .github/scripts/push-golden-test.sh
 

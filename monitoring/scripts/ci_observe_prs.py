@@ -108,6 +108,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases as phases
+from ci_observe_phases import FilterRefused, parse_end
 import github_credentials
 
 logger = logging.getLogger(__name__)
@@ -234,11 +235,16 @@ MERGE_QUEUE_COMMENT_MAX_CHARS = 240
 
 BOT_LOGIN_RE = re.compile(r"\[bot\]$")
 # Accounts GitHub does not mark as bots that are machines all the same: the CI
-# account that approves, the automated reviewer, the Prow robots. Their
-# reviews, approvals and review requests are not a person's.
+# account that approves, the automated reviewer, the Prow robots, and the
+# merge queue itself -- GitHub's GraphQL names its removals
+# "github-merge-queue" with no "[bot]" suffix, where the REST timeline and
+# the web UI show "github-merge-queue[bot]". Their reviews, approvals and
+# review requests are not a person's, and their queue removals are the
+# queue's doing, not a person's.
 # CI_OBSERVE_MACHINE_ACCOUNTS replaces the list (comma-separated logins); the
 # audit (ci_observe_audit.py) reads the same variable with the same default.
-DEFAULT_MACHINE_ACCOUNTS = "osac-ci-bot,redhat-chai-bot,openshift-ci-robot,openshift-cherrypick-robot"
+DEFAULT_MACHINE_ACCOUNTS = ("osac-ci-bot,redhat-chai-bot,openshift-ci-robot,openshift-cherrypick-robot,"
+                            "github-merge-queue")
 MACHINE_ACCOUNTS = frozenset(
     login.strip().lower()
     for login in os.getenv("CI_OBSERVE_MACHINE_ACCOUNTS", DEFAULT_MACHINE_ACCOUNTS).split(",")
@@ -262,10 +268,21 @@ DERIVATION = {
         "merge_group run until the backfill reads it again."
     ),
     "ejections": (
-        "Removed from the queue, and why, is GitHub's removed-from-merge-queue event and its reason. The "
-        "queue attempts table derives each attempt's outcome from its merge_group runs: Ejected, the entry's "
-        "own runs failed or timed out; Re-queued, the entry was cancelled or replaced by a later one, which "
-        "is what happens behind a failing entry, after a new push or when the pull request is taken out by hand."
+        "Ejected and re-queued count the queue attempts of the merged pull requests, however long ago those "
+        "attempts ran. An attempt's outcome is derived from its merge_group runs: Ejected, the entry's own "
+        "runs failed or timed out; Re-queued, the attempt was cancelled or replaced by a later one, which is "
+        "what happens behind a failing entry, after a new push or when the pull request is taken out by hand."
+    ),
+    "ejection_events": (
+        "Removed from the queue in the window, and by whom, is GitHub's own removed-from-merge-queue event "
+        "with its actor; the queue's bookkeeping removal at merge time is not one. By the queue: "
+        "github-merge-queue[bot] took the entry out, for failed checks or with the batch that could not "
+        "continue. By hand: a person removed it. Every pull request counts -- merged, closed or still open -- "
+        "so an entry ejected today and not re-queued stays counted. The ejected and re-queued attempt counts "
+        "answer a different question: how the merged pull requests' whole queue history ended. The reason "
+        "classes name what the queue removed each entry for, from GitHub's reason text first and the entry's "
+        "own runs when the text is missing: failed checks, timed out, cancelled batch, conflict, other -- "
+        "other keeps the raw text, never a guess."
     ),
     "lifecycle": (
         "The lifecycle walks the pull request's events in order. Draft until ready for review. Waiting for "
@@ -638,6 +655,42 @@ def ejection_kind(conclusion, reason):
 QUEUE_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 QUEUE_TIMEOUT_RE = re.compile(r"timed[ _]out|timeout|exceeded")
 QUEUE_OUTCOME_LABELS = {"ejected": "ejected", "requeued": "re-queued", "passed": "passed"}
+
+# Why an entry left the merge queue, as one word a reader can group by.
+# GitHub's own reason names the first four (a free string on the removal
+# event; "failed checks" is the one it is observed to send), a person
+# removing their entry names the fifth, and "other" keeps the raw text of
+# whatever none of the evidence matched -- never a guess.
+REMOVAL_REASON_LABELS = {
+    "failed_checks": "failed checks",
+    "timeout": "timed out",
+    "cancelled_batch": "cancelled batch",
+    "manual": "by hand",
+    "conflict": "conflict",
+    "other": "other",
+}
+
+
+def removal_reason_class(actor="", reason="", kind="", conclusion=""):
+    """The removal-reason class of one departure from the merge queue.
+
+    The evidence, in the order it is trusted: who removed it (a person is
+    a take-out by hand, whatever the checks said), GitHub's own reason
+    text, the attempt's derived kind, the run conclusion. What none of
+    these names is "other" -- its raw text stays beside it, so a reason
+    the taxonomy does not know reads as itself, not as a guess."""
+    if actor and not is_machine_login(actor):
+        return "manual"
+    reason = " ".join((reason or "").replace("_", " ").split()).lower()
+    if "conflict" in reason or "branch protection" in reason or "protection rule" in reason:
+        return "conflict"
+    if "failed check" in reason or kind == "check_failed" or (conclusion or "") in QUEUE_FAILED_CONCLUSIONS:
+        return "failed_checks"
+    if QUEUE_TIMEOUT_RE.search(reason) or kind == "timed_out" or (conclusion or "") == "timed_out":
+        return "timeout"
+    if (conclusion or "") == "cancelled" or kind == "cancelled" or "cancel" in reason:
+        return "cancelled_batch"
+    return "other"
 
 
 def queue_outcome(attempt):
@@ -1297,6 +1350,11 @@ def lifecycle_facts(events):
     merged = next((event for event in events if event["kind"] == "merged"), None)
 
     def is_the_merge(event):
+        # GitHub stamps the queue's own removal at merge time with reason
+        # "merged"; rows written before the reason was read fall back to
+        # the merge-slack window.
+        if (event.get("detail") or "").strip().lower() == "merged":
+            return True
         if merged is None:
             return False
         gap = parse_iso(merged["at"]) - parse_iso(event["at"])
@@ -1894,7 +1952,8 @@ class CIObservePRs:
                 if stopped:
                     break
                 continue
-            pending = [pr for pr in prs if force or not self._is_stored(repo, pr["number"])]
+            pending = [pr for pr in prs if force or not self._is_stored(repo, pr["number"])
+                       or pr["number"] in self._stored_open_numbers(repo, {pr["number"] for pr in prs})]
             repo_summary["prs_skipped"] = len(prs) - len(pending)
             # merge_group runs are only needed to build attempts for pull
             # requests that are about to be written. No new pull request
@@ -1930,6 +1989,18 @@ class CIObservePRs:
                     stopped = True
                 if stopped:
                     break
+            if not stopped:
+                # -- open pull requests the queue touched ------------------
+                # The listing above is closed pull requests only, so an
+                # open one -- waiting in the queue, or ejected and sitting
+                # out, the exact pull requests "how many were ejected"
+                # asks about -- never reached the store and its removal
+                # events never counted. The queue's own runs name them: a
+                # merge-group branch names the pull request its group was
+                # built around.
+                self._store_open_queue_prs(repo, now, cutoff, repo_summary, summary)
+                if summary.get("stopped_early"):
+                    stopped = True
             if resolved_mode == "full":
                 self._prune(repo, cutoff_iso)
             summary["repos"].append(repo_summary)
@@ -2072,6 +2143,107 @@ class CIObservePRs:
         starts = [start for start in starts if start is not None]
         return max(cutoff, min(starts)) if starts else cutoff
 
+    # How far back the open-pull-request discovery looks for queue runs,
+    # and how long after a stored open pull request's last attempt it
+    # stays refreshed: a removal lands within minutes of the runs it
+    # ended, so a pull request that left the queue is caught, then left
+    # alone until the queue touches it again.
+    QUEUE_ACTIVITY_LOOKBACK = timedelta(hours=6)
+    QUEUE_REFETCH_AFTER_ACTIVITY = timedelta(hours=2)
+
+    def _store_open_queue_prs(self, repo, now, cutoff, repo_summary, summary):
+        """(re)fetch the open pull requests the queue touched recently.
+
+        The closed listing never sees them, so their queue removals -- the
+        events "how many were ejected" asks about -- never reached the
+        store. Discovered from the exporter's own job history, read-only
+        and next to the store: the merge-group runs of the last
+        QUEUE_ACTIVITY_LOOKBACK, whose branch names the pull request each
+        group was built around. A stored open pull request is refreshed
+        only while its last attempt is recent; one that has since merged
+        is the closed listing's to refetch. Counts into repo_summary;
+        never fails the pass -- a failed discovery is logged and retried
+        by the next one."""
+        numbers = self._local_queue_pr_numbers(repo, now - self.QUEUE_ACTIVITY_LOOKBACK)
+        if not numbers:
+            return
+        with self._db() as conn:
+            stored = {
+                row["number"]: row
+                for row in conn.execute(
+                    "SELECT number, state, last_attempt_at FROM pr_events WHERE repo = ? AND number IN "
+                    f"({','.join('?' * len(numbers))})",
+                    (repo, *numbers),
+                )
+            }
+        targets = []
+        for number in numbers:
+            row = stored.get(number)
+            if row is None:
+                targets.append(number)
+            elif row["state"] == "open":
+                last = parse_iso(row["last_attempt_at"] or "")
+                if last is not None and now - last <= self.QUEUE_REFETCH_AFTER_ACTIVITY:
+                    targets.append(number)
+                else:
+                    repo_summary["prs_skipped"] = repo_summary.get("prs_skipped", 0) + 1
+        prs = []
+        for number in targets:
+            response = self._get(f"{API_URL}/repos/{ORG}/{repo}/pulls/{number}")
+            if response is None or not getattr(response, "ok", False):
+                logger.warning("The open queue pull request %s#%s could not be read", repo, number)
+                repo_summary["prs_failed"] = repo_summary.get("prs_failed", 0) + 1
+                continue
+            pr = response.json()
+            if isinstance(pr, dict) and pr.get("state") == "open" and pr.get("number") == number:
+                prs.append(pr)
+        if not prs:
+            return
+        starts = [parse_iso(pr.get("created_at")) for pr in prs]
+        starts = [start for start in starts if start is not None]
+        runs_from = max(cutoff, min(starts)) if starts else now - self.QUEUE_ACTIVITY_LOOKBACK
+        open_runs = self._fetch_merge_group_range(repo, runs_from, now)
+        stored_count = 0
+        for pr in prs:
+            attempts = self._backfill_one(repo, pr, open_runs)
+            if attempts is None:
+                repo_summary["prs_failed"] = repo_summary.get("prs_failed", 0) + 1
+            else:
+                repo_summary["prs_stored"] = repo_summary.get("prs_stored", 0) + 1
+                repo_summary["attempts_stored"] = repo_summary.get("attempts_stored", 0) + attempts
+                stored_count += 1
+            floor = self._budget_floor_reason()
+            if floor:
+                summary["stopped_early"] = f"stopped in {repo} after {stored_count} open queue pull request(s): {floor}"
+                logger.warning(summary["stopped_early"])
+                return
+
+    def _local_queue_pr_numbers(self, repo, since):
+        """The open-queue discovery, from the exporter's own job history:
+        the pull request numbers named by the merge-group runs created
+        since `since`. Read-only and local, so the discovery costs the
+        shared GitHub budget nothing; [] when the history cannot be read
+        (a missing history is no discovery, not an empty queue)."""
+        jobs_db = self._jobs_db_file()
+        if not os.path.exists(jobs_db):
+            return []
+        cutoff = _iso(since)
+        try:
+            with sqlite3.connect(jobs_db, timeout=5) as conn:
+                conn.row_factory = sqlite3.Row
+                branches = [
+                    row["branch"] or ""
+                    for row in conn.execute(
+                        "SELECT branch FROM jobs"
+                        " WHERE repo = ? AND event = 'merge_group' AND run_id != '' AND created_at >= ?",
+                        (repo, cutoff),
+                    )
+                ]
+        except sqlite3.Error as error:
+            logger.warning("The job history read for the open queue discovery of %s failed: %s", repo, error)
+            return []
+        return sorted({merge_queue_pr_number(branch) for branch in branches} - {None})
+
     # -- listing ------------------------------------------------------------
 
     def _fetch_closed_prs(self, repo, cutoff, since):
@@ -2201,6 +2373,26 @@ class CIObservePRs:
                 promoted, PROMOTED_RECORD_VERSION, RECORD_VERSION,
             )
         return promoted
+
+    def _stored_open_numbers(self, repo, numbers):
+        """The stored rows that still read open. The open-queue path wrote
+        them; once GitHub shows them closed, the closed listing must
+        refetch them -- a row left open forever would read as a pull
+        request that never landed."""
+        if not numbers:
+            return set()
+        try:
+            with self._db() as conn:
+                return {
+                    row["number"]
+                    for row in conn.execute(
+                        "SELECT number FROM pr_events WHERE repo = ? AND state = 'open' AND number IN "
+                        f"({','.join('?' * len(numbers))})",
+                        (repo, *numbers),
+                    )
+                }
+        except sqlite3.Error:
+            return set()
 
     def _is_stored(self, repo, number):
         """Whether the pull request is stored in the current record format,
@@ -2877,22 +3069,45 @@ class CIObservePRs:
 
         ?number=<n>[&repo=<name>]  one pull request: its row, its stages and
                                    its queue attempts
-        ?days=<n>                  the index: recent pull requests and the
-                                   stage funnel (median and p95 per stage)
+        ?days=<n>[&end=<date|time>]  the index: the pull requests of the
+                                   window and the stage funnel (median and
+                                   p95 per stage). Without end the window
+                                   ends now; with it, the days before that
+                                   moment. Refused, not clamped, when days
+                                   or end name a window the store cannot
+                                   answer: a clamped window would pass for
+                                   the one that was asked for.
 
         `now` pins "how fresh is this" for a test; the endpoint leaves it
         at the request time.
         """
         now = now or datetime.now(UTC)
-        days = _param(params, "days")
-        try:
-            days = int(days) if days else DEFAULT_INDEX_DAYS
-        except ValueError:
-            days = DEFAULT_INDEX_DAYS
-        days = max(1, min(days, PRS_HISTORY_DAYS))
+        days_raw = (_param(params, "days") or str(DEFAULT_INDEX_DAYS)).strip()
+        if not days_raw.isdigit() or not 1 <= int(days_raw) <= PRS_HISTORY_DAYS:
+            raise FilterRefused(f"days must be a whole number from 1 to {PRS_HISTORY_DAYS} (the store keeps"
+                                f" {PRS_HISTORY_DAYS} days); got {days_raw!r}")
+        days = int(days_raw)
+        end_raw = (_param(params, "end")).strip()
+        window_to = now
+        if end_raw:
+            parsed = parse_end(end_raw)
+            if parsed is None:
+                raise FilterRefused(f"end {end_raw!r} is neither a date (2026-11-06) nor a UTC time"
+                                    " (2026-11-06T12:00:00Z)")
+            if parsed > now:
+                raise FilterRefused(f"end {end_raw!r} is in the future; leave end out for a window ending now")
+            window_start = parsed - timedelta(days=days)
+            if window_start < now - timedelta(days=PRS_HISTORY_DAYS):
+                raise FilterRefused(f"the window {window_start:%Y-%m-%d %H:%M} to {parsed:%Y-%m-%d %H:%M} UTC"
+                                    f" starts before the {PRS_HISTORY_DAYS} days the store keeps; move end"
+                                    " forward or shorten days")
+            window_to = parsed
 
         number = _param(params, "number")
         if number:
+            if end_raw:
+                raise FilterRefused("end names a window; one pull request has no window -- drop end or drop"
+                                    " number")
             try:
                 number = int(number)
             except ValueError:
@@ -2906,7 +3121,12 @@ class CIObservePRs:
                 )
             if not os.path.exists(self.db_file):
                 return self._empty_number_document(number, days, now)
-            return self.pr_document(number, _param(params, "repo"), days, now)
+            repo = _param(params, "repo")
+            # "all" searches both repositories: the number pins the pull
+            # request, the repository only narrows where it is looked for.
+            if repo.lower() == "all":
+                repo = ""
+            return self.pr_document(number, repo, days, now)
         if not os.path.exists(self.db_file):
             return self._empty_index_document(days, now)
         repo = _param(params, "repo")
@@ -2918,8 +3138,9 @@ class CIObservePRs:
             author = ""
         wgs = wgs_filter(_param(params, "wgs"))
         return self._cached_index(
-            (days, repo, author, wgs, int(now.timestamp() // INDEX_CACHE_SECONDS)),
-            lambda: self.index_document(days, now, repo or None, author=author or None, wgs=wgs or None),
+            (days, repo, author, wgs, window_to, int(now.timestamp() // INDEX_CACHE_SECONDS)),
+            lambda: self.index_document(days, now, repo or None, author=author or None, wgs=wgs or None,
+                                        window_to=window_to),
         )
 
     def _cached_index(self, key, build):
@@ -3109,20 +3330,24 @@ class CIObservePRs:
             "message": message,
         }
 
-    def _about(self, now, days, repo, notes, freshness):
+    def _about(self, now, days, repo, notes, freshness, window_to=None):
         """The page's "About these numbers" row, as the run pages have it:
         what is counted, the window, what is missing, the data's age and the
-        last check against GitHub (ci_observe_audit.py)."""
+        last check against GitHub (ci_observe_audit.py). The window is the
+        one that was asked for (`window_to`, now when ungiven); the data's
+        age is against the request time, so a past window never reads as
+        stale data."""
         audit = phases.read_audit_summary(os.path.join(os.path.dirname(self.db_file), phases.AUDIT_FILE_NAME))
         checked, found = phases.audit_lines(audit, now, "prs")
         missing = [*notes, *found]
+        window_to = window_to or now
         return [{
             "population": (
                 f"Pull requests of {repo or 'every repository'} merged or closed in the window, as the ten-minute "
                 "backfill read them from GitHub. Reviews by bots and by the machine accounts "
                 "CI_OBSERVE_MACHINE_ACCOUNTS names are not human reviews."
             ),
-            "window": f"{now - timedelta(days=days):%Y-%m-%d %H:%M} to {now:%Y-%m-%d %H:%M} UTC",
+            "window": f"{window_to - timedelta(days=days):%Y-%m-%d %H:%M} to {window_to:%Y-%m-%d %H:%M} UTC",
             "missing": "; ".join(missing) or "Nothing is missing in this window.",
             "sources": f"{freshness['message']} {checked}",
             "generated_at": _iso(now),
@@ -3218,7 +3443,7 @@ class CIObservePRs:
             "source": "live",
         }
 
-    def _live_detail(self, repo, number, runs, now):
+    def _live_detail(self, repo, number, runs, days, now):
         """A cached, read-only look at one pull request the backfill has not
         stored.
 
@@ -3250,7 +3475,21 @@ class CIObservePRs:
         # A live pull request is still moving. The page needs one "now" so an
         # open stage ends where its stat says it ends.
         record["as_of"] = _iso(now)
-        merge_runs = [run for run in runs if run.get("event") == "merge_group"]
+        # The queue attempts come from every merge_group run of this pull
+        # request the job history holds -- every workflow of each entry,
+        # grouped and classified exactly as the backfill stores them -- not
+        # from the E2E rows alone, which made a cancelled or CI-only-failed
+        # entry read as passed, or vanish.
+        merge_rows = self._merge_group_rows_for_pr(repo, number, days, now)
+        if merge_rows is None:
+            live_attempts = []
+            record["queue_history_unavailable"] = (
+                "the job history could not be read, so this pull request's live queue attempts are unknown"
+            )
+        else:
+            live_attempts = self._build_attempts(repo, number, merge_rows, timeline)
+        record["_live_attempts"] = live_attempts
+        merge_runs = merge_rows or []
         if merge_runs:
             record["queued_at"] = min(run["created_at"] for run in merge_runs)
             done = max((run.get("done_at_ms") or 0) for run in merge_runs)
@@ -3268,7 +3507,6 @@ class CIObservePRs:
         # query when the API object can post; without it the merge-queue
         # entries come from the queue runs the job history holds.
         graph = self._fetch_lifecycle(repo, number)
-        live_attempts = self._attempts_from_runs(repo, number, runs)
         record["events"] = self._apply_lifecycle(record, live, timeline, reviews, commits, graph, live_attempts, now)
         # Review ends at the final approval, which the lifecycle gives: the
         # last approval before the queue, or the latest one so far.
@@ -3287,60 +3525,63 @@ class CIObservePRs:
         record["source"] = "live"
         return self._remember_live(key, record, "")
 
-    def _attempts_from_runs(self, repo, number, runs):
-        """Queue history for a pull request the backfill has not stored,
-        derived from the merge_group runs the job history already holds.
+    def _merge_group_rows_for_pr(self, repo, number, days, now):
+        """Every merge_group run of this pull request, every workflow, from
+        the exporter's job history.
 
-        The run conclusion is the only ejection signal here; the comment
-        GitHub leaves on the pull request is read when the backfill stores
-        it after the pull request ends.
-        """
-        groups = {}
-        for run in runs:
-            if run.get("event") != "merge_group":
+        The live read builds an open pull request's queue attempts from
+        these rows the way the backfill does -- an entry's CI, jira and
+        dashboard rows included. The E2E rows alone, which the live path
+        used before, made an entry that only its CI run failed read as
+        passed, and one whose suites never started vanish. [] when the
+        history holds none; None when it could not be read -- an unread
+        history is unknown attempts, not none."""
+        jobs_db = self._jobs_db_file()
+        if not repo:
+            return []
+        if not os.path.exists(jobs_db):
+            return []
+        cutoff = _iso(now - timedelta(days=max(1, days)))
+        try:
+            with sqlite3.connect(jobs_db, timeout=5) as conn:
+                conn.row_factory = sqlite3.Row
+                stored = conn.execute(
+                    "SELECT run_id, workflow, display_name, branch, status, conclusion, url,"
+                    " created_at, updated_at, run_attempt, head_sha"
+                    " FROM jobs"
+                    " WHERE repo = ? AND event = 'merge_group' AND run_id != '' AND created_at >= ?"
+                    " ORDER BY created_at, id",
+                    (repo, cutoff),
+                ).fetchall()
+        except sqlite3.Error as error:
+            logger.warning("The job history read for %s#%s failed: %s", repo, number, error)
+            return None
+        rows = []
+        for row in stored:
+            # The branch names this pull request only when it is the entry
+            # the group was built around; batch-mates' rows stay out, as
+            # they do in the stored path's own filtering.
+            if merge_queue_pr_number(row["branch"] or "") != number:
                 continue
-            branch = run.get("branch") or ""
-            head_sha = run.get("head_sha") or ""
-            # One queue entry starts several workflows at the same branch and
-            # commit. The run id only separates a run that has neither.
-            key = (branch, head_sha) if branch and head_sha else (branch, head_sha, run.get("run_id") or "")
-            groups.setdefault(key, []).append(run)
-        ordered = sorted(groups.values(), key=lambda group: min(run.get("created_at") or "" for run in group))
-        attempts = []
-        for group in ordered:
-            group = sorted(group, key=lambda run: run.get("created_at") or "")
-            conclusion = _entry_conclusion(group)
-            ejected = bool(conclusion) and conclusion not in ("success", "skipped", "neutral")
-            done = max((run.get("done_at_ms") or 0) for run in group)
-            run_ids = [str(run.get("run_id") or "") for run in group if run.get("run_id")]
-            attempts.append(
+            run_id = str(row["run_id"] or "")
+            updated = parse_iso(row["updated_at"] or "")
+            rows.append(
                 {
-                    "repo": repo,
-                    "number": number,
-                    "run_id": int(run_ids[0]) if run_ids else 0,
-                    "run_number": None,
-                    "run_attempt": group[0].get("run_attempt") or 1,
-                    "branch": group[0].get("branch") or "",
-                    "head_sha": group[0].get("head_sha") or "",
-                    "run_ids": json.dumps(run_ids),
-                    "conclusion": conclusion,
-                    "started_at": group[0].get("created_at") or "",
-                    "completed_at": _iso_from_ms(done) if done else "",
-                    "duration_seconds": seconds_between(
-                        group[0].get("created_at"), _iso_from_ms(done) if done else None
-                    ),
-                    "url": group[0].get("url") or "",
-                    "ejected": int(ejected),
-                    "ejection_reason": f"merge queue run concluded {conclusion}" if ejected else "",
-                    "ejection_kind": ejection_kind(conclusion, "") if ejected else "",
-                    "reason_source": "run" if ejected else "",
-                    "comment_url": "",
-                    "comment_author": "",
-                    "comment_at": "",
-                    "fetched_at": _utc_now(),
+                    "id": int(run_id) if run_id.isdigit() else 0,
+                    "name": row["display_name"] or row["workflow"] or "",
+                    "head_branch": row["branch"] or "",
+                    "head_sha": row["head_sha"] or "",
+                    "status": row["status"] or "",
+                    "conclusion": row["conclusion"] or "",
+                    "run_attempt": row["run_attempt"] or 1,
+                    "run_started_at": None,
+                    "created_at": row["created_at"] or "",
+                    "updated_at": row["updated_at"] or "",
+                    "done_at_ms": int(updated.timestamp() * 1000) if updated else 0,
+                    "html_url": row["url"] or "",
                 }
             )
-        return attempts
+        return rows
 
     def _jobs_db_file(self):
         """The exporter's job history, next to prs.db. Read-only."""
@@ -3507,7 +3748,7 @@ class CIObservePRs:
         live_error = ""
         if row is None:
             if repo:
-                live, live_error = self._live_detail(repo, number, runs, now)
+                live, live_error = self._live_detail(repo, number, runs, days, now)
             else:
                 live, live_error = None, "no repository was given, so there was no live lookup"
             if live is not None:
@@ -3534,7 +3775,13 @@ class CIObservePRs:
             if pr["age_seconds"] is None:
                 pr["age_seconds"] = seconds_between(pr["opened_at"], _iso(now))
             if row is None:
-                attempts = self._attempts_from_runs(repo, number, runs)
+                # The live read built the attempts from every merge_group run
+                # of this pull request -- the same grouping and
+                # classification the backfill stores.
+                attempts = pr.pop("_live_attempts", [])
+                unavailable = pr.pop("queue_history_unavailable", "")
+                if unavailable:
+                    notes.append(unavailable)
                 pr["queue_history"] = "present" if attempts else "none"
                 pr["fetched_at"] = _utc_now()
                 if pr.get("state") == "open":
@@ -3650,24 +3897,29 @@ class CIObservePRs:
             f"The daily full pass retries it; the next backfill run is by {freshness['next_run_at']}."
         )
 
-    def index_document(self, days, now=None, repo=None, author=None, wgs=None):
+    def index_document(self, days, now=None, repo=None, author=None, wgs=None, window_to=None):
         """Every pull request of the window, and what they have in common.
 
         `author` keeps one author's pull requests; `wgs` keeps the ones that
         needed that many working groups ("0", "1", "2", "3plus", or
         "unknown" for rows not read with the lifecycle yet). `authors`
         lists every author of the window and repository before either
-        filter, so the author drop-down never empties itself."""
+        filter, so the author drop-down never empties itself. `window_to`
+        is the window's end -- now when ungiven, a past moment when the
+        caller asked for one; freshness and the data's age stay on `now`,
+        so a past window never reads as stale data."""
         now = now or datetime.now(UTC)
-        cutoff = _iso(now - timedelta(days=days))
+        window_to = window_to or now
+        cutoff, cutoff_to = _iso(window_to - timedelta(days=days)), _iso(window_to)
         with self._db() as conn:
             rows = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM pr_events WHERE COALESCE(merged_at, closed_at, opened_at) >= ? "
+                    "AND COALESCE(merged_at, closed_at, opened_at) <= ? "
                     + ("AND repo = ? " if repo else "")
                     + "ORDER BY COALESCE(merged_at, closed_at, opened_at) DESC",
-                    (cutoff, repo) if repo else (cutoff,),
+                    (cutoff, cutoff_to, repo) if repo else (cutoff, cutoff_to),
                 )
             ]
             attempts = {}
@@ -3682,16 +3934,51 @@ class CIObservePRs:
                 if key in pr_keys:
                     attempts.setdefault(key, []).append(dict(attempt))
 
+            # Ejection events answer "how many were ejected in this
+            # window": GitHub's own removed-from-merge-queue events, the
+            # queue's bookkeeping removal at merge time excluded. Every
+            # pull request with queue activity in the window counts --
+            # merged, closed or still open, however long ago it opened,
+            # because a pull request ejected today was in the queue today,
+            # whatever its detail page's own window shows. The kpis'
+            # ejected and re-queued attempt counts answer a different
+            # question: how the merged pull requests' whole stored queue
+            # history ended, inside this window or many attempts before it.
+            removals = []
+            for event in conn.execute(
+                "SELECT t.repo, t.number, t.at, t.actor, t.detail, e.author, e.wgs_required, e.merged_at "
+                "FROM pr_timeline t LEFT JOIN pr_events e ON e.repo = t.repo AND e.number = t.number "
+                "WHERE t.kind = 'dequeued' AND t.at >= ? AND t.at <= ?" + (" AND t.repo = ?" if repo else ""),
+                (cutoff, cutoff_to, repo) if repo else (cutoff, cutoff_to),
+            ):
+                merged_at = parse_iso(event["merged_at"]) if event["merged_at"] else None
+                removed_at = parse_iso(event["at"])
+                # GitHub stamps the queue's own removal at merge time with
+                # reason "merged"; rows written before the reason was read
+                # fall back to the merge-slack window.
+                reason_is_merge = (event["detail"] or "").strip().lower() == "merged"
+                if reason_is_merge or (
+                    merged_at is not None and removed_at is not None
+                    and timedelta(0) <= merged_at - removed_at <= QUEUE_MERGE_SLACK
+                ):
+                    continue
+                removals.append(dict(event))
+
         authors = _authors(rows)
         if author:
             rows = [row for row in rows if (row.get("author") or "") == author]
+            removals = [event for event in removals if (event.get("author") or "") == author]
         if wgs:
             rows = [
                 row for row in rows
                 if (wg_group(row.get("wgs_required")) or "unknown") == wgs
             ]
+            removals = [
+                event for event in removals
+                if (wg_group(event.get("wgs_required")) or "unknown") == wgs
+            ]
         funnel = _funnel(rows)
-        kpis = _kpis(rows, attempts)
+        kpis = _kpis(rows, attempts, removals)
         weekly = _weekly(rows)
         prs = []
         for row in rows:
@@ -3720,7 +4007,7 @@ class CIObservePRs:
             # above it as it was.
             row["detail_url"] = (
                 "/d/ci-observe-pull-requests/ci-observe-e28094-pull-requests"
-                f"?var-pr_repo={quote(row['repo'], safe='')}&var-pr_number={row['number']}&var-days={days}"
+                f"?var-repo={quote(row['repo'], safe='')}&var-pr_number={row['number']}&var-days={days}"
                 f"&var-pr_author={quote(author, safe='') if author else '$__all'}&var-wgs={wgs or 'all'}"
             )
             # The Pull requests page turns this list into a drop-down. The
@@ -3734,7 +4021,7 @@ class CIObservePRs:
                 row["lines_display"] = ""
             prs.append(row)
 
-        views = across_prs(prs, now, days)
+        views = across_prs(prs, window_to, days)
         # The raw lifecycle columns are the views' input; the list does not
         # show them, and every panel of the page fetches this document.
         for row in prs:
@@ -3762,7 +4049,7 @@ class CIObservePRs:
                 + "."
             )
         return {
-            "about": self._about(now, days, repo, notes, freshness),
+            "about": self._about(now, days, repo, notes, freshness, window_to),
             "mode": "index",
             "generated_at": _utc_now(),
             "days": days,
@@ -3950,7 +4237,7 @@ def _share(flags):
     return round(sum(1 for flag in flags if flag) / len(flags), 4) if flags else None
 
 
-def _kpis(rows, attempts):
+def _kpis(rows, attempts, removals=()):
     """The one row of headline numbers for the pull requests in the window.
 
     Lead times use the merged pull requests only: a closed pull request has
@@ -3958,6 +4245,13 @@ def _kpis(rows, attempts):
     measured"), never 0. Rows stored before the second record format have
     no rebase or E2E counts, so those numbers cover the rows that do, and
     `measured_prs` says how many.
+
+    `removals` are the window's ejection events -- GitHub's removed-from-
+    merge-queue events with the merge's own bookkeeping removal excluded,
+    every pull request counted, not only the merged ones. They answer "how
+    many were ejected in this window"; `ejected_attempts` and
+    `requeued_attempts` answer how the merged pull requests' whole stored
+    queue history ended, however long ago that was.
     """
     merged = [row for row in rows if row.get("state") == "merged"]
     measured = [row for row in merged if (row.get("record_version") or 1) >= COUNTS_RECORD_VERSION]
@@ -3971,6 +4265,24 @@ def _kpis(rows, attempts):
 
     def queued(row):
         return bool(attempts.get((row["repo"], row["number"])))
+
+    queue_removals = 0
+    manual_removals = 0
+    removed_prs = set()
+    reason_counts = {name: 0 for name in REMOVAL_REASON_LABELS}
+    for event in removals:
+        removed_prs.add((event["repo"], event["number"]))
+        # github-merge-queue[bot] removes an entry for failed checks or
+        # with the batch that could not continue; a person removing an
+        # entry is a take-out by hand. The runs-derived fallback events
+        # carry no actor, and they are the queue's doing too.
+        if event.get("actor") and not is_machine_login(event["actor"]):
+            manual_removals += 1
+        else:
+            queue_removals += 1
+        reason_counts[removal_reason_class(
+            actor=event.get("actor") or "", reason=event.get("detail") or ""
+        )] += 1
 
     lead = sorted(row["total_seconds"] for row in merged if row.get("total_seconds") is not None)
     ran_e2e = [row for row in measured if (row.get("e2e_runs") or 0) > 0]
@@ -4005,8 +4317,16 @@ def _kpis(rows, attempts):
         ),
         "queued_share": _share(queued(row) for row in merged),
         "ejected_share": _share(ejected(row) for row in merged if queued(row)),
-        "ejections": sum(outcomes(row).count("ejected") for row in merged),
-        "requeues": sum(outcomes(row).count("requeued") for row in merged),
+        "ejected_attempts": sum(outcomes(row).count("ejected") for row in merged),
+        "requeued_attempts": sum(outcomes(row).count("requeued") for row in merged),
+        "ejection_events": queue_removals + manual_removals,
+        "ejection_events_queue": queue_removals,
+        "ejection_events_manual": manual_removals,
+        "ejection_events_prs": len(removed_prs),
+        # The reason classes: by hand is the manual count above; the rest
+        # name what the queue removed each entry for.
+        **{f"ejection_events_{name}": reason_counts[name]
+           for name in REMOVAL_REASON_LABELS if name != "manual"},
         "commits_median": _median(row.get("commit_count") for row in merged),
         "rebased_share": _share(
             (row.get("force_push_count") or 0) > 0 for row in measured if row.get("force_push_count") is not None
@@ -4475,6 +4795,13 @@ def _attempt_out(row):
     attempt["ejected"] = outcome == "ejected"
     attempt["ejection"] = "ejected" if attempt["ejected"] else "not ejected"
     attempt["queue_outcome"] = QUEUE_OUTCOME_LABELS[outcome]
+    # Why the entry left, as one class a reader can group by: GitHub's own
+    # reason when the removal event was read, else the attempt's derived
+    # kind and the run conclusion. The raw text stays in ejection_reason.
+    attempt["removal_reason"] = REMOVAL_REASON_LABELS[removal_reason_class(
+        actor="", reason=attempt.get("ejection_reason") or "",
+        kind=attempt.get("ejection_kind") or "", conclusion=attempt.get("conclusion") or ""
+    )] if outcome != "passed" else ""
     attempt["why"] = _short_reason(attempt.get("ejection_reason") or attempt.get("ejection_kind") or "")
     attempt["why_url"] = attempt.get("comment_url") or attempt["run_url"]
     # The store does not know Tempo. The exporter fills capture_url from the

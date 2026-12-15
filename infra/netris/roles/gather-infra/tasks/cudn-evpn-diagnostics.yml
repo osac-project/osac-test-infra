@@ -68,7 +68,10 @@
         key_value = re.compile(r"^(\s*(?:[-{,]\s*)?([^:=\n]+?)\s*[:=]\s*)(.*)$")
         block_indent = None
         private_key = False
-        for raw in sys.stdin:
+        # Read all input before printing: Ansible writes the whole stdin before it
+        # reads stdout, so printing while reading deadlocks once both pipes fill
+        # (about 140 KB), and the gather step then hits its 10-minute timeout.
+        for raw in sys.stdin.readlines():
             line = raw.rstrip("\r\n")
             stripped = line.lstrip(" \t")
             indent = len(line) - len(stripped)
@@ -85,8 +88,7 @@
                 private_key = "-----END " not in line
                 continue
             # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
-            # such a line holds no key, so skip the match. Before this, the FRR
-            # summary redaction ran into the gather step's 10-minute timeout.
+            # such a line holds no key, so skip the match.
             match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()
@@ -229,7 +231,10 @@
         key_value = re.compile(r"^(\s*(?:[-{,]\s*)?([^:=\n]+?)\s*[:=]\s*)(.*)$")
         block_indent = None
         private_key = False
-        for raw in sys.stdin:
+        # Read all input before printing: Ansible writes the whole stdin before it
+        # reads stdout, so printing while reading deadlocks once both pipes fill
+        # (about 140 KB), and the gather step then hits its 10-minute timeout.
+        for raw in sys.stdin.readlines():
             line = raw.rstrip("\r\n")
             stripped = line.lstrip(" \t")
             indent = len(line) - len(stripped)
@@ -246,8 +251,7 @@
                 private_key = "-----END " not in line
                 continue
             # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
-            # such a line holds no key, so skip the match. Before this, the FRR
-            # summary redaction ran into the gather step's 10-minute timeout.
+            # such a line holds no key, so skip the match.
             match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()
@@ -385,7 +389,10 @@
         key_value = re.compile(r"^(\s*(?:[-{,]\s*)?([^:=\n]+?)\s*[:=]\s*)(.*)$")
         block_indent = None
         private_key = False
-        for raw in sys.stdin:
+        # Read all input before printing: Ansible writes the whole stdin before it
+        # reads stdout, so printing while reading deadlocks once both pipes fill
+        # (about 140 KB), and the gather step then hits its 10-minute timeout.
+        for raw in sys.stdin.readlines():
             line = raw.rstrip("\r\n")
             stripped = line.lstrip(" \t")
             indent = len(line) - len(stripped)
@@ -402,8 +409,7 @@
                 private_key = "-----END " not in line
                 continue
             # key_value is slow (cubic) on a long run of spaces with no ':' or '=';
-            # such a line holds no key, so skip the match. Before this, the FRR
-            # summary redaction ran into the gather step's 10-minute timeout.
+            # such a line holds no key, so skip the match.
             match = key_value.match(line) if (":" in line or "=" in line) else None
             if match and sensitive.search(match.group(2)):
                 value = match.group(3).strip()

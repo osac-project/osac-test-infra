@@ -454,7 +454,7 @@ catalog and `all.yml` list different keys.
 | `ocp_underlay_server_port` | `eth10` | `configure-netris`, `deploy-infra` |
 | `ocp_underlay_leaf_index` | `1` | `configure-cudn-evpn`, `deploy-infra`, `netris-lab` |
 | `ocp_underlay_leaf_port` | `swp1s0` | `deploy-infra` |
-| `ocp_underlay_p2p_cidr` | `192.0.2.0/31` | `configure-cudn-evpn`, `deploy-infra`, `netris-lab`, `setup-vmaas playbook` |
+| `ocp_underlay_p2p_cidr` | `192.0.2.0/30` | `configure-cudn-evpn`, `deploy-infra`, `netris-lab`, `setup-vmaas playbook` |
 | `ocp_underlay_ocp_asn` | `4209999999` | `configure-cudn-evpn`, `deploy-infra`, `netris-lab` |
 | `osac_external_ip_pool_cidr` | `198.51.100.24/29` | `create-caas`, `deploy-infra`, `setup-caas` |
 | `osac_external_ip_pool_name` | `netris-lab-public` | `setup-caas` |

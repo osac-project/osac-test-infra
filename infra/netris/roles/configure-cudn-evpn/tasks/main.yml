@@ -214,7 +214,7 @@
         that:
           - _ocp_evpn_node_names | length == 1
         fail_msg: >-
-          This role configures one direct OCP-to-Netris /31 peer and one node-specific
+          This role configures one direct OCP-to-Netris /30 peer and one node-specific
           VTEP address. It refuses multi-node clusters. Observed node count={{
           _ocp_evpn_node_names | length }}, nodes={{ _ocp_evpn_node_names }}.
           No cluster configuration was changed.
@@ -226,7 +226,7 @@
           - ocp_underlay_enabled | bool
         fail_msg: >-
           ocp_underlay_enabled is false. Enable and verify h00's existing eth10 to
-          ns-leaf-1 swp1s0 link and its single-node /31 contract before configuring CUDN EVPN.
+          ns-leaf-1 swp1s0 link and its single-node /30 contract before configuring CUDN EVPN.
           No cluster configuration was changed.
       tags: [cudn_evpn]
 
@@ -367,9 +367,9 @@
       ansible.builtin.assert:
         that:
           - ocp_underlay_p2p_cidr | ansible.utils.ipv4('net') | default('', true) | length > 0
-          - ocp_underlay_p2p_cidr | ansible.utils.ipaddr('prefix') | int == 31
+          - ocp_underlay_p2p_cidr | ansible.utils.ipaddr('prefix') | int == 30
         fail_msg: >-
-          ocp_underlay_p2p_cidr must be a valid IPv4 /31 point-to-point network;
+          ocp_underlay_p2p_cidr must be a valid IPv4 /30 point-to-point network;
           observed {{ ocp_underlay_p2p_cidr }}. No cluster configuration was changed.
       tags: [cudn_evpn]
 
@@ -400,7 +400,8 @@
 
     - name: Derive the single-node underlay endpoints and selected leaf ASN
       ansible.builtin.set_fact:
-        _ocp_evpn_ocp_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('0') | ansible.utils.ipaddr('address') }}"
+        _ocp_evpn_ocp_cidr: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('2') }}"
+        _ocp_evpn_ocp_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('2') | ansible.utils.ipaddr('address') }}"
         _ocp_evpn_leaf_ip: "{{ ocp_underlay_p2p_cidr | ansible.utils.ipaddr('1') | ansible.utils.ipaddr('address') }}"
         _ocp_evpn_leaf_asn: "{{ (ocp_evpn_netris_leaf_asn_start | int) + (ocp_underlay_leaf_index | int) }}"
         _ocp_evpn_vtep_node_ip: "{{ ocp_evpn_vtep_node_ip_cidr | ansible.utils.ipaddr('address') }}"
@@ -422,13 +423,13 @@
           - not (ocp_evpn_vtep_cidr | ansible.utils.network_in_network(ocp_underlay_p2p_cidr))
           - not (ocp_underlay_p2p_cidr | ansible.utils.network_in_network(ocp_evpn_vtep_cidr))
         fail_msg: >-
-          The /31 endpoints must be distinct, the selected leaf and OCP ASNs must be
+          The /30 endpoints must be distinct, the selected leaf and OCP ASNs must be
           distinct valid 32-bit values, and the reserved VTEP range must not overlap
-          the /31. Observed OCP IP={{ _ocp_evpn_ocp_ip }},
+          the /30. Observed OCP IP={{ _ocp_evpn_ocp_ip }},
           leaf IP={{ _ocp_evpn_leaf_ip }},
           OCP ASN={{ ocp_underlay_ocp_asn }},
           leaf ASN={{ _ocp_evpn_leaf_asn }},
-          /31={{ ocp_underlay_p2p_cidr }},
+          /30={{ ocp_underlay_p2p_cidr }},
           VTEP CIDR={{ ocp_evpn_vtep_cidr }}.
           No cluster configuration was changed.
       tags: [cudn_evpn]
@@ -478,7 +479,7 @@
         fail_msg: >-
           The active-backup uplink needs a distinct IPv4 /30 peer network on a
           second underlay-enabled port whose leaf differs from the active leaf,
-          and it must not overlap the active /31 or the reserved VTEP range.
+          and it must not overlap the active /30 or the reserved VTEP range.
           Observed Netris port={{ ocp_evpn_backup_server_port }},
           guest interface={{ ocp_evpn_backup_guest_interface }},
           network={{ ocp_evpn_backup_p2p_cidr }},
