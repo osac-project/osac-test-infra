@@ -894,7 +894,21 @@ rollback_pending_bridges() {
             cleanup_status=1
             continue
         fi
-        if [[ -n "$current_alias" && "$current_alias" != "$expected_alias" ]]; then
+        if [[ -z "$current_alias" ]]; then
+            # A successful create call owns this bridge; retry its tag before
+            # cleanup so a failed delete leaves state that teardown can find.
+            if ! sudo ip link set dev "$bridge" alias "$expected_alias"; then
+                echo "ERROR: could not tag the unfinished bridge ${bridge}; preserving it for manual cleanup." >&2
+                cleanup_status=1
+                continue
+            fi
+            if ! current_alias="$(bridge_alias "$bridge")"; then
+                echo "ERROR: could not verify the recovered owner alias for ${bridge}." >&2
+                cleanup_status=1
+                continue
+            fi
+        fi
+        if [[ "$current_alias" != "$expected_alias" ]]; then
             echo "ERROR: unfinished bridge ${bridge} changed identity; preserving it." >&2
             cleanup_status=1
             continue
@@ -980,19 +994,25 @@ for i in "${!BRIDGES[@]}"; do
         fi
         info "Creating ${bridge}"
         owner_alias="osac-agentless-net:$(cat /proc/sys/kernel/random/uuid)"
-        # Defer catchable signals around link creation until the new bridge is
-        # registered for rollback; otherwise TERM can leave it untagged.
+        # Defer cancellation until the successful create has an ownership alias
+        # and ledger row, so teardown can find it if rollback cannot delete it.
         BRIDGE_CREATE_IN_PROGRESS=1
         if sudo ip link add "$bridge" type bridge; then
             PENDING_CREATED_BRIDGES+=("$bridge")
             PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
+            if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
+                echo "ERROR: could not set the ownership alias for ${bridge}; rollback will remove the uncommitted bridge." >&2
+                exit 1
+            fi
+            if ! record_created_bridge "$bridge" "$owner_alias"; then
+                echo "ERROR: could not record ownership of ${bridge}; rollback will remove the uncommitted bridge." >&2
+                exit 1
+            fi
             BRIDGE_CREATE_IN_PROGRESS=0
         else
             create_status=$?
-            if ip link show "$bridge" >/dev/null 2>&1; then
-                PENDING_CREATED_BRIDGES+=("$bridge")
-                PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
-            fi
+            # A failed add can mean another actor already owns this name; do not
+            # claim or delete an interface this invocation did not create.
             BRIDGE_CREATE_IN_PROGRESS=0
             if [[ "$PENDING_PREPARE_SIGNAL" -ne 0 ]]; then
                 create_status="$PENDING_PREPARE_SIGNAL"
@@ -1003,14 +1023,6 @@ for i in "${!BRIDGES[@]}"; do
             create_status="$PENDING_PREPARE_SIGNAL"
             PENDING_PREPARE_SIGNAL=0
             exit "$create_status"
-        fi
-        if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
-            echo "ERROR: could not set the ownership alias for ${bridge}; rollback will remove the uncommitted bridge." >&2
-            exit 1
-        fi
-        if ! record_created_bridge "$bridge" "$owner_alias"; then
-            echo "ERROR: could not record ownership of ${bridge}; rollback will remove the uncommitted bridge." >&2
-            exit 1
         fi
         forget_pending_bridge "$bridge"
     else

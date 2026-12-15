@@ -284,6 +284,9 @@ jobs:
   e2e:
     needs: [provision, push-secrets]
     runs-on: ${{ needs.provision.outputs.runner-label }}
+    # The JIT provisioner defaults SSH_USER to root, and start-runner uses it
+    # for the Actions service. Host bridge and ledger operations therefore run
+    # with root privileges on this one-shot EC2 runner.
     # 360 minutes. The worst case is the snapshot boot (SNO from the cached
     # image), the OSAC Helm install, and the fabric bring-up in sequence. Each
     # individual step has its own, shorter limit below.
