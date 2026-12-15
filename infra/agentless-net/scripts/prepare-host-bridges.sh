@@ -343,6 +343,8 @@ remove_created_bridges() {
     fi
 
     for bridge in "${BRIDGES[@]}"; do
+        recorded_alias=""
+        record_state=""
         if bridge_is_present "$bridge"; then
             bridge_status=0
         else
@@ -368,8 +370,12 @@ remove_created_bridges() {
             continue
         fi
         if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
-            record_state="$(bridge_recorded_state "$bridge")"
-            recorded_alias="$(bridge_recorded_alias "$bridge")"
+            if ! record_state="$(bridge_recorded_state "$bridge")" \
+                || ! recorded_alias="$(bridge_recorded_alias "$bridge")"; then
+                echo "ERROR: could not read pending ownership for ${bridge}; preserving it." >&2
+                cleanup_failed=1
+                continue
+            fi
             if [[ "$record_state" == pending ]]; then
                 if [[ "$recorded_alias" != "$owner_alias" ]]; then
                     echo "ERROR: ${bridge} does not match its pending create alias; preserving it for manual cleanup." >&2
@@ -384,7 +390,6 @@ remove_created_bridges() {
         fi
         if [[ ! "$owner_alias" =~ ^osac-agentless-net:[[:xdigit:]-]+$ ]]; then
             if [[ "$ledger_exists" -eq 1 ]] && bridge_is_recorded "$bridge"; then
-                recorded_alias="$(bridge_recorded_alias "$bridge")"
                 if [[ -n "$recorded_alias" && "$recorded_alias" != "$owner_alias" ]]; then
                     echo "WARN: ${bridge} is a replacement for the recorded lab bridge; preserving the replacement and retiring the old record." >&2
                     if ! retire_bridge_record "$bridge"; then
