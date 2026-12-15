@@ -204,7 +204,7 @@ EOF
 
     # Install a root-owned restore copy so scoped runners can restore saved
     # host state through one fixed command instead of broad sudo permissions.
-    HOST_BRIDGE_SOURCE_DIR="${SCRIPT_DIR}/../infra/agentless-net/scripts"
+    HOST_BRIDGE_SOURCE_DIR="${OSAC_HOST_BRIDGE_SOURCE_DIR:-${SCRIPT_DIR}/../infra/agentless-net/scripts}"
     HOST_BRIDGE_HELPER_DIR=/usr/local/libexec/osac-host-bridge
     HOST_BRIDGE_RESTORE_COMMAND=/usr/local/sbin/osac-host-bridge-restore
     if [[ -L "${HOST_BRIDGE_HELPER_DIR}" || -L "${HOST_BRIDGE_RESTORE_COMMAND}" ]]; then

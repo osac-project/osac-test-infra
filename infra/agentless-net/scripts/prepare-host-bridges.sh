@@ -927,7 +927,14 @@ for i in "${!BRIDGES[@]}"; do
         else
             create_status=$?
         fi
-        if [[ "$create_status" -eq 0 ]] || ip link show "$bridge" >/dev/null 2>&1; then
+        bridge_created_by_attempt=false
+        if [[ "$create_status" -eq 0 ]]; then
+            bridge_created_by_attempt=true
+        elif ((create_status >= 128)) && ip link show "$bridge" >/dev/null 2>&1; then
+            # A signal may interrupt ip after the kernel has created the bridge.
+            bridge_created_by_attempt=true
+        fi
+        if [[ "$bridge_created_by_attempt" == true ]]; then
             PENDING_CREATED_BRIDGES+=("$bridge")
             PENDING_BRIDGE_ALIASES["$bridge"]="$owner_alias"
             if ! sudo ip link set dev "$bridge" alias "$owner_alias"; then
@@ -946,7 +953,7 @@ for i in "${!BRIDGES[@]}"; do
                 PENDING_PREPARE_SIGNAL=0
                 exit "$create_status"
             fi
-            echo "ERROR: bridge creation failed with status ${create_status}; ${bridge} is not visible." >&2
+            echo "ERROR: bridge creation failed with status ${create_status}; ownership of ${bridge} was not claimed." >&2
             exit "$create_status"
         fi
         # Process deferred signals only after the live alias and durable ledger
@@ -958,7 +965,7 @@ for i in "${!BRIDGES[@]}"; do
             exit "$create_status"
         fi
         if [[ "$create_status" -ne 0 ]]; then
-            echo "ERROR: bridge creation returned ${create_status}; the created bridge is recorded for teardown." >&2
+            echo "ERROR: bridge creation was interrupted with status ${create_status}; ${bridge} is recorded for teardown." >&2
             exit "$create_status"
         fi
     else

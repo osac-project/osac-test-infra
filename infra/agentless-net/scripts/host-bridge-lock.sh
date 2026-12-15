@@ -11,20 +11,29 @@ acquire_agentless_host_lock() {
         # and proves that the inherited open file description owns the flock.
         local inherited_lock_fd="/proc/$$/fd/9" expected_inode inherited_inode
         if [[ ! -e "$inherited_lock_fd" ]]; then
+            unset OSAC_AGENTLESS_HOST_LOCK_HELD
             echo "ERROR: inherited host lock marker has no open lock descriptor." >&2
             return 1
         fi
         if ! expected_inode="$(stat -Lc '%d:%i' "$HOST_BRIDGE_LOCK_FILE")" \
             || ! inherited_inode="$(stat -Lc '%d:%i' "$inherited_lock_fd")" \
             || [[ "$inherited_inode" != "$expected_inode" ]]; then
+            unset OSAC_AGENTLESS_HOST_LOCK_HELD
             echo "ERROR: inherited descriptor 9 does not reference ${HOST_BRIDGE_LOCK_FILE}." >&2
             return 1
         fi
         if ! flock --exclusive --nonblock 9; then
+            unset OSAC_AGENTLESS_HOST_LOCK_HELD
             echo "ERROR: inherited descriptor 9 does not hold the AgentlessNet host lock." >&2
             return 1
         fi
         return 0
+    fi
+    unset OSAC_AGENTLESS_HOST_LOCK_HELD
+    local lock_timeout="${HOST_BRIDGE_LOCK_TIMEOUT:-1800}"
+    if [[ ! "$lock_timeout" =~ ^[1-9][0-9]{0,4}$ ]] || ((lock_timeout > 86400)); then
+        echo "ERROR: HOST_BRIDGE_LOCK_TIMEOUT must be between 1 and 86400 seconds." >&2
+        return 1
     fi
     if ! command -v flock >/dev/null 2>&1; then
         echo "ERROR: flock is required to serialize AgentlessNet host changes." >&2
@@ -71,7 +80,11 @@ acquire_agentless_host_lock() {
         return 1
     fi
     exec 9>>"$HOST_BRIDGE_LOCK_FILE"
-    flock --exclusive 9
+    # A stuck process must not block every later fabric and CaaS operation forever.
+    if ! flock --exclusive --wait "$lock_timeout" 9; then
+        echo "ERROR: timed out waiting ${lock_timeout}s for ${HOST_BRIDGE_LOCK_FILE}." >&2
+        return 1
+    fi
     OSAC_AGENTLESS_HOST_LOCK_HELD=yes
     export OSAC_AGENTLESS_HOST_LOCK_HELD
 }
