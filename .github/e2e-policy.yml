@@ -48,6 +48,15 @@ jobs:
     suite: bmaas-netris
     workflow: e2e-pr-bmaas-netris.yml  # a run of its own, started by the decision
     filters: [netris-infra]  # a change to the Netris backend (it also runs in the merge queue: e2e-queue.yml)
+  # Opt-in until it has a green run: every sanity test drives a full BMI lifecycle
+  # (~25 min each against real Ironic), so a run costs about two hours of a busy
+  # Netris lab. Start it with /test bmaas-sanity-netris.
+  e2e-bmaas-sanity-netris:
+    kind: e2e
+    check: "E2E / BMaaS Sanity Netris Full Install"
+    suite: bmaas-sanity-netris
+    workflow: e2e-pr-bmaas-sanity-netris.yml  # a run of its own, started by the decision
+    manual_only: true
   e2e-bmaas-agentless:
     kind: e2e
     check: "E2E / BMaaS Agentless-Net Full Install"
