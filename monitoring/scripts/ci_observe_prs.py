@@ -283,8 +283,9 @@ DERIVATION = {
         "attribute to the enqueuer is an ejection followed by a hand merge. By the queue: "
         "github-merge-queue[bot] took the entry out, for failed checks or with the batch that could not "
         "continue. By hand: a person removed it. Every pull request counts -- merged, closed or still open, "
-        "and the open ones are re-read from the updated_at listing every pass, because a pull request "
-        "ejected today was updated today -- so an entry ejected today and not re-queued stays counted. The "
+        "and the open ones are re-read from the updated_at listing at least once every twenty minutes, "
+        "because a pull request ejected today was updated today -- so an entry ejected today and not "
+        "re-queued stays counted, within one refresh bound of the event. The "
         "ejected and re-queued attempt counts answer a different question: how the merged pull requests' "
         "whole queue history ended. The reason classes name what the queue removed each entry for, from "
         "GitHub's reason text first and the entry's own runs when the text is missing: failed checks, timed "
@@ -2210,6 +2211,13 @@ class CIObservePRs:
     # stays refreshed: a removal lands within minutes of the runs it
     # ended, so a pull request that left the queue is caught, then left
     # alone until the queue touches it again.
+    # How long a stored open pull request's row may serve before the open
+    # pass re-reads it. A queue event on an open pull request reaches the
+    # store within one bound of it; a busy repository updates every open
+    # pull request constantly, so re-reading them all every ten-minute
+    # pass would spend the shared GitHub budget on rows that did not move.
+    OPEN_QUEUE_REFRESH_EVERY = timedelta(minutes=20)
+
     def _store_open_queue_prs(self, repo, now, cutoff, since, repo_summary, summary):
         """(Re)fetch the open pull requests GitHub updated since `since`.
 
@@ -2221,12 +2229,19 @@ class CIObservePRs:
         every merge-queue event of a week), so it replaces the old
         merge-group-run discovery, which missed entries ejected before a
         batch was ever built for them and entries whose last batch had
-        aged out of the lookback. A listed open pull request is stored
-        every pass that lists it; once GitHub shows it closed, the closed
-        listing refetches it -- a row left open forever would read as a
-        pull request that never landed. Counts into repo_summary; never
-        fails the pass -- a failed listing is logged and retried by the
-        next one.
+        aged out of the lookback.
+
+        A listed open pull request is re-read only when its stored row is
+        OPEN_QUEUE_REFRESH_EVERY old, or not stored at all: a busy
+        repository updates every open pull request constantly (a check
+        completing is an update), and re-reading them all every ten-minute
+        pass spends the shared GitHub budget on pull requests whose queue
+        events did not move. The refresh bound is a freshness property,
+        not a filter -- a queue event on an open pull request reaches the
+        store within one refresh bound of it, and the documents say so.
+        Once GitHub shows the pull request closed, the closed listing
+        refetches it. Counts into repo_summary; never fails the pass -- a
+        failed listing is logged and retried by the next one.
         """
         prs = self._fetch_open_prs(repo, since)
         if prs is None:
@@ -2238,12 +2253,30 @@ class CIObservePRs:
             return
         if not prs:
             return
-        starts = [parse_iso(pr.get("created_at")) for pr in prs]
+        with self._db() as conn:
+            fetched = {
+                row["number"]: row["fetched_at"]
+                for row in conn.execute(
+                    "SELECT number, fetched_at FROM pr_events WHERE repo = ? AND state = 'open' AND number IN "
+                    f"({','.join('?' * len(prs))})",
+                    (repo, *(pr["number"] for pr in prs)),
+                )
+            }
+        targets = []
+        for pr in prs:
+            last = parse_iso(fetched.get(pr["number"]) or "")
+            if last is None or now - last >= self.OPEN_QUEUE_REFRESH_EVERY:
+                targets.append(pr)
+            else:
+                repo_summary["prs_skipped"] = repo_summary.get("prs_skipped", 0) + 1
+        if not targets:
+            return
+        starts = [parse_iso(pr.get("created_at")) for pr in targets]
         starts = [start for start in starts if start is not None]
         runs_from = max(cutoff, min(starts)) if starts else cutoff
         open_runs = self._fetch_merge_group_range(repo, runs_from, now)
         stored_count = 0
-        for pr in prs:
+        for pr in targets:
             attempts = self._backfill_one(repo, pr, open_runs)
             if attempts is None:
                 repo_summary["prs_failed"] = repo_summary.get("prs_failed", 0) + 1
