@@ -108,12 +108,14 @@ seed_quota_defaults() {
     value="${OSAC_E2E_QUOTA_DEFAULT:-10000}"
     [[ "$value" =~ ^[0-9]+$ ]] || die "OSAC_E2E_QUOTA_DEFAULT must be a non-negative integer."
 
+    # Bound every private quota RPC so a stalled Fulfillment endpoint fails this step promptly.
     for dimension in "${dimensions[@]}"; do
         list_request="$(jq -cn --arg dimension "$dimension" \
             '{filter: ("this.spec.dimension == \"" + $dimension + "\"")}')" \
             || die "Could not prepare a default quota lookup for ${dimension}."
         if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
-            -H "Authorization: Bearer ${api_token}" -format json -format-error \
+            -H "Authorization: Bearer ${api_token}" -connect-timeout 5 -max-time 30 \
+            -format json -format-error \
             -d "$list_request" "${FULFILLMENT_HOST}:443" \
             osac.private.v1.QuotaDefaultLimits/List >"$quota_list_file"; then
             die "Could not list default quota limits for ${dimension}."
@@ -130,7 +132,8 @@ seed_quota_defaults() {
                 '{object:{id:$id,spec:{value:$value}},updateMask:{paths:["spec.value"]}}')" \
                 || die "Could not prepare a default quota update for ${dimension}."
             if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
-                -H "Authorization: Bearer ${api_token}" -format json -format-error \
+                -H "Authorization: Bearer ${api_token}" -connect-timeout 5 -max-time 30 \
+                -format json -format-error \
                 -d "$request" "${FULFILLMENT_HOST}:443" \
                 osac.private.v1.QuotaDefaultLimits/Update >/dev/null; then
                 die "Could not update the default quota for ${dimension}."
@@ -142,7 +145,8 @@ seed_quota_defaults() {
                 '{object:{metadata:{name:$name},spec:{dimension:$dimension,value:$value}}}')" \
                 || die "Could not prepare a default quota create for ${dimension}."
             if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
-                -H "Authorization: Bearer ${api_token}" -format json -format-error \
+                -H "Authorization: Bearer ${api_token}" -connect-timeout 5 -max-time 30 \
+                -format json -format-error \
                 -d "$request" "${FULFILLMENT_HOST}:443" \
                 osac.private.v1.QuotaDefaultLimits/Create >/dev/null; then
                 die "Could not create the default quota for ${dimension}."
