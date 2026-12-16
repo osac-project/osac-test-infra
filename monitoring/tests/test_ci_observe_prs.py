@@ -2332,6 +2332,13 @@ class TestRuns:
              "actor": {"login": "github-merge-queue"}, "reason": "failed_checks"}
         )
         route_pr(github, {**fixture, "pr": open_pr, "graph": graph}, number=887)
+        # The refresh bound again: the removal reaches the store within one
+        # bound of the pull request's last read, not on the very next pass.
+        with sqlite3.connect(service.db_file) as conn:
+            conn.execute(
+                "UPDATE pr_events SET fetched_at = ? WHERE number = 887",
+                (iso(NOW - timedelta(minutes=25)),),
+            )
         run_backfill(service)
         doc = service.get_json({"mode": ["queue"]})
         assert doc["queue"] == []
