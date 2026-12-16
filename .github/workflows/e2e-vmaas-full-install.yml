@@ -19,6 +19,28 @@ on:
         required: false
         type: string
         default: ""
+      required-test-patterns:
+        description: >-
+          Regex patterns (comma or newline separated) over pytest JUnit
+          classnames. When enforced, every matching test case must be
+          recorded as PASSED in the fresh JUnit report, and each pattern
+          must match at least one case. Examples: a whole suite
+          'tests\.e2e\.storage', one tier 'tests\.e2e\.storage\.regression',
+          or several at once
+          'tests\.e2e\.vmaas\.regression
+          ,tests\.e2e\.storage\.regression'.
+        required: false
+        type: string
+        default: ""
+      enforce-required-cases:
+        description: >-
+          Enforce required-test-patterns against the JUnit report.
+          Callers set true for scheduled runs, where a silently skipped or
+          deselected suite must fail the run; false keeps manual selection
+          unrestricted.
+        required: false
+        type: boolean
+        default: false
       namespace:
         description: "OSAC namespace on the cluster"
         required: false
@@ -234,7 +256,12 @@ jobs:
     outputs:
       # Considers both test steps: the plain one (ci-observe off) and the
       # ci-observe-capture wrapper (ci-observe on); exactly one of them runs.
-      result: ${{ (steps.test.outcome == 'success' || steps.test-observed.outcome == 'success') && 'PASSED' || 'FAILED' }}
+      # steps.required-cases is the scheduled-run requirement gate: outcome is
+      # 'skipped' (its own value, not 'success') when the caller did not opt
+      # in -- manual dispatch, or no required patterns configured -- and only
+      # 'success' plus a passed guard yields PASSED. A guard failure fails the
+      # result even though the pytest process itself exited 0.
+      result: ${{ (steps.test.outcome == 'success' || steps.test-observed.outcome == 'success') && (steps.required-cases.outcome == 'success' || steps.required-cases.outcome == 'skipped') && 'PASSED' || 'FAILED' }}
 
     env:
       FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
@@ -1430,9 +1457,14 @@ jobs:
             fi
           fi
 
-          FILTER_ARGS=""
+          # Array for the same reason as MARKER_ARGS below: TEST_FILTER can be
+          # a compound pytest expression (e.g. "tenant and lifecycle"), and an
+          # unquoted scalar would word-split in the pytest invocation below --
+          # "and"/"lifecycle" would be misread as extra test paths instead of
+          # part of the -k expression. An empty filter omits -k entirely.
+          FILTER_ARGS=()
           if [ -n "${TEST_FILTER}" ]; then
-            FILTER_ARGS="-k ${TEST_FILTER}"
+            FILTER_ARGS=(-k "${TEST_FILTER}")
           fi
 
           # Array, not a plain string: TEST_MARKER can be a compound pytest
@@ -1461,7 +1493,7 @@ jobs:
             -e OSAC_PULL_SECRET_PATH=/root/pull-secret \
             -e METERING_ADAPTER_URL="${METERING_ADAPTER_URL}" \
             "${E2E_IMAGE}" \
-            pytest ${TEST_ARGS} ${FILTER_ARGS} "${MARKER_ARGS[@]}" \
+            pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
               --junitxml=/tmp/test-output/junit.xml -v
 
       # ci-observe variant of "Run E2E tests" (opt-in via the ci-observe
@@ -1527,9 +1559,14 @@ jobs:
               fi
             fi
 
-            FILTER_ARGS=""
+            # Array for the same reason as MARKER_ARGS below: TEST_FILTER can be
+            # a compound pytest expression (e.g. "tenant and lifecycle"), and an
+            # unquoted scalar would word-split in the pytest invocation below --
+            # "and"/"lifecycle" would be misread as extra test paths instead of
+            # part of the -k expression. An empty filter omits -k entirely.
+            FILTER_ARGS=()
             if [ -n "${TEST_FILTER}" ]; then
-              FILTER_ARGS="-k ${TEST_FILTER}"
+              FILTER_ARGS=(-k "${TEST_FILTER}")
             fi
 
             # Array, not a plain string: TEST_MARKER can be a compound pytest
@@ -1561,8 +1598,28 @@ jobs:
               -e OTEL_EXPORTER_OTLP_TIMEOUT \
               -e PYTEST_ADDOPTS \
               "${E2E_IMAGE}" \
-              pytest ${TEST_ARGS} ${FILTER_ARGS} "${MARKER_ARGS[@]}" \
+              pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
                 --junitxml=/tmp/test-output/junit.xml -v
+      # Scheduled full-install runs can be silently empty: a suite's
+      # discovery hook can skip or deselect the only selected case --
+      # including when its discovery reads fail -- so pytest exits 0 and
+      # the test step reports PASSED without having tested anything. This
+      # gate reads the fresh JUnit report instead: every case whose
+      # classname matches a required pattern must be recorded as passed,
+      # and each pattern must match at least one case (a deselected suite
+      # leaves no trace in the report at all). Only callers that opt in
+      # via enforce-required-cases are gated -- manual dispatches keep
+      # unrestricted selection. Skipped tests are invisible everywhere
+      # else on a green run, so the step also writes the per-case status
+      # table to the job summary for manual runs to inspect.
+      - name: Enforce required test cases
+        id: required-cases
+        if: ${{ always() && inputs.enforce-required-cases && inputs.required-test-patterns != '' }}
+        env:
+          JUNIT_PATH: ${{ runner.temp }}/test-output/junit.xml
+          REQUIRED_TEST_PATTERNS: ${{ inputs.required-test-patterns }}
+        run: python3 "${GITHUB_WORKSPACE}/.github/scripts/junit-required-cases.py"
+
       # Capture selected host-side diagnostics before teardown removes the
       # compact clone directory. This also covers boot failures without a
       # cluster kubeconfig.

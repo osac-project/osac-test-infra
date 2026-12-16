@@ -471,6 +471,7 @@ _STEP_PHASE = {
     "resolve effective test selection": "test",
     "run e2e tests": "test",
     "run e2e tests (ci-observe capture)": "test",
+    "enforce required test cases": "test",
     "run caas e2e tests": "test",
     "run integration tests": "test",
     "run caas integration tests": "test",
