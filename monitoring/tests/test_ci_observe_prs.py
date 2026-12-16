@@ -82,6 +82,12 @@ def pulls_path(since):
     return f"/repos/osac-project/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100&since={iso(since)}"
 
 
+def open_pulls_path(since):
+    """An open-PR listing bounded by updated_at, the population the open
+    queue path reads on every pass."""
+    return f"/repos/osac-project/{REPO}/pulls?state=open&sort=updated&direction=desc&per_page=100&since={iso(since)}"
+
+
 PULLS_PATH = pulls_path(RETENTION_START)
 
 
@@ -177,6 +183,9 @@ def github(wfe):
         PULLS_PATH,
         FakeResponse(payload=[load_fixture(name)["pr"] for name in ("merged_pr", "ejected_pr", "closed_pr")]),
     )
+    # The open pull request listing the open queue path reads: empty by
+    # default, so a pass that lists no open pull request costs one call.
+    fake.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[]))
     fake.add(
         merge_runs_path(),
         FakeResponse(payload={"total_count": 7, "workflow_runs": load_fixture("merge_group_runs")["runs"]}),
@@ -677,10 +686,10 @@ class TestParser:
 class TestBackfill:
     def test_api_cost_is_one_pass_per_pull_request(self, service, github):
         summary = run_backfill(service)
-        # 1 closed-PR page + 1 merge_group runs page, then timeline +
-        # reviews + commits for each of the three pull requests. The org
-        # listing is gone: the world is PRS_REPOS, no call.
-        assert summary["api_calls"] == 11
+        # 1 closed-PR page + 1 open-PR page + 1 merge_group runs page, then
+        # timeline + reviews + commits for each of the three pull requests.
+        # The org listing is gone: the world is PRS_REPOS, no call.
+        assert summary["api_calls"] == 12
         assert github.count(merge_runs_path()) == 1
 
     def test_second_run_stores_nothing(self, service, github):
@@ -695,9 +704,9 @@ class TestBackfill:
         assert summary["prs_skipped"] == 3
         assert rows(service, "SELECT * FROM pr_events ORDER BY number") == before
         assert rows(service, "SELECT * FROM pr_queue_attempts ORDER BY run_id") == attempts_before
-        # The one closed-PR listing only: no per-PR fetch and no
-        # merge_group query, because nothing new is going to be stored.
-        assert len(github.calls) - calls_before == 1
+        # The two listings only -- closed and open -- with nothing new in
+        # either: no per-PR fetch and no merge_group query.
+        assert len(github.calls) - calls_before == 2
 
     def test_force_rewrites_in_place(self, service):
         run_backfill(service)
@@ -878,8 +887,9 @@ class TestHourly:
 
         assert summary["api_calls"] == len(github.calls) - calls_before
         assert summary["api_calls"] <= 30
-        # One PR listing; no merge_group window and no org listing.
-        assert summary["api_calls"] == 1
+        # The two PR listings, closed and open; no merge_group window and no
+        # org listing.
+        assert summary["api_calls"] == 2
         assert sum(1 for call in github.calls if "event=merge_group" in call) == 1
 
     def test_force_still_lists_the_full_window(self, service, github):
@@ -907,8 +917,9 @@ class TestHourly:
 
         assert summary["prs_stored"] == 0
         assert summary["prs_skipped"] == 3
-        # No per-PR pages and no merge_group window for already stored rows.
-        assert len(github.calls) - calls_before == 1
+        # The two listings only -- closed and open; no per-PR pages and no
+        # merge_group window for already stored rows.
+        assert len(github.calls) - calls_before == 2
 
     def test_a_failed_listing_does_not_advance_coverage(self, service, github):
         run_backfill(service, mode="auto")
@@ -1124,7 +1135,9 @@ class TestBackfillRuns:
         assert run["window_from"] == iso(RETENTION_START)
         assert run["window_to"] == iso(NOW)
         assert (run["stored"], run["skipped"], run["failed"]) == (3, 0, 0)
-        assert run["api_calls"] == 11
+        # The closed-PR page, the open-PR page and the merge_group runs page,
+        # then timeline + reviews + commits for each of the three pull requests.
+        assert run["api_calls"] == 12
         assert run["rate_limit_remaining"] is None
         assert run["stopped_early"] == ""
         assert run["listing_complete"] == 1
@@ -1453,6 +1466,41 @@ class TestHelpers:
         assert prs.ejection_kind("success", "removed from the merge queue") == "removed"
         assert prs.ejection_kind("", "") == "unknown"
 
+    def test_is_merge_bookkeeping(self, prs):
+        """The rule the ejection count is built on, each line pinned by the
+        pull request that was observed to break the line before it."""
+        merged_at = datetime(2026, 12, 9, 9, 23, 49, tzinfo=UTC)
+        removed_at = datetime(2026, 12, 9, 9, 23, 39, tzinfo=UTC)
+        # GitHub stamps its own merge-time removal with reason "merged";
+        # teardown ejections of other entries read "failed checks".
+        assert prs.is_merge_bookkeeping(removed_at, merged_at, "eranco74", "eranco74",
+                                        "github-merge-queue[bot]", "merged")
+        # #2677: the queue bot ten seconds before the merge it performed,
+        # attributed to the entry's last enqueuer -- bookkeeping.
+        assert prs.is_merge_bookkeeping(removed_at, merged_at, "eranco74", "eranco74",
+                                        "github-merge-queue[bot]", "")
+        # #935: a bot ejection, then a hand merge seventeen seconds later by
+        # someone who is not the enqueuer -- an ejection.
+        assert not prs.is_merge_bookkeeping(
+            datetime(2026, 12, 9, 15, 35, 50, tzinfo=UTC), datetime(2026, 12, 9, 15, 36, 7, tzinfo=UTC),
+            "omer-vishlitzky", "danmanor", "github-merge-queue[bot]", "failed checks")
+        # #3155: a person taking their entry out nine seconds before
+        # hand-merging it -- an ejection, whoever merged and however soon.
+        assert not prs.is_merge_bookkeeping(
+            datetime(2026, 12, 15, 14, 28, 40, tzinfo=UTC), datetime(2026, 12, 15, 14, 28, 49, tzinfo=UTC),
+            "omer-vishlitzky", "omer-vishlitzky", "omer-vishlitzky", "")
+        # A legacy row, the names never read: the five-minute slack stands
+        # until the next full pass refetches it.
+        assert prs.is_merge_bookkeeping(datetime(2026, 12, 9, 9, 20, 0, tzinfo=UTC), merged_at,
+                                        None, "", "github-merge-queue[bot]", "")
+        # Without a merge, or beyond the slack, there is nothing to be.
+        assert not prs.is_merge_bookkeeping(removed_at, None, "eranco74", "eranco74",
+                                            "github-merge-queue[bot]", "")
+        assert not prs.is_merge_bookkeeping(datetime(2026, 12, 9, 9, 10, 0, tzinfo=UTC), merged_at,
+                                            "eranco74", "eranco74", "github-merge-queue[bot]", "")
+        # The stamp stands on a legacy row whose actor was never read.
+        assert prs.is_merge_bookkeeping(removed_at, merged_at, "eranco74", "eranco74", "", "merged")
+
     def test_entry_conclusion_names_the_real_failure(self, prs):
         assert prs._entry_conclusion([{"conclusion": "cancelled"}, {"conclusion": "failure"}]) == "failure"
         assert prs._entry_conclusion([{"conclusion": "success"}, {"conclusion": "skipped"}]) == "success"
@@ -1571,6 +1619,90 @@ class TestEndpointDocument:
                 + kpis["ejection_events_other"] + kpis["ejection_events_manual"]
                 == kpis["ejection_events"])
         assert 999 not in [pr["number"] for pr in doc["prs"]]
+
+    def test_kpis_a_manual_takeout_before_its_own_merge_counts(self, filled):
+        """#3155: a person took their entry out and hand-merged it nine
+        seconds later. The old five-minute slack read that as the merge's
+        own removal; the classifier never treats a person's take-out as
+        bookkeeping, whoever merged and however soon."""
+        with sqlite3.connect(filled.db_file) as conn:
+            conn.execute("DELETE FROM pr_timeline WHERE kind = 'dequeued'")
+            conn.execute("DELETE FROM pr_timeline WHERE repo = ? AND number = 101 AND kind = 'queued'", (REPO,))
+            conn.execute("UPDATE pr_events SET merged_by = 'author1' WHERE repo = ? AND number = 101", (REPO,))
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 800, '2026-10-01T10:00:00Z', 'queued', "
+                "'Added to the merge queue', 'author1', '', '', 0)",
+                (REPO,),
+            )
+            # The queue bot ten seconds before the merge, attributed to the
+            # enqueuer: bookkeeping, the widest merge-time skew observed
+            # (#2677 merged by the queue 10s after its own removal).
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 906, '2026-10-01T11:34:50Z', 'dequeued', "
+                "'Removed from the merge queue', 'github-merge-queue[bot]', '', '', 0)",
+                (REPO,),
+            )
+            # A person nine seconds before the merge: an ejection, by hand.
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 907, '2026-10-01T11:34:51Z', 'dequeued', "
+                "'Removed from the merge queue', 'author1', '', '', 0)",
+                (REPO,),
+            )
+        kpis = filled.get_json({"days": [str(DAYS)]})["kpis"][0]
+        assert kpis["ejection_events"] == 1
+        assert kpis["ejection_events_queue"] == 0
+        assert kpis["ejection_events_manual"] == 1
+
+    def test_kpis_an_ejection_then_a_hand_merge_counts(self, filled):
+        """#935: the queue bot took the entry out, and seventeen seconds
+        later a person who was not the enqueuer merged it by hand. GitHub
+        attributes every queue merge to the enqueuer, so a merge in another
+        name is not the queue's and the removal is an ejection -- which the
+        old five-minute slack would have read as bookkeeping."""
+        with sqlite3.connect(filled.db_file) as conn:
+            conn.execute("DELETE FROM pr_timeline WHERE kind = 'dequeued'")
+            conn.execute("DELETE FROM pr_timeline WHERE repo = ? AND number = 101 AND kind = 'queued'", (REPO,))
+            conn.execute(
+                "UPDATE pr_events SET merged_by = 'omer-vishlitzky' WHERE repo = ? AND number = 101",
+                (REPO,),
+            )
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 800, '2026-10-01T10:00:00Z', 'queued', "
+                "'Added to the merge queue', 'danmanor', '', '', 0)",
+                (REPO,),
+            )
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 906, '2026-10-01T11:34:43Z', 'dequeued', "
+                "'Removed from the merge queue', 'github-merge-queue[bot]', 'failed checks', '', 0)",
+                (REPO,),
+            )
+        kpis = filled.get_json({"days": [str(DAYS)]})["kpis"][0]
+        assert kpis["ejection_events"] == 1
+        assert kpis["ejection_events_queue"] == 1
+        assert kpis["ejection_events_failed_checks"] == 1
+
+    def test_kpis_a_legacy_row_keeps_the_merge_slack(self, filled):
+        """A row stored before the merger was read has no name to check the
+        attribution with, so the queue bot's removal within the five-minute
+        slack still reads as bookkeeping until the next full pass refetches
+        the row with both names."""
+        with sqlite3.connect(filled.db_file) as conn:
+            conn.execute("DELETE FROM pr_timeline WHERE kind = 'dequeued'")
+            conn.execute("DELETE FROM pr_timeline WHERE repo = ? AND number = 101 AND kind = 'queued'", (REPO,))
+            conn.execute("UPDATE pr_events SET merged_by = NULL WHERE repo = ? AND number = 101", (REPO,))
+            conn.execute(
+                "INSERT INTO pr_timeline (repo, number, seq, at, kind, label, actor, detail, url, "
+                "since_open_s) VALUES (?, 101, 906, '2026-10-01T11:32:00Z', 'dequeued', "
+                "'Removed from the merge queue', 'github-merge-queue[bot]', '', '', 0)",
+                (REPO,),
+            )
+        kpis = filled.get_json({"days": [str(DAYS)]})["kpis"][0]
+        assert kpis["ejection_events"] == 0
 
     @pytest.mark.parametrize(
         ("actor", "reason", "kind", "conclusion", "expected"),
@@ -2097,10 +2229,12 @@ class TestRuns:
         """The closed listing never saw open pull requests, so one that was
         ejected and never re-queued -- the pull requests "how many were
         ejected" asks about -- stayed invisible and the count read low. The
-        queue's own runs name them, the discovery reads the exporter's
-        local job history, and the pass stores them like any other: the
-        removal event, with GitHub's GraphQL spelling of the queue actor,
-        reaches pr_timeline and the window's count."""
+        discovery is the open listing by updated_at, so an entry ejected
+        before any batch was ever built for it -- no merge-group run names
+        it, which is why the old runs-based discovery missed it -- is
+        stored like any other: the removal event, with GitHub's GraphQL
+        spelling of the queue actor, reaches pr_timeline and the window's
+        count."""
         run_backfill(service)
         before = service.get_json({"days": [str(DAYS)]})["kpis"][0]
 
@@ -2118,29 +2252,15 @@ class TestRuns:
             {"__typename": "RemovedFromMergeQueueEvent", "createdAt": "2026-10-14T21:00:00Z",
              "actor": {"login": "github-merge-queue"}, "reason": "failed_checks"},
         ]
-        github.add(f"/repos/osac-project/{REPO}/pulls/888", FakeResponse(payload=open_pr))
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[open_pr]))
         route_pr(github, {**fixture, "pr": open_pr, "graph": graph}, number=888)
-        # A recent merge-group run names the pull request: the local job
-        # history is the discovery, and the run also gives the entry its
-        # attempt, so the stored row knows its queue is recent.
-        seed_jobs(
-            service,
-            [(21, 9301, "CI", "merge_group", "f" * 40, "2026-10-14T20:30:00Z", "failure")],
-            pr=888,
-        )
-        run_payload = {
-            "id": 9301, "head_branch": f"gh-readonly-queue/main/pr-888-{'f' * 12}", "head_sha": "f" * 40,
-            "created_at": "2026-10-14T20:00:00Z", "updated_at": "2026-10-14T21:00:00Z",
-            "status": "completed", "conclusion": "failure", "run_attempt": 1, "name": "CI",
-            "event": "merge_group",
-        }
         github.add(runs_window_path(datetime(2026, 10, 12, tzinfo=UTC), NOW),
-                   FakeResponse(payload={"total_count": 1, "workflow_runs": [run_payload]}))
+                   FakeResponse(payload={"total_count": 0, "workflow_runs": []}))
 
         run_backfill(service)
 
-        stored = rows(service, "SELECT state, last_attempt_at FROM pr_events WHERE number = 888")
-        assert stored == [{"state": "open", "last_attempt_at": "2026-10-14T21:00:00Z"}]
+        stored = rows(service, "SELECT state FROM pr_events WHERE number = 888")
+        assert stored == [{"state": "open"}]
         events = rows(service, "SELECT actor, detail FROM pr_timeline WHERE number = 888 AND kind = 'dequeued'")
         assert events == [{"actor": "github-merge-queue", "detail": "failed checks"}]
 
@@ -2149,13 +2269,12 @@ class TestRuns:
         assert after["ejection_events_queue"] == before["ejection_events_queue"] + 1
         assert after["ejection_events_failed_checks"] == before["ejection_events_failed_checks"] + 1
 
-        # Once its last attempt is older than the refresh window, the pull
-        # request is left alone: caught, out of the queue, known.
-        with sqlite3.connect(service.db_file) as conn:
-            conn.execute("UPDATE pr_events SET last_attempt_at = '2026-10-01T00:00:00Z' WHERE number = 888")
-        calls_before = len([c for c in github.calls if c.endswith("/pulls/888")])
+        # A pass whose listing no longer names it leaves it alone: caught,
+        # out of the queue, known.
+        calls_before = sum(1 for call in github.calls if "/888/" in call)
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[]))
         run_backfill(service)
-        assert len([c for c in github.calls if c.endswith("/pulls/888")]) == calls_before
+        assert sum(1 for call in github.calls if "/888/" in call) == calls_before
 
     def test_a_stored_open_pr_is_refetched_when_it_later_merges(
         self, service: CIObservePRs, github: FakeGitHub
@@ -2175,6 +2294,7 @@ class TestRuns:
         ]
         github.add(f"/repos/osac-project/{REPO}/pulls/889", FakeResponse(payload=open_pr))
         route_pr(github, {**fixture, "pr": open_pr, "graph": graph}, number=889)
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[open_pr]))
         seed_jobs(
             service,
             [(31, 9401, "CI", "merge_group", "e" * 40, "2026-10-14T20:30:00Z", "success")],
@@ -2191,8 +2311,8 @@ class TestRuns:
         run_backfill(service)
         assert rows(service, "SELECT state FROM pr_events WHERE number = 889") == [{"state": "open"}]
 
-        # It merges: the closed listing sees it, and the stored-open row is
-        # refetched instead of skipped.
+        # It merges: the open listing stops naming it and the closed listing
+        # sees it, so the stored-open row is refetched instead of skipped.
         merged_pr = dict(open_pr)
         merged_pr.update({"state": "closed", "merged_at": "2026-10-14T23:00:00Z",
                           "closed_at": "2026-10-14T23:00:00Z"})
@@ -2201,6 +2321,7 @@ class TestRuns:
         listing = f"/repos/osac-project/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100" \
                   f"&since={iso(RETENTION_START)}"
         github.add(listing, FakeResponse(payload=[merged_pr]))
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[]))
 
         run_backfill(service)
 
