@@ -23,6 +23,25 @@ require_recorded_cluster
 
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
 OSAC_DIR="${OSAC_DIR:-/opt/osac}"
+OSAC_ANSIBLE_COLLECTIONS_PATH="${OSAC_DIR}/osac-aap/collections:${OSAC_DIR}/osac-aap/vendor"
+if [[ -n "${ANSIBLE_COLLECTIONS_PATH:-}" ]]; then
+    OSAC_ANSIBLE_COLLECTIONS_PATH+=":${ANSIBLE_COLLECTIONS_PATH}"
+fi
+
+# Validate the full Ansible search path before Containerlab or the management
+# NIC changes the host. Keep the selected OSAC checkout ahead of caller paths.
+has_network_runner_switch_role() {
+    local collection_root
+    local -a collection_roots
+    IFS=: read -r -a collection_roots <<<"$1"
+    for collection_root in "${collection_roots[@]}"; do
+        [[ -d "${collection_root}/ansible_collections/ansible_network/network_runner/roles/switch" ]] \
+            && return 0
+    done
+    return 1
+}
+has_network_runner_switch_role "$OSAC_ANSIBLE_COLLECTIONS_PATH" \
+    || { echo "ERROR: ansible_network.network_runner switch role is missing from the selected OSAC checkout and ANSIBLE_COLLECTIONS_PATH." >&2; exit 1; }
 
 LAB_NAME="agentless-net-lab"
 PREFIX="clab-${LAB_NAME}"
@@ -38,16 +57,23 @@ UPSTREAM_ROUTER_IP="10.253.0.2/30"
 
 info() { echo "==> $*"; }
 
-# A completed BMaaS tenant is tied to the net-node container that holds its
-# provider routes and SQLite state. Refuse a fresh or changed node before the
-# topology command can erase that state and leave a stale Ready tenant behind.
+# Check the tenant, pool, and provider-state marker with the networking stage's
+# exact reuse rules before Containerlab can change the topology. This script
+# already holds the shared host lock while the read-only check runs.
 guard_bmaas_provider_state() {
     [[ "${DEPLOY_SUITE:-caas}" == "bmaas" ]] || return 0
 
-    local state_json state_name recorded_node_id current_node_id
+    if ! DEPLOY_SUITE=bmaas OSAC_NAMESPACE="$OSAC_NAMESPACE" \
+        OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}" \
+        bash "${SCRIPT_DIR}/prepare-bmaas-networking.sh" --check-reuse; then
+        echo "ERROR: BMaaS state preflight failed; the Containerlab topology was not changed." >&2
+        exit 1
+    fi
+
+    local state_json state_name container running
     state_json="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$BMaaS_STATE_CONFIGMAP" \
         -n "$OSAC_NAMESPACE" --ignore-not-found -o json)" \
-        || { echo "ERROR: could not check the saved BMaaS provider-state marker." >&2; exit 1; }
+        || { echo "ERROR: could not recheck the BMaaS provider-state marker." >&2; exit 1; }
     [[ -n "$state_json" ]] || return 0
     state_name="$(jq -r '.metadata.name // ""' <<<"$state_json")" \
         || { echo "ERROR: the BMaaS provider-state response is not valid JSON." >&2; exit 1; }
@@ -59,15 +85,13 @@ guard_bmaas_provider_state() {
     fi
     [[ "$state_name" == "$BMaaS_STATE_CONFIGMAP" ]] \
         || { echo "ERROR: the provider-state lookup returned an unexpected ConfigMap." >&2; exit 1; }
-    recorded_node_id="$(jq -er '.data["net-node-container-id"] | select(type == "string" and length > 0)' \
-        <<<"$state_json")" \
-        || { echo "ERROR: the BMaaS provider-state marker has no net-node container ID." >&2; exit 1; }
-    current_node_id="$(docker inspect --format '{{.Id}}' "$NET_NODE" 2>/dev/null || true)"
-    [[ "$current_node_id" == "$recorded_node_id" ]] \
-        || {
-            echo "ERROR: refusing to redeploy the BMaaS fabric: provider state is recorded for net-node ${recorded_node_id}, but the current net-node is ${current_node_id:-missing}. Restore the provider state or reset the existing tenant and pool before retrying." >&2
-            exit 1
-        }
+
+    # A matching marker means Containerlab must leave this exact fabric intact.
+    for container in "${SWITCHES[@]}" "$NET_NODE" "$UPSTREAM_ROUTER"; do
+        running="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)"
+        [[ "$running" == true ]] \
+            || { echo "ERROR: refusing to redeploy marked BMaaS provider state because ${container} is not running." >&2; exit 1; }
+    done
 }
 
 # AAP networking jobs read their password-free host inventory from this
@@ -347,15 +371,6 @@ fi
 INVENTORY="${INFRA_DIR}/inventory/inventory.yml"
 RESOLVED_INVENTORY=$(mktemp --suffix=.yml)
 MGMT_PREFIX="$MGMT_PREFIX" envsubst < "$INVENTORY" > "$RESOLVED_INVENTORY"
-
-# The workflow installs OSAC in runner.temp, while ansible.cfg retains /opt/osac
-# for local runs. Override that path so this playbook uses the current checkout.
-OSAC_ANSIBLE_COLLECTIONS_PATH="${OSAC_DIR}/osac-aap/collections:${OSAC_DIR}/osac-aap/vendor"
-if [[ -n "${ANSIBLE_COLLECTIONS_PATH:-}" ]]; then
-    OSAC_ANSIBLE_COLLECTIONS_PATH+=":${ANSIBLE_COLLECTIONS_PATH}"
-fi
-[[ -d "${OSAC_DIR}/osac-aap/vendor/ansible_collections/ansible_network/network_runner/roles/switch" ]] \
-    || { echo "ERROR: the selected OSAC checkout has no vendored network_runner switch role at ${OSAC_DIR}." >&2; exit 1; }
 
 info "Configuring trunk ports on switches..."
 ANSIBLE_COLLECTIONS_PATH="$OSAC_ANSIBLE_COLLECTIONS_PATH" ansible-playbook \

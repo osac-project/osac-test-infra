@@ -17,6 +17,15 @@ REQUESTED_POOL_CIDR="${AGENTLESS_NET_BOOTSTRAP_POOL_CIDR:-}"
 info() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# The fabric deploy calls this read-only mode before Containerlab can change
+# the topology. Normal invocation takes the shared host lock and does prep.
+PREFLIGHT_ONLY=false
+case "${1:-}" in
+    "") ;;
+    --check-reuse) PREFLIGHT_ONLY=true ;;
+    *) die "Usage: ${BASH_SOURCE[0]} [--check-reuse]" ;;
+esac
+
 [[ "${DEPLOY_SUITE:-}" == "bmaas" ]] \
     || die "prepare-bmaas-networking is only valid for DEPLOY_SUITE=bmaas."
 
@@ -26,7 +35,19 @@ source "${SCRIPT_DIR}/use-kubeconfig.sh"
 use_kubeconfig "${INFRA_DIR}/.mgmt-network"
 require_recorded_cluster
 
-for tool in curl docker grpcurl jq python3 oc; do
+if [[ "$PREFLIGHT_ONLY" != true ]]; then
+    # Keep topology teardown/deploy out of the interval between checking and
+    # recording the net-node that owns the BMaaS provider state.
+    # shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+    source "${SCRIPT_DIR}/host-bridge-lock.sh"
+    acquire_agentless_host_lock || die "Could not acquire the AgentlessNet host lock."
+fi
+
+required_tools=(curl jq python3 oc)
+if [[ "$PREFLIGHT_ONLY" != true ]]; then
+    required_tools+=(docker grpcurl)
+fi
+for tool in "${required_tools[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || die "Required networking tool '${tool}' is missing."
 done
 [[ "$OSAC_TENANT" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
@@ -43,10 +64,14 @@ UPSTREAM_ROUTER_INTERFACE="eth1"
 UPSTREAM_NET_NODE_ADDRESS="10.253.0.1"
 NET_NODE_CONTAINER="clab-agentless-net-lab-net-node"
 STATE_CONFIGMAP="agentless-net-bmaas-network-state"
-NET_NODE_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "$NET_NODE_CONTAINER" 2>/dev/null)" \
-    || die "The AgentlessNet net-node container is unavailable."
-[[ "$NET_NODE_CONTAINER_ID" =~ ^[[:xdigit:]]{64}$ ]] \
-    || die "Could not read the AgentlessNet net-node container ID."
+NET_NODE_CONTAINER_ID=""
+if command -v docker >/dev/null 2>&1 \
+    && NET_NODE_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "$NET_NODE_CONTAINER" 2>/dev/null)"; then
+    [[ "$NET_NODE_CONTAINER_ID" =~ ^[[:xdigit:]]{64}$ ]] \
+        || die "Could not read the AgentlessNet net-node container ID."
+elif [[ "$PREFLIGHT_ONLY" != true ]]; then
+    die "The AgentlessNet net-node container is unavailable."
+fi
 
 # Fulfillment routes use the OSAC CA published by trust-manager. Verify the
 # route against that bundle before sending a short-lived service-account token.
@@ -288,6 +313,7 @@ case "$TENANT_PRECHECK_HTTP_CODE" in
 esac
 RECORDED_POOL_ID=""
 RECORDED_POOL_CIDR=""
+NEED_CREATE_STATE_MARKER=false
 load_bmaas_state_marker
 if [[ "$STATE_MARKER_EXISTS" == true ]]; then
     STATE_MARKER_NODE_ID="$(jq -r '.data["net-node-container-id"] // ""' <<<"$STATE_MARKER_JSON")"
@@ -319,16 +345,7 @@ else
     if ((POOL_COUNT > 0)) || [[ "$TENANT_PRECHECK_HTTP_CODE" == 200 ]]; then
         die "Refusing to reuse an existing BMaaS pool or tenant without a provider-state marker; its net-node routes may have been lost. Restore provider state or reset the tenant and pool before retrying."
     fi
-    KUBECONFIG="$KUBECONFIG" oc create configmap "$STATE_CONFIGMAP" -n "$OSAC_NAMESPACE" \
-        --from-literal="net-node-container-id=${NET_NODE_CONTAINER_ID}" \
-        --from-literal="tenant=${OSAC_TENANT}" \
-        --from-literal="bootstrap-pool-name=${POOL_NAME}" \
-        --from-literal=state=preparing >/dev/null \
-        || die "Could not record which net-node owns the new BMaaS provider state."
-    load_bmaas_state_marker
-    [[ "$STATE_MARKER_EXISTS" == true ]] \
-        || die "The BMaaS provider-state marker was not created."
-    STATE_MARKER_STATUS=preparing
+    NEED_CREATE_STATE_MARKER=true
 fi
 
 # Validate an explicit override before either the reuse or create path. Ignore
@@ -370,6 +387,28 @@ PY
     )"; then
         die "Could not validate the requested bootstrap pool CIDR."
     fi
+fi
+
+# This check runs before Containerlab deploy. It reads existing pool, tenant,
+# and marker state, then exits without creating a marker or changing resources.
+if [[ "$PREFLIGHT_ONLY" == true ]]; then
+    info "BMaaS provider-state reuse check passed; the fabric can be deployed safely."
+    exit 0
+fi
+
+# Validate user input before creating a marker, but record ownership before the
+# first pool or tenant mutation so retries can identify partial provisioning.
+if [[ "$NEED_CREATE_STATE_MARKER" == true ]]; then
+    KUBECONFIG="$KUBECONFIG" oc create configmap "$STATE_CONFIGMAP" -n "$OSAC_NAMESPACE" \
+        --from-literal="net-node-container-id=${NET_NODE_CONTAINER_ID}" \
+        --from-literal="tenant=${OSAC_TENANT}" \
+        --from-literal="bootstrap-pool-name=${POOL_NAME}" \
+        --from-literal=state=preparing >/dev/null \
+        || die "Could not record which net-node owns the new BMaaS provider state."
+    load_bmaas_state_marker
+    [[ "$STATE_MARKER_EXISTS" == true ]] \
+        || die "The BMaaS provider-state marker was not created."
+    STATE_MARKER_STATUS=preparing
 fi
 
 if ((POOL_COUNT == 1)); then
@@ -595,11 +634,14 @@ ensure_upstream_pool_return_route "$ACTUAL_POOL_CIDR"
 
 # A Ready tenant is insufficient if a recreated net-node lost AAP's provider
 # route. Confirm the actual ExternalIP /32 remains in FRR before accepting reuse.
-DEFAULT_EXTERNAL_IP_ROUTE="$(docker exec "$NET_NODE_CONTAINER" vtysh \
-    -c "show ip route ${DEFAULT_EXTERNAL_IP}/32")" \
+DEFAULT_EXTERNAL_IP_ROUTE_JSON="$(docker exec "$NET_NODE_CONTAINER_ID" vtysh \
+    -c "show ip route ${DEFAULT_EXTERNAL_IP}/32 json")" \
     || die "Could not inspect the net-node route for default NAT ExternalIP ${DEFAULT_EXTERNAL_IP}."
-grep -Fq "${DEFAULT_EXTERNAL_IP}/32" <<<"$DEFAULT_EXTERNAL_IP_ROUTE" \
-    || die "Tenant ${OSAC_TENANT} reports Ready, but net-node has no provider route for ${DEFAULT_EXTERNAL_IP}/32; refusing to reuse stale BMaaS provider state."
+jq -e --arg prefix "${DEFAULT_EXTERNAL_IP}/32" \
+    '[.. | objects | select(.prefix == $prefix and .protocol == "static" and
+        .selected == true and .installed == true)] | length > 0' \
+    <<<"$DEFAULT_EXTERNAL_IP_ROUTE_JSON" >/dev/null \
+    || die "Tenant ${OSAC_TENANT} reports Ready, but FRR has no selected, installed static route for ${DEFAULT_EXTERNAL_IP}/32; refusing to reuse stale BMaaS provider state."
 
 # Record the actual pool and address only after both the upstream return route
 # and the provider's /32 route have been verified on this net-node.
