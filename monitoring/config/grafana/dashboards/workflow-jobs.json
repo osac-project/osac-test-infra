@@ -121,7 +121,7 @@
     {
       "id": 4,
       "title": "Queued Now",
-      "description": "Jobs waiting for a runner now. Population: the jobs the filters above pick. Time: now. Unit: jobs.",
+      "description": "Jobs waiting for a runner now. Population: the jobs the filters above pick, without the integration legs (they run on GitHub-hosted runners, see the queue graph). Time: now. Unit: jobs.",
       "type": "stat",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 4 },
       "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
@@ -135,7 +135,7 @@
         "type": "json",
         "source": "url",
         "format": "table",
-        "url": "http://127.0.0.1:9103/api/counts?category=${category:text}&repo=${repo_filter}&workflow_name=${workflow_name}&runner=${machine}&job_type=${job_type}&failure_reason=${failure_reason}&search=${search:percentencode}",
+        "url": "http://127.0.0.1:9103/api/counts?category=${category:text}&repo=${repo_filter}&workflow_name=${workflow_name}&runner=${machine}&job_type=${job_type}&failure_reason=${failure_reason}&search=${search:percentencode}&pool=runners",
         "url_options": { "method": "GET", "data": "" },
         "columns": [{ "selector": "queued", "text": "Queued", "type": "number" }]
       }]
@@ -165,7 +165,7 @@
     {
       "id": 5,
       "title": "In Progress Now",
-      "description": "Jobs running now. Population: the jobs the filters above pick. Time: now. Unit: jobs.",
+      "description": "Jobs running now. Population: the jobs the filters above pick, without the integration legs (they run on GitHub-hosted runners, see the queue graph). With the E2E category this is the load of the e2e runner pool. Time: now. Unit: jobs.",
       "type": "stat",
       "gridPos": { "h": 4, "w": 5, "x": 12, "y": 4 },
       "datasource": { "type": "yesoreyeram-infinity-datasource", "uid": "workflow-api" },
@@ -179,7 +179,7 @@
         "type": "json",
         "source": "url",
         "format": "table",
-        "url": "http://127.0.0.1:9103/api/counts?category=${category:text}&repo=${repo_filter}&workflow_name=${workflow_name}&runner=${machine}&job_type=${job_type}&failure_reason=${failure_reason}&search=${search:percentencode}",
+        "url": "http://127.0.0.1:9103/api/counts?category=${category:text}&repo=${repo_filter}&workflow_name=${workflow_name}&runner=${machine}&job_type=${job_type}&failure_reason=${failure_reason}&search=${search:percentencode}&pool=runners",
         "url_options": { "method": "GET", "data": "" },
         "columns": [{ "selector": "in_progress", "text": "In Progress", "type": "number" }]
       }]
@@ -214,7 +214,7 @@
     {
       "id": 7,
       "title": "Queue Depth & In-Progress Runs",
-      "description": "Unified queue saturation view. The all-category series stays visible for fleet capacity, while the second pair follows the Category filter (E2E by default). In-Progress counts the e2e suites and integration legs that are actually running; In-Progress (All) is those plus every other running workflow run, so the e2e line never exceeds it.",
+      "description": "Unified queue saturation view. The all-category series stays visible for fleet capacity, while the second pair follows the Category filter (E2E by default). In-Progress (e2e) counts the e2e suites running on the e2e runner pool; the integration legs (GitHub-hosted runners, no runner of that pool) are the two integration series; In-Progress (All) is all of them plus every other running workflow run, so no line exceeds it.",
       "type": "timeseries",
       "gridPos": { "h": 11, "w": 24, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -224,7 +224,9 @@
         { "matcher": { "id": "byRegexp", "options": "/^Queued \\((?!All\\)).+\\)$/" }, "properties": [{ "id": "color", "value": { "fixedColor": "#ff9800", "mode": "fixed" } }] },
         { "matcher": { "id": "byRegexp", "options": "/^In-Progress \\((?!All\\)).+\\)$/" }, "properties": [{ "id": "color", "value": { "fixedColor": "#00e5ff", "mode": "fixed" } }] },
           { "matcher": { "id": "byName", "options": "Queued (All)" }, "properties": [{ "id": "color", "value": { "fixedColor": "#f2495c", "mode": "fixed" } }] },
-          { "matcher": { "id": "byName", "options": "In-Progress (All)" }, "properties": [{ "id": "color", "value": { "fixedColor": "#5794f2", "mode": "fixed" } }] }
+          { "matcher": { "id": "byName", "options": "In-Progress (All)" }, "properties": [{ "id": "color", "value": { "fixedColor": "#5794f2", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "Queued (integration legs)" }, "properties": [{ "id": "color", "value": { "fixedColor": "#b877d9", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "In-Progress (integration legs)" }, "properties": [{ "id": "color", "value": { "fixedColor": "#8f8f9d", "mode": "fixed" } }] }
         ]
       },
       "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
@@ -232,7 +234,9 @@
         { "refId": "A", "expr": "github_actions_queued_runs_org", "legendFormat": "Queued (All)" },
         { "refId": "B", "expr": "github_actions_in_progress_runs_org", "legendFormat": "In-Progress (All)" },
         { "refId": "C", "expr": "sum(github_actions_queued_runs_by_category{category=~\"${category:regex}\"})", "legendFormat": "Queued (${category})" },
-        { "refId": "D", "expr": "sum(github_actions_in_progress_runs_by_category{category=~\"${category:regex}\"})", "legendFormat": "In-Progress (${category})" }
+        { "refId": "D", "expr": "sum(github_actions_in_progress_runs_by_category{category=~\"${category:regex}\"})", "legendFormat": "In-Progress (${category})" },
+        { "refId": "E", "expr": "sum(github_actions_queued_runs_by_category{category=\"integration\"})", "legendFormat": "Queued (integration legs)" },
+        { "refId": "F", "expr": "sum(github_actions_in_progress_runs_by_category{category=\"integration\"})", "legendFormat": "In-Progress (integration legs)" }
       ]
     },
     {

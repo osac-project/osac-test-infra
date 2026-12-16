@@ -201,6 +201,31 @@ class TestCollect:
         # The per-repo gauge still reports GitHub's run count.
         assert gauge(wfe.in_progress_runs, org=org, repo="osac") == 2
 
+    def test_integration_legs_are_not_counted_as_e2e_load(self, setup, wfe, github, R, monkeypatch):
+        """The e2e series is the load of the e2e runner pool (4 jobs per host): an integration leg is an
+        e2e row for ci-observe but runs on a GitHub-hosted runner, so it is counted as its own category.
+        The total still holds every running job."""
+        exporter = setup
+        org = wfe.ORG
+        monkeypatch.setattr(wfe, "REPOS_FILTER", ["osac"])
+        github.add(R("osac/actions/runs?status=queued&per_page=1"), FakeResponse(payload={"total_count": 1}))
+        github.add(R("osac/actions/runs?status=in_progress&per_page=1"), FakeResponse(payload={"total_count": 2}))
+        github.add(R("osac/actions/runs?status=completed&per_page=50"), FakeResponse(payload={"workflow_runs": []}))
+        active = self._active(exporter, "osac")
+        legs = [dict(active[1], id=200 + n, workflow=name, status=status)
+                for n, (name, status) in enumerate((("IT fulfillment (Tests)", "in_progress"),
+                                                    ("IT CaaS (Tests)", "in_progress"),
+                                                    ("IT operator (Flake detection)", "queued")))]
+        monkeypatch.setattr(exporter, "_fetch_active_runs", lambda repo: ([*active, *legs], True))
+        exporter.collect()
+
+        assert gauge(wfe.in_progress_by_category, org=org, category="e2e") == 3
+        assert gauge(wfe.in_progress_by_category, org=org, category="integration") == 2
+        assert gauge(wfe.queued_by_category, org=org, category="e2e") == 0
+        assert gauge(wfe.queued_by_category, org=org, category="integration") == 1
+        # 3 suites + 2 legs + the flow's own row + the lint run.
+        assert gauge(wfe.in_progress_total, org=org) == 7
+
     def test_incomplete_active_fetch_keeps_the_in_progress_total(self, setup, wfe, github, R, monkeypatch):
         exporter = setup
         org = wfe.ORG

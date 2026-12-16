@@ -215,18 +215,22 @@ zombie_total = Gauge(
 )
 in_progress_total = Gauge(
     "github_actions_in_progress_runs_org",
-    "In-progress work across all repos: the e2e suites and integration legs that are actually running plus "
-    "every other in-progress workflow run (the sum of github_actions_in_progress_runs_by_category)",
+    "In-progress work across all repos: the e2e suites, the integration legs and every other in-progress "
+    "workflow run (the sum of github_actions_in_progress_runs_by_category)",
     ["org"],
 )
 queued_by_category = Gauge(
     "github_actions_queued_runs_by_category",
-    "Queued workflow runs by category (e2e, ai, lint, ci, automation, release)",
+    "Queued workflow runs by category (e2e, integration, ai, lint, ci, automation, release). e2e is the "
+    "e2e suites that wait for a runner of the e2e pool; integration is the integration legs, which run on "
+    "GitHub-hosted runners",
     ["org", "category"],
 )
 in_progress_by_category = Gauge(
     "github_actions_in_progress_runs_by_category",
-    "In-progress workflow runs by category (e2e, ai, lint, ci, automation, release)",
+    "In-progress workflow runs by category (e2e, integration, ai, lint, ci, automation, release). e2e is the "
+    "e2e suites running on the e2e runner pool; integration is the integration legs, which run on "
+    "GitHub-hosted runners and never hold a runner of that pool",
     ["org", "category"],
 )
 oldest_queued_age = Gauge(
@@ -1247,6 +1251,20 @@ class WorkflowExporter:
         CI run's sharded fulfillment legs append the group number to it, which
         ci_observe_phases.integration_leg_kind strips."""
         return ci_observe_phases.integration_leg_kind(job.get("name"))
+
+    # The stored workflow names of the integration-leg rows (the Tests callers' and the
+    # flake campaigns'). Their category is "e2e" for ci-observe, but each leg is a job of
+    # a GitHub-hosted runner, not of the e2e runner pool the by-category gauges and the
+    # "now" tiles size.
+    INTEGRATION_ROW_WORKFLOWS: ClassVar[frozenset[str]] = frozenset(
+        name.lower()
+        for name in (*ci_observe_phases.IT_SUITE_WORKFLOWS.values(), *ci_observe_phases.IT_FLAKE_SUITE_WORKFLOWS.values())
+    )
+
+    @staticmethod
+    def _is_integration_row(record):
+        """True for the row of one integration leg (see INTEGRATION_ROW_WORKFLOWS)."""
+        return (record.get("workflow") or "").strip().lower() in WorkflowExporter.INTEGRATION_ROW_WORKFLOWS
 
     @staticmethod
     def _is_integration_leg_run(record):
@@ -4370,6 +4388,10 @@ class WorkflowExporter:
             category_in_progress = {}
             for run in current_active:
                 cat = run.get("category", "ci")
+                if cat == "e2e" and WorkflowExporter._is_integration_row(run):
+                    # An integration leg runs on a GitHub-hosted runner: counted
+                    # apart, so the e2e series stays the load of the e2e runner pool.
+                    cat = "integration"
                 if run.get("status") == "queued":
                     if run.get("zombie"):
                         continue
@@ -4380,7 +4402,7 @@ class WorkflowExporter:
             # holds its last value forever otherwise, so a category that
             # drops to zero active runs would otherwise show a stale
             # nonzero count rather than actually reaching zero.
-            for cat in set(WorkflowExporter.WORKFLOW_CATEGORIES.keys()) | {"ci"}:
+            for cat in set(WorkflowExporter.WORKFLOW_CATEGORIES.keys()) | {"ci", "integration"}:
                 queued_by_category.labels(org=ORG, category=cat).set(category_queued.get(cat, 0))
                 in_progress_by_category.labels(org=ORG, category=cat).set(category_in_progress.get(cat, 0))
             # The in-progress total is the sum of the categories, so "All" is
@@ -4686,6 +4708,9 @@ class WorkflowExporter:
                       name for matrix-strategy runs)
           search    - free-text substring match across workflow, repo,
                       trigger, branch, PR, display name, and actor
+          pool      - "runners" leaves out the integration-leg rows, which run
+                      on GitHub-hosted runners: what remains is the work of
+                      the e2e runner pool. Any other value changes nothing.
         """
         status_filter = self._parse_grafana_param(params, "status")
         repo_filter = self._parse_grafana_param(params, "repo")
@@ -4699,6 +4724,7 @@ class WorkflowExporter:
         search_lower = search_filter.lower() if search_filter else None
         limit = self._parse_limit(params)
         include_active = params.get("active", ["false"])[0].lower() == "true"
+        runners_only = params.get("pool", [""])[0].lower() == "runners"
 
         # Parse time-range filters — kept as both datetime objects (for the
         # in-memory active_runs filter below) and normalized strings (for
@@ -4782,6 +4808,11 @@ class WorkflowExporter:
         if category_filter:
             where.append("LOWER(category) = :category")
             args["category"] = category_filter.lower()
+        if runners_only:
+            names = sorted(WorkflowExporter.INTEGRATION_ROW_WORKFLOWS)
+            where.append("LOWER(workflow) NOT IN (" + ", ".join(f":it{i}" for i in range(len(names))) + ")")
+            for i, name in enumerate(names):
+                args[f"it{i}"] = name
         if runner_filter:
             # Anchored to the "-runner-" boundary rather than a bare
             # substring -- runner_name is a single "box-runner-NN" or a
@@ -4857,6 +4888,8 @@ class WorkflowExporter:
                 if repo_filter and job["repo"] != repo_filter:
                     return False
                 if category_filter and job.get("category", "").lower() != category_filter.lower():
+                    return False
+                if runners_only and WorkflowExporter._is_integration_row(job):
                     return False
                 if wf_filters:
                     wf_name = job.get("workflow", "").lower()

@@ -144,6 +144,31 @@ def test_counts_json(history):
     assert empty["total"] == 0
 
 
+def test_the_runner_pool_leaves_out_the_integration_legs(exporter):
+    """An integration leg is an "e2e" row for ci-observe, but it runs on a GitHub-hosted runner: the
+    "now" tiles ask for pool=runners and count only the work of the e2e runner pool."""
+    exporter._upsert_job(make_job(id=1, workflow="E2E vmaas (merge queue)", conclusion="success",
+                                  created_at="2026-10-10T01:00:00Z"))
+    exporter._upsert_job(make_job(id=2, workflow="IT fulfillment (Tests)", conclusion="success",
+                                  created_at="2026-10-10T02:00:00Z"))
+    running = {"repo": "osac", "category": "e2e", "status": "in_progress", "conclusion": "", "event": "pull_request",
+               "created_at": "2026-10-12T00:00:00Z", "runner_name": ""}
+    exporter.active_runs = [
+        {**running, "id": 100, "workflow": "E2E caas (merge queue)", "runner_name": "osac-3-runner-01"},
+        {**running, "id": 101, "workflow": "IT fulfillment (Tests)"},
+        {**running, "id": 102, "workflow": "IT CaaS (Tests)"},
+        {**running, "id": 103, "workflow": "IT operator (Flake detection)", "status": "queued"},
+    ]
+    everything = q(active="true", limit="1000", category="e2e")
+    assert ids(exporter.get_jobs_json(everything)) == [1, 2, 100, 101, 102, 103]
+    assert exporter.get_counts_json(everything)["in_progress"] == 3
+
+    pool = q(active="true", limit="1000", category="e2e", pool="runners")
+    assert ids(exporter.get_jobs_json(pool)) == [1, 100]
+    counts = exporter.get_counts_json(pool)
+    assert (counts["in_progress"], counts["queued"], counts["success"]) == (1, 0, 1)
+
+
 def test_counts_by_workflow(history):
     rows = history.get_counts_by_workflow_json({})
     by = {r["workflow"]: r for r in rows}
