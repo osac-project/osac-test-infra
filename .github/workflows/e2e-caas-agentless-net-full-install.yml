@@ -162,13 +162,30 @@ jobs:
     # fabric bring-up + CaaS provisioning) can take several hours in the worst
     # case. Self-hosted runners aren't bound by GitHub-hosted runners' 6h job
     # cap, so this is just an explicit upper bound, not a platform limit.
-    runs-on: ${{ needs.provision.outputs.runner-label }}
+    # "Re-run failed jobs" re-runs only the failed job; provision (which
+    # succeeded) keeps its label, naming the torn-down runner from the first
+    # attempt. Fall back to the orchestrator then; the guard step fails fast
+    # with the recovery. "Re-run all jobs" re-provisions, and the label always
+    # ends in '-<run_attempt>', so the normal path is unchanged.
+    runs-on: >-
+      ${{ endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+          && needs.provision.outputs.runner-label
+          || (inputs.orchestrator-runner-label || 'osac-ci-orchestrator') }}
     timeout-minutes: 360
     permissions:
       contents: read
     outputs:
       result: ${{ steps.test-e2e.outcome == 'success' && 'PASSED' || 'FAILED' }}
     steps:
+      # A "Re-run failed jobs" attempt landed here on the orchestrator (see
+      # runs-on): the ephemeral runner for this attempt was never provisioned,
+      # so fail fast instead of waiting forever for the torn-down one.
+      - name: Refuse a stale failed-jobs retry
+        if: ${{ !endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt)) }}
+        run: |
+          echo "::error::'Re-run failed jobs' re-ran only this job; the suite's ephemeral lab was provisioned in an earlier attempt and was torn down afterwards."
+          echo "::error::Use 'Re-run all jobs' to provision a fresh lab and re-run the suite."
+          exit 1
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
