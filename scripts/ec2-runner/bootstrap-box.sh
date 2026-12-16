@@ -94,6 +94,30 @@ elif content.count(new) == 1:
 else:
     raise SystemExit("Could not locate the setsebool call in cluster-tool v1.0.2")
 PYEOF
+
+# v1.0.2's capture step polls `virsh domstate` for 5 minutes (150 x 2s)
+# before declaring the VM unstoppable; the SNO source node does not
+# always power off that fast (observed three times in a row with the
+# current assisted installer images), and the flavor is etcd-prepped for
+# a clean boot either way. Give it 10 minutes instead.
+# Upstream fix: osac-project/cluster-tool#54 — drop this patch and bump
+# CLUSTER_TOOL_TAG once a tag carrying it is cut.
+python3 - <<'PYEOF'
+from pathlib import Path
+script = Path("/usr/local/bin/cluster-tool")
+content = script.read_text()
+old = "    for _ in range(150):"
+new = "    for _ in range(300):"
+old_msg = '        sys.exit("VM did not shut down in 5 minutes")'
+new_msg = '        sys.exit("VM did not shut down in 10 minutes")'
+if content.count(old) == 1 and content.count(old_msg) == 1:
+    content = content.replace(old, new, 1).replace(old_msg, new_msg, 1)
+    script.write_text(content)
+elif content.count(new) == 1 and content.count(new_msg) == 1:
+    pass
+else:
+    raise SystemExit("Could not locate the capture shutdown loop in cluster-tool v1.0.2")
+PYEOF
 restorecon -F /usr/local/bin/cluster-tool || true
 cluster-tool connect local --host local --data-path /var/lib/cluster-tool
 cluster-tool setup client
