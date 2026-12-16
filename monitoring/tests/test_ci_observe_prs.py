@@ -2276,6 +2276,21 @@ class TestRuns:
         run_backfill(service)
         assert sum(1 for call in github.calls if "/888/" in call) == calls_before
 
+        # The refresh bound: a listed open pull request whose row is fresh
+        # is not re-read -- a busy repository updates every open pull
+        # request constantly, and the shared budget is not spent on rows
+        # whose queue events did not move. Aged past the bound, it is.
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[open_pr]))
+        run_backfill(service)
+        assert sum(1 for call in github.calls if "/888/" in call) == calls_before
+        with sqlite3.connect(service.db_file) as conn:
+            conn.execute(
+                "UPDATE pr_events SET fetched_at = ? WHERE number = 888",
+                (iso(NOW - timedelta(minutes=25)),),
+            )
+        run_backfill(service)
+        assert sum(1 for call in github.calls if "/888/" in call) > calls_before
+
     def test_a_stored_open_pr_is_refetched_when_it_later_merges(
         self, service: CIObservePRs, github: FakeGitHub
     ) -> None:
