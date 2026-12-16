@@ -3156,8 +3156,10 @@ class CIObservePRs:
             }
         notes = [
             "An entry is an open pull request whose last stored queue event is an add. The store "
-            "is refreshed every ten minutes: an entry added since the last pass reaches the next "
-            "one, and an open pull request the backfill has not read yet holds no events at all.",
+            "is refreshed every ten minutes and re-reads each open pull request at least once "
+            "every twenty minutes: an entry added since its pull request's last read reaches the "
+            "store within one refresh bound, and an open pull request the backfill has not read "
+            "yet holds no events at all.",
         ]
         return {
             "mode": "queue",
