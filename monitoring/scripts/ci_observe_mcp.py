@@ -1628,6 +1628,13 @@ def _runner_health(config: Config, arguments: dict) -> Answer:
 
 def _ci_queue(config: Config, arguments: dict) -> Answer:
     body, refused = _fleet_document(config, "/api/fleet/queue", "queue")
+    entries_status, entries_body = fetch_json(config, "/api/ci-observe/prs?mode=queue")
+    entries_refused = (
+        ""
+        if entries_status == 200 and isinstance(entries_body, dict)
+        and isinstance(entries_body.get("queue"), list)
+        else f"the exporter answered HTTP {entries_status} for the merge queue's entries"
+    )
     rows: list[dict] = []
     notes = list(body.get("notes") or [])
     total = 0
@@ -1639,10 +1646,15 @@ def _ci_queue(config: Config, arguments: dict) -> Answer:
         zombie_by_repo = body.get("zombie_by_repo") if isinstance(body.get("zombie_by_repo"), dict) else {}
         in_progress_by_repo = (body.get("in_progress_by_repo")
                                if isinstance(body.get("in_progress_by_repo"), dict) else {})
+        entries = (
+            [dict(entry, queue_entry=True) for entry in (entries_body.get("queue") or [])]
+            if not entries_refused else []
+        )
         headline = {
             "queued_org": body.get("queued_org"),
             "zombie_org": body.get("zombie_org"),
             "in_progress_org": body.get("in_progress_org"),
+            "queue_entries": len(entries) if not entries_refused else None,
             "actions_api_remaining": rate_limit.get("actions_api_remaining"),
             "runner_api_remaining": rate_limit.get("runner_api_remaining"),
             "runners_online": runners.get("online"),
@@ -1654,12 +1666,12 @@ def _ci_queue(config: Config, arguments: dict) -> Answer:
             for repo in sorted(set(queued_by_repo) | set(zombie_by_repo) | set(in_progress_by_repo))
         ]
         # An all-null headline means the document said why it holds no numbers
-        # (a Prometheus the exporter could not read); seven nulls would read
+        # (a Prometheus the exporter could not read); nulls would read
         # as an empty -- and healthy -- queue.
-        every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo
+        every = ([headline] if any(value is not None for value in headline.values()) else []) + per_repo + entries
         total = len(every)
-        rows, cut = _capped(every, "rows (the queue headline, then one row per repository)",
-                            "the headline, then the repositories by name")
+        rows, cut = _capped(every, "rows (the queue headline, then one row per repository, then the "
+                            "merge queue's entries)", "the headline, then the repositories by name")
         notes += cut
         zombies = body.get("zombie_org")
         if isinstance(zombies, int) and zombies > 0:
@@ -1672,6 +1684,21 @@ def _ci_queue(config: Config, arguments: dict) -> Answer:
                 "zombie grace with no jobs ever created (outage artifacts that will never run), so "
                 "GitHub's own status=queued total still counts them. See the zombie columns, not a "
                 "contradiction."
+            )
+        if entries_refused:
+            # Never a silent zero: the entries could not be read, and that
+            # is a gap, not an empty queue.
+            notes.append(
+                f"The merge queue's entries are unknown: {entries_refused}. The queued and "
+                "in_progress numbers count workflow runs -- a different population, not the queue's "
+                "membership."
+            )
+        elif entries:
+            notes.append(
+                "Two populations, both labeled: queued and in_progress count workflow runs; the "
+                "queue_entries rows count the pull requests in the merge queue, from the store's "
+                "add and removal events -- an entry is an open pull request whose last queue event "
+                "is an add, as fresh as the last ten-minute pass."
             )
         if not rows:
             not_answerable = "; ".join(notes) or "the fleet queue document holds no numbers"
@@ -1710,14 +1737,19 @@ TOOLS.extend([
     ),
     Tool(
         name="ci_queue",
-        description="The workflow queue and its capacity right now: queued and in-progress runs"
-                    " org-wide and per repository, the zombie runs queued excludes (stuck queue"
-                    " entries GitHub never created jobs for, which will never run -- so this"
-                    " answer's queued can honestly read less than GitHub's own totals), both"
-                    " GitHub API rate limits, and how many runners are online and busy. Ask"
-                    " 'why is nothing running' here: a deep queue with idle runners, a deep"
-                    " queue with everything busy, zombies making GitHub's queue look deep, and"
-                    " a spent rate limit each mean something different.",
+        description="The workflow queue, its capacity and its membership right now: queued and"
+                    " in-progress runs org-wide and per repository, the merge queue's entries"
+                    " (one row per open pull request whose last queue event is an add, from the"
+                    " store's add and removal events -- GitHub has no API for the queue's"
+                    " membership), the zombie runs queued excludes (stuck queue entries GitHub"
+                    " never created jobs for, which will never run -- so this answer's queued can"
+                    " honestly read less than GitHub's own totals), both GitHub API rate limits,"
+                    " and how many runners are online and busy. The runs and the entries are two"
+                    " populations, both labeled: an entry waiting for its batch has no queued run,"
+                    " and a queued run is not a merge-queue entry. Ask 'why is nothing running'"
+                    " here: a deep queue with idle runners, a deep queue with everything busy,"
+                    " zombies making GitHub's queue look deep, and a spent rate limit each mean"
+                    " something different.",
         schema={"type": "object", "properties": {}, "required": []},
         handler=_ci_queue,
     ),

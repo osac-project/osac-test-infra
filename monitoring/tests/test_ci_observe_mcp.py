@@ -751,12 +751,28 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
         "about": [{"population": "the workflow queue"}],
         "notes": [],
     })
+    # The merge queue's entries, from the pull request store's events: a
+    # different population than the runs above -- an entry waiting for its
+    # batch has no queued run. Both are in the answer, each labeled.
+    web.add("http://exporter/api/ci-observe/prs?mode=queue", {
+        "mode": "queue",
+        "queue": [
+            {"repo": "osac", "number": 3138, "title": "OSAC-9094: Derive eligible ExternalIP DNS names",
+             "author": "tchughesiv", "enqueued_at": "2026-12-16T08:07:43Z",
+             "enqueued_by": "osac-ci[bot]", "url": "https://github.com/osac-project/osac/pull/3138"},
+        ],
+        "about": [], "notes": [],
+    })
     answer = tool_call(config, "ci_queue", {})
     assert answer["rows"] == [
-        {"queued_org": 2, "zombie_org": 18, "in_progress_org": 5, "actions_api_remaining": 14714,
-         "runner_api_remaining": 14794, "runners_online": 3, "runners_busy": 2},
+        {"queued_org": 2, "zombie_org": 18, "in_progress_org": 5, "queue_entries": 1,
+         "actions_api_remaining": 14714, "runner_api_remaining": 14794,
+         "runners_online": 3, "runners_busy": 2},
         {"repo": "osac", "queued": 2, "zombie": 18, "in_progress": 4},
         {"repo": "osac-test-infra", "queued": 0, "zombie": 0, "in_progress": 1},
+        {"repo": "osac", "number": 3138, "title": "OSAC-9094: Derive eligible ExternalIP DNS names",
+         "author": "tchughesiv", "enqueued_at": "2026-12-16T08:07:43Z", "enqueued_by": "osac-ci[bot]",
+         "url": "https://github.com/osac-project/osac/pull/3138", "queue_entry": True},
     ]
     assert answer["api_url"] == "http://exporter/api/fleet/queue"
     # The workflow-metrics dashboard: its panels show the per-repository
@@ -768,9 +784,31 @@ def test_ci_queue_answers_the_headline_and_the_repositories(config, web):
     # Zombies are the one place this answer honestly disagrees with GitHub's
     # own status=queued total; the note says so before an investigator reads
     # the 2-vs-20 gap as a stale metric (the 0-vs-18 read of 2026-12-12).
-    assert len(answer["notes"]) == 1
+    # The entries note names the two populations, so a reader never reads
+    # "2 queued runs" as "one pull request in the queue" or the reverse.
+    assert len(answer["notes"]) == 2
     assert "18 zombie run(s) are excluded from 'queued'" in answer["notes"][0]
     assert "GitHub's own status=queued total still counts them" in answer["notes"][0]
+    assert "Two populations, both labeled" in answer["notes"][1]
+    assert "queue_entries rows count the pull requests in the merge queue" in answer["notes"][1]
+
+
+def test_ci_queue_names_the_entries_it_could_not_read(config, web):
+    """The entries document refused: the answer says the entries are
+    unknown -- never a silent zero -- and the runs numbers stay labeled as
+    the other population."""
+    web.add("http://exporter/api/fleet/queue", {
+        "queued_org": 0, "in_progress_org": 5, "zombie_org": 0,
+        "queued_by_repo": {"osac": 0}, "in_progress_by_repo": {"osac": 5}, "zombie_by_repo": {"osac": 0},
+        "rate_limit": {"actions_api_remaining": 14714, "runner_api_remaining": 14794},
+        "runners": {"online": 3, "busy": 2},
+        "about": [{"population": "the workflow queue"}],
+        "notes": [],
+    })
+    web.add("http://exporter/api/ci-observe/prs?mode=queue", {"message": "down"}, status=503)
+    answer = tool_call(config, "ci_queue", {})
+    assert answer["rows"][0]["queue_entries"] is None
+    assert any("The merge queue's entries are unknown" in note for note in answer["notes"])
 
 
 def test_a_prometheus_the_exporter_cannot_read_is_not_answerable(config, web):
