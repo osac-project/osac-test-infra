@@ -258,13 +258,13 @@ jobs:
         run: make -C infra/agentless-net test-e2e
 
       - name: Gather infra diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         continue-on-error: true
         timeout-minutes: 10
         run: make -C infra/agentless-net gather-infra
 
       - name: Gather e2e diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         continue-on-error: true
         timeout-minutes: 10
         run: make -C infra/agentless-net gather-e2e

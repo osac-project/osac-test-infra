@@ -549,21 +549,21 @@ jobs:
           make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST='not TestCrossTenantBmaasNetworking'
 
       - name: Gather infra diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
         run: make gather-infra INFRA=netris
 
       - name: Gather management cluster diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
         run: make -C infra/netris gather-mgmt-cluster
 
       - name: Gather Netris diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
@@ -573,7 +573,7 @@ jobs:
 
       - name: Select kubeconfig for artifact collection
         id: artifact-kubeconfig
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         run: |
           set -euo pipefail
@@ -594,7 +594,7 @@ jobs:
           fi
 
       - name: Gather and redact Netris artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-artifacts
         with:
           namespace: osac-e2e-ci
@@ -602,7 +602,7 @@ jobs:
           artifact-name: ${{ inputs.deploy-suite }}-netris-artifacts
 
       - name: Gather EC2 runner artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-ec2-runner-artifacts
         with:
           artifact-name: bmaas-netris-ec2-runner-logs  # one per suite: the merge queue runs both in one run

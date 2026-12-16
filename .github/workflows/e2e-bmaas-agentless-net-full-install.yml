@@ -314,7 +314,7 @@ jobs:
           echo "Staged lab secrets are present; job wiring is OK."
 
       - name: Gather EC2 runner artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-ec2-runner-artifacts
 
   teardown:

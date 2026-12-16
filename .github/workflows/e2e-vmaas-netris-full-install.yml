@@ -384,12 +384,14 @@ jobs:
                 && (inputs.run-tests == false
                     || (steps.test.outcome == 'success'
                         && (inputs.storage-enabled == false || steps.storage_tests.outcome == 'success')))))
+           && steps.guard.outcome != 'failure'
            && 'PASSED' || 'FAILED' }}
     steps:
       # A "Re-run failed jobs" attempt landed here on the orchestrator (see
       # runs-on): the ephemeral runner for this attempt was never provisioned,
       # so fail fast instead of waiting forever for the torn-down one.
       - name: Refuse a stale failed-jobs retry
+        id: guard
         if: ${{ !endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt)) }}
         run: |
           echo "::error::'Re-run failed jobs' re-ran only this job; the suite's ephemeral lab was provisioned in an earlier attempt and was torn down afterwards."
@@ -781,7 +783,7 @@ jobs:
           make test-vmaas-storage
 
       - name: Gather infra diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
@@ -793,14 +795,14 @@ jobs:
           make gather-infra INFRA=netris
 
       - name: Gather management cluster diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
         run: make -C infra/netris gather-mgmt-cluster
 
       - name: Gather Netris diagnostics
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
@@ -810,7 +812,7 @@ jobs:
 
       - name: Select kubeconfig for artifact collection
         id: artifact-kubeconfig
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         shell: bash
         run: |
           set -euo pipefail
@@ -831,7 +833,7 @@ jobs:
           fi
 
       - name: Gather and redact Netris artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-artifacts
         with:
           namespace: osac-e2e-ci
@@ -839,7 +841,7 @@ jobs:
           artifact-name: ${{ inputs.deploy-suite }}-netris-artifacts${{ inputs.storage-enabled && '-vast' || '' }}
 
       - name: Gather EC2 runner artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-ec2-runner-artifacts
         with:
           artifact-name: vmaas-netris-ec2-runner-logs${{ inputs.storage-enabled && '-vast' || '' }}  # one per suite: the merge queue runs both in one run
