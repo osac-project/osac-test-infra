@@ -26,7 +26,7 @@ source "${SCRIPT_DIR}/use-kubeconfig.sh"
 use_kubeconfig "${INFRA_DIR}/.mgmt-network"
 require_recorded_cluster
 
-for tool in curl grpcurl jq python3 oc; do
+for tool in curl docker grpcurl jq python3 oc; do
     command -v "$tool" >/dev/null 2>&1 || die "Required networking tool '${tool}' is missing."
 done
 [[ "$OSAC_TENANT" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
@@ -37,15 +37,18 @@ done
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 AUTH_CONFIG="${TMP_DIR}/curl-auth.conf"
-FULFILLMENT_CA_FILE="${TMP_DIR}/fulfillment-ingress-ca.crt"
+FULFILLMENT_CA_FILE="${TMP_DIR}/fulfillment-osac-ca.pem"
+UPSTREAM_ROUTER_CONTAINER="clab-agentless-net-lab-upstream-router"
+UPSTREAM_ROUTER_INTERFACE="eth1"
+UPSTREAM_NET_NODE_ADDRESS="10.253.0.1"
 
-# Trust the OpenShift default ingress CA and verify the Fulfillment route before
-# creating a token; do not send the service-account credential to an untrusted host.
-if ! KUBECONFIG="$KUBECONFIG" oc get configmap default-ingress-cert \
-    -n openshift-config-managed -o json \
-    | jq -er '.data["ca-bundle.crt"] | select(type == "string" and length > 0)' \
+# Fulfillment routes use the OSAC CA published by trust-manager. Verify the
+# route against that bundle before sending a short-lived service-account token.
+if ! KUBECONFIG="$KUBECONFIG" oc get configmap ca-bundle \
+    -n "$OSAC_NAMESPACE" -o json \
+    | jq -er '.data["bundle.pem"] | select(type == "string" and length > 0)' \
         >"$FULFILLMENT_CA_FILE"; then
-    die "Could not read the OpenShift default ingress CA bundle."
+    die "Could not read the OSAC Fulfillment CA bundle."
 fi
 chmod 0600 "$FULFILLMENT_CA_FILE"
 
@@ -84,61 +87,102 @@ api_request() {
     curl "${args[@]}" "${API_BASE}${path}"
 }
 
-# Fresh installs return an empty pool list without the REST gateway's zero-valued
-# total field. Seed tenant quotas through the private API before onboarding starts.
-seed_tenant_network_quotas() {
-    local quota_name dimension value matches count create_body
-    local -a quotas=(
-        "bmaas-network-vnets|network.virtual_networks|20"
-        "bmaas-network-subnets|network.subnets|20"
-        "bmaas-network-security-groups|network.security_groups|20"
-        "bmaas-network-nat-gateways|network.nat_gateways|5"
-        "bmaas-network-external-ips|network.external_ips|20"
+# Use DNS-safe names for the global defaults that apply before any tenant exists.
+quota_default_name() {
+    python3 -c 'import re, sys
+dimension = sys.argv[1].lower()
+base = re.sub(r"[^a-z0-9]+", "-", dimension).strip("-")[:54].rstrip("-")
+print(f"limit-{base}" if base else "limit")' "$1"
+}
+
+seed_quota_defaults() {
+    local dimension value name list_request existing_id request count
+    local quota_list_file="${TMP_DIR}/quota-default-list.json"
+    local -a dimensions=(
+        network.virtual_networks
+        network.subnets
+        network.security_groups
+        network.nat_gateways
+        network.external_ips
     )
-    local quota_list_file="${TMP_DIR}/quota-limits.json"
+    value="${OSAC_E2E_QUOTA_DEFAULT:-10000}"
+    [[ "$value" =~ ^[0-9]+$ ]] || die "OSAC_E2E_QUOTA_DEFAULT must be a non-negative integer."
 
-    if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" -H "Authorization: Bearer ${api_token}" \
-        -format json -d '{}' "${FULFILLMENT_HOST}:443" osac.private.v1.QuotaLimits/List \
-        >"$quota_list_file"; then
-        die "Could not list tenant quota limits from the private Fulfillment API."
-    fi
-
-    for entry in "${quotas[@]}"; do
-        IFS='|' read -r quota_name dimension value <<<"$entry"
-        matches="$(jq -c --arg name "$quota_name" --arg tenant "$OSAC_TENANT" \
-            '[.items[]? | select(.metadata.name == $name and .metadata.tenant == $tenant)]' \
-            "$quota_list_file")" \
-            || die "Could not find the existing quota named ${quota_name}."
-        count="$(jq -er 'length' <<<"$matches")" \
-            || die "Could not count existing quota entries for ${quota_name}."
-        case "$count" in
-            1)
-                if ! jq -e --arg dimension "$dimension" --argjson value "$value" \
-                    '.[0].spec.scope == "QUOTA_SCOPE_TENANT" and
-                     .[0].spec.dimension == $dimension and .[0].spec.value == $value' \
-                    <<<"$matches" >/dev/null; then
-                    die "Existing tenant quota ${quota_name} has a different scope, dimension, or limit."
-                fi
-                info "Tenant quota ${dimension} is already set to ${value}."
-                ;;
-            0)
-                create_body="$(jq -cn --arg name "$quota_name" --arg tenant "$OSAC_TENANT" \
-                    --arg dimension "$dimension" --argjson value "$value" \
-                    '{object:{metadata:{name:$name,tenant:$tenant},spec:{scope:"QUOTA_SCOPE_TENANT",dimension:$dimension,value:$value}}}')" \
-                    || die "Could not prepare the tenant quota request for ${dimension}."
-                if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" -H "Authorization: Bearer ${api_token}" \
-                    -format json -d "$create_body" "${FULFILLMENT_HOST}:443" \
-                    osac.private.v1.QuotaLimits/Create >/dev/null; then
-                    die "Could not create tenant quota ${dimension} for ${OSAC_TENANT}."
-                fi
-                info "Created tenant quota ${dimension} with limit ${value}."
-                ;;
-            *)
-                die "Found ${count} tenant quotas named ${quota_name}; refusing ambiguous limits."
-                ;;
-        esac
+    for dimension in "${dimensions[@]}"; do
+        list_request="$(jq -cn --arg dimension "$dimension" \
+            '{filter: ("this.spec.dimension == \"" + $dimension + "\"")}')" \
+            || die "Could not prepare a default quota lookup for ${dimension}."
+        if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
+            -H "Authorization: Bearer ${api_token}" -format json -format-error \
+            -d "$list_request" "${FULFILLMENT_HOST}:443" \
+            osac.private.v1.QuotaDefaultLimits/List >"$quota_list_file"; then
+            die "Could not list default quota limits for ${dimension}."
+        fi
+        count="$(jq -er --arg dimension "$dimension" \
+            '[.items[]? | select(.spec.dimension == $dimension)] | length' "$quota_list_file")" \
+            || die "Could not count default quota rows for ${dimension}."
+        ((count <= 1)) || die "Found ${count} default quota rows for ${dimension}; refusing ambiguous defaults."
+        existing_id="$(jq -r --arg dimension "$dimension" \
+            '[.items[]? | select(.spec.dimension == $dimension)][0].id // empty' "$quota_list_file")" \
+            || die "Could not read the default quota ID for ${dimension}."
+        if [[ -n "$existing_id" ]]; then
+            request="$(jq -cn --arg id "$existing_id" --arg value "$value" \
+                '{object:{id:$id,spec:{value:$value}},updateMask:{paths:["spec.value"]}}')" \
+                || die "Could not prepare a default quota update for ${dimension}."
+            if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
+                -H "Authorization: Bearer ${api_token}" -format json -format-error \
+                -d "$request" "${FULFILLMENT_HOST}:443" \
+                osac.private.v1.QuotaDefaultLimits/Update >/dev/null; then
+                die "Could not update the default quota for ${dimension}."
+            fi
+        else
+            name="$(quota_default_name "$dimension")" \
+                || die "Could not make a valid default quota name for ${dimension}."
+            request="$(jq -cn --arg name "$name" --arg dimension "$dimension" --arg value "$value" \
+                '{object:{metadata:{name:$name},spec:{dimension:$dimension,value:$value}}}')" \
+                || die "Could not prepare a default quota create for ${dimension}."
+            if ! grpcurl -cacert "$FULFILLMENT_CA_FILE" \
+                -H "Authorization: Bearer ${api_token}" -format json -format-error \
+                -d "$request" "${FULFILLMENT_HOST}:443" \
+                osac.private.v1.QuotaDefaultLimits/Create >/dev/null; then
+                die "Could not create the default quota for ${dimension}."
+            fi
+        fi
+        info "Quota default ${dimension} is set to ${value}."
     done
     unset api_token
+}
+
+# The shared pool's return traffic must reach the net-node, which applies the
+# default NAT gateway rules for tenant ExternalIPs.
+ensure_upstream_pool_return_route() {
+    local cidr="$1" route_output route_counts matches lines
+    docker inspect "$UPSTREAM_ROUTER_CONTAINER" >/dev/null 2>&1 \
+        || die "The Containerlab upstream router is unavailable for the pool return route."
+    route_output="$(docker exec "$UPSTREAM_ROUTER_CONTAINER" ip -4 route show exact "$cidr")" \
+        || die "Could not inspect the upstream route for ExternalIPPool ${cidr}."
+    if [[ -z "$route_output" ]]; then
+        docker exec "$UPSTREAM_ROUTER_CONTAINER" ip -4 route replace "$cidr" \
+            via "$UPSTREAM_NET_NODE_ADDRESS" dev "$UPSTREAM_ROUTER_INTERFACE" \
+            || die "Could not add the return route for ExternalIPPool ${cidr}."
+        route_output="$(docker exec "$UPSTREAM_ROUTER_CONTAINER" ip -4 route show exact "$cidr")" \
+            || die "Could not verify the upstream return route for ExternalIPPool ${cidr}."
+    fi
+    route_counts="$(awk -v cidr="$cidr" -v next_hop="$UPSTREAM_NET_NODE_ADDRESS" \
+        -v interface="$UPSTREAM_ROUTER_INTERFACE" '
+        NF {
+            lines++
+            if ($1 == cidr && $2 == "via" && $3 == next_hop && $4 == "dev" && $5 == interface) {
+                matches++
+            }
+        }
+        END { printf "%d %d\n", matches, lines }
+    ' <<<"$route_output")" \
+        || die "Could not parse the upstream return route for ExternalIPPool ${cidr}."
+    read -r matches lines <<<"$route_counts"
+    [[ "$matches" == 1 && "$lines" == 1 ]] \
+        || die "The upstream route for ${cidr} does not return through ${UPSTREAM_NET_NODE_ADDRESS} on ${UPSTREAM_ROUTER_INTERFACE}."
+    info "Upstream router returns ${cidr} through the AgentlessNet net-node."
 }
 
 # Reuse an existing pool by name, or choose a non-overlapping /24 from the
@@ -326,10 +370,11 @@ for ((attempt = 1; attempt <= 60; attempt++)); do
     sleep 10
 done
 [[ "$POOL_READY" == true ]] || die "Timed out waiting for ExternalIPPool ${POOL_ID} to become Ready."
+ensure_upstream_pool_return_route "$POOL_CIDR"
 
-# The BMaaS profile may not have created the E2E tenant yet. Seed its limits
-# before creating or checking it, so first-run networking is not rejected at quota zero.
-seed_tenant_network_quotas
+# Global defaults are created before the installation tenant so its first
+# VirtualNetwork, Subnet, SecurityGroup and NATGateway do not see a zero quota.
+seed_quota_defaults
 
 # Create the tenant only when missing, then wait for OSAC's explicit default-network readiness condition.
 TENANT_FILE="${TMP_DIR}/tenant.json"

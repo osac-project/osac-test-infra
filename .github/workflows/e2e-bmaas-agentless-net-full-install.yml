@@ -483,9 +483,9 @@ jobs:
           ca_file="${workdir}/fulfillment-ca.crt"
           auth_file="${workdir}/curl-auth.conf"
           tenant_file="${workdir}/tenant.json"
-          if ! oc get configmap default-ingress-cert -n openshift-config-managed -o json \
-              | jq -er '.data["ca-bundle.crt"] | select(type == "string" and length > 0)' >"$ca_file"; then
-            echo "::error::could not read the OpenShift ingress CA for the BMaaS readiness check."
+          if ! oc get configmap ca-bundle -n "$OSAC_NAMESPACE" -o json \
+              | jq -er '.data["bundle.pem"] | select(type == "string" and length > 0)' >"$ca_file"; then
+            echo "::error::could not read the OSAC CA bundle for the BMaaS readiness check."
             exit 1
           fi
           chmod 600 "$ca_file"

@@ -323,8 +323,42 @@ rm -f "$RESOLVED_INVENTORY"
 info "Preparing network node..."
 docker exec "$NET_NODE" apk add --no-cache iptables iproute2 python3 openssh conntrack-tools >/dev/null 2>&1
 if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
-    info "Installing dnsmasq and the DHCP supervisor on the network node"
-    docker exec "$NET_NODE" apk add --no-cache dnsmasq supervisor
+    info "Installing BMaaS DHCP and local static-route tools on the network node"
+    docker exec "$NET_NODE" apk add --no-cache dnsmasq supervisor frr frr-openrc openrc procps
+    # AgentlessNet NAT jobs use vtysh for ExternalIP /32 routes. Start zebra
+    # and staticd locally without enabling BGP peering with the upstream router.
+    docker exec -i "$NET_NODE" sh -s <<'SH'
+set -eu
+mkdir -p /run/openrc
+touch /run/openrc/softlevel
+for daemon in zebra staticd; do
+    if grep -q "^${daemon}=" /etc/frr/daemons; then
+        sed -i "s/^${daemon}=.*/${daemon}=yes/" /etc/frr/daemons
+    else
+        printf '%s=yes\n' "$daemon" >>/etc/frr/daemons
+    fi
+    config="/etc/frr/${daemon}.conf"
+    if [ ! -e "$config" ]; then
+        : >"$config"
+    fi
+    chown frr:frr "$config"
+    chmod 0640 "$config"
+done
+# Keep FRR local to the net-node; this lab does not peer with upstream BGP.
+if grep -q '^bgpd=' /etc/frr/daemons; then
+    sed -i 's/^bgpd=.*/bgpd=no/' /etc/frr/daemons
+else
+    printf '%s\n' 'bgpd=no' >>/etc/frr/daemons
+fi
+SH
+    if ! docker exec "$NET_NODE" sh -c \
+        'pgrep -x zebra >/dev/null && pgrep -x staticd >/dev/null && vtysh -c "show running-config" >/dev/null 2>&1'; then
+        docker exec "$NET_NODE" rc-service frr start \
+            || { echo "ERROR: could not start local FRR static-route support on ${NET_NODE}." >&2; exit 1; }
+    fi
+    docker exec "$NET_NODE" sh -c \
+        'pgrep -x zebra >/dev/null && pgrep -x staticd >/dev/null && vtysh -c "show running-config" >/dev/null 2>&1' \
+        || { echo "ERROR: local FRR zebra/staticd is not ready on ${NET_NODE}." >&2; exit 1; }
     docker exec "$NET_NODE" sh -ec '
 mkdir -p /etc/agentless-net/supervisor.d /var/log/agentless-net
 printf "%s\n" "; placeholder so the include glob matches" > /etc/agentless-net/supervisor.d/placeholder.ini
@@ -385,6 +419,8 @@ docker exec "$UPSTREAM_ROUTER" ip addr replace "$UPSTREAM_ROUTER_IP" dev eth1
 docker exec "$UPSTREAM_ROUTER" ip link set eth1 up
 echo "  net-node:eth2 = ${UPSTREAM_NET_NODE_IP}, upstream-router:eth1 = ${UPSTREAM_ROUTER_IP}"
 
+info "Installing iptables on the upstream router for external NAT"
+docker exec "$UPSTREAM_ROUTER" apk add --no-cache iptables
 docker exec "$UPSTREAM_ROUTER" sysctl -w net.ipv4.ip_forward=1 >/dev/null
 docker exec "$UPSTREAM_ROUTER" iptables -t nat -C POSTROUTING -o eth0 -j MASQUERADE 2>/dev/null || \
     docker exec "$UPSTREAM_ROUTER" iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE

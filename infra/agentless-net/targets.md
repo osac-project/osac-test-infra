@@ -48,5 +48,7 @@ Helm to boot SNO and install OSAC. Go, grpcurl and uv are installed only for
 the BMaaS flow. BMaaS uses dedicated `br-bmaas1` and `br-bmaas2` bridges with
 forwarding rules limited to the two switch-facing ports; it leaves global
 bridge-filter settings and the CaaS `br-host1`/`br-host2` bridges unchanged.
-The BMaaS net-node keeps a static upstream route for tenant NAT, without
-configuring upstream BGP in this deployment stage.
+The BMaaS net-node runs local FRR zebra/staticd for provider-owned ExternalIP
+routes. The upstream router has iptables for egress NAT and a static return
+route for the shared ExternalIPPool through the net-node. This deployment
+stage does not configure upstream BGP.
