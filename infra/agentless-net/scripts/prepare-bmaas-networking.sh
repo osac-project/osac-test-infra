@@ -41,6 +41,12 @@ FULFILLMENT_CA_FILE="${TMP_DIR}/fulfillment-osac-ca.pem"
 UPSTREAM_ROUTER_CONTAINER="clab-agentless-net-lab-upstream-router"
 UPSTREAM_ROUTER_INTERFACE="eth1"
 UPSTREAM_NET_NODE_ADDRESS="10.253.0.1"
+NET_NODE_CONTAINER="clab-agentless-net-lab-net-node"
+STATE_CONFIGMAP="agentless-net-bmaas-network-state"
+NET_NODE_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "$NET_NODE_CONTAINER" 2>/dev/null)" \
+    || die "The AgentlessNet net-node container is unavailable."
+[[ "$NET_NODE_CONTAINER_ID" =~ ^[[:xdigit:]]{64}$ ]] \
+    || die "Could not read the AgentlessNet net-node container ID."
 
 # Fulfillment routes use the OSAC CA published by trust-manager. Verify the
 # route against that bundle before sending a short-lived service-account token.
@@ -85,6 +91,41 @@ api_request() {
         args+=(--header 'Content-Type: application/json' --data-binary "$body")
     fi
     curl "${args[@]}" "${API_BASE}${path}"
+}
+
+# AAP stores tenant provider state on the net-node. Keep its container identity
+# in the management cluster so a later run cannot mistake stale Ready API
+# resources for a working fabric after Containerlab replaced that node.
+load_bmaas_state_marker() {
+    STATE_MARKER_JSON="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$STATE_CONFIGMAP" \
+        -n "$OSAC_NAMESPACE" --ignore-not-found -o json)" \
+        || die "Could not read the BMaaS provider-state marker."
+    if [[ -z "$STATE_MARKER_JSON" ]]; then
+        STATE_MARKER_EXISTS=false
+        return
+    fi
+    STATE_MARKER_NAME="$(jq -r '.metadata.name // ""' <<<"$STATE_MARKER_JSON")" \
+        || die "The BMaaS provider-state marker is not valid JSON."
+    if [[ -z "$STATE_MARKER_NAME" ]]; then
+        case "$STATE_MARKER_JSON" in
+            '{}'|null) STATE_MARKER_EXISTS=false ;;
+            *) die "The BMaaS provider-state lookup returned an object without a ConfigMap name." ;;
+        esac
+    elif [[ "$STATE_MARKER_NAME" == "$STATE_CONFIGMAP" ]]; then
+        STATE_MARKER_EXISTS=true
+    else
+        die "The BMaaS provider-state lookup returned an unexpected ConfigMap."
+    fi
+}
+
+patch_bmaas_state_marker() {
+    local patch="$1"
+    KUBECONFIG="$KUBECONFIG" oc patch configmap "$STATE_CONFIGMAP" \
+        -n "$OSAC_NAMESPACE" --type=merge -p "$patch" >/dev/null \
+        || die "Could not update the BMaaS provider-state marker."
+    load_bmaas_state_marker
+    [[ "$STATE_MARKER_EXISTS" == true ]] \
+        || die "The BMaaS provider-state marker disappeared after its update."
 }
 
 # Use DNS-safe names for the global defaults that apply before any tenant exists.
@@ -235,6 +276,61 @@ done
 POOL_COUNT="$(jq -er --arg name "$POOL_NAME" '[.[] | select(.metadata.name == $name)] | length' "$POOL_ITEMS_FILE")"
 ((POOL_COUNT <= 1)) || die "More than one pool is named ${POOL_NAME}."
 
+# Refuse untracked pool or tenant reuse: without a matching marker, the Ready
+# API state may belong to a net-node whose provider routes and SQLite database
+# were erased when Containerlab recreated it.
+TENANT_PRECHECK_FILE="${TMP_DIR}/tenant-precheck.json"
+TENANT_PRECHECK_HTTP_CODE="$(api_request GET "/tenants/${OSAC_TENANT}" "$TENANT_PRECHECK_FILE")" \
+    || die "Could not check existing tenant ${OSAC_TENANT} before pool reuse."
+case "$TENANT_PRECHECK_HTTP_CODE" in
+    200|404) ;;
+    *) die "Tenant precheck returned HTTP ${TENANT_PRECHECK_HTTP_CODE}." ;;
+esac
+RECORDED_POOL_ID=""
+RECORDED_POOL_CIDR=""
+load_bmaas_state_marker
+if [[ "$STATE_MARKER_EXISTS" == true ]]; then
+    STATE_MARKER_NODE_ID="$(jq -r '.data["net-node-container-id"] // ""' <<<"$STATE_MARKER_JSON")"
+    STATE_MARKER_TENANT="$(jq -r '.data.tenant // ""' <<<"$STATE_MARKER_JSON")"
+    STATE_MARKER_POOL_NAME="$(jq -r '.data["bootstrap-pool-name"] // ""' <<<"$STATE_MARKER_JSON")"
+    STATE_MARKER_STATUS="$(jq -r '.data.state // ""' <<<"$STATE_MARKER_JSON")"
+    [[ "$STATE_MARKER_NODE_ID" == "$NET_NODE_CONTAINER_ID" ]] \
+        || die "Refusing to reuse ${POOL_NAME} and tenant ${OSAC_TENANT}: BMaaS provider state belongs to a different net-node container. Restore the provider state or reset the tenant and pool before retrying."
+    [[ "$STATE_MARKER_TENANT" == "$OSAC_TENANT" && "$STATE_MARKER_POOL_NAME" == "$POOL_NAME" ]] \
+        || die "The saved BMaaS provider-state marker belongs to a different tenant or bootstrap pool."
+    [[ "$STATE_MARKER_STATUS" == preparing || "$STATE_MARKER_STATUS" == ready ]] \
+        || die "The BMaaS provider-state marker has an unknown state '${STATE_MARKER_STATUS}'."
+    if [[ "$STATE_MARKER_STATUS" == ready && ( "$POOL_COUNT" != 1 || "$TENANT_PRECHECK_HTTP_CODE" != 200 ) ]]; then
+        die "The completed BMaaS provider-state marker no longer matches the tenant and bootstrap pool."
+    fi
+    RECORDED_POOL_ID="$(jq -r '.data["bootstrap-pool-id"] // ""' <<<"$STATE_MARKER_JSON")"
+    RECORDED_POOL_CIDR="$(jq -r '.data["bootstrap-pool-cidr"] // ""' <<<"$STATE_MARKER_JSON")"
+    if [[ -n "$RECORDED_POOL_ID" && "$POOL_COUNT" == 0 ]]; then
+        die "The BMaaS provider-state marker references bootstrap pool ${RECORDED_POOL_ID}, but that pool is missing."
+    fi
+    if [[ ( -n "$RECORDED_POOL_ID" && -z "$RECORDED_POOL_CIDR" ) ||
+        ( -z "$RECORDED_POOL_ID" && -n "$RECORDED_POOL_CIDR" ) ]]; then
+        die "The BMaaS provider-state marker has an incomplete bootstrap pool identity."
+    fi
+    if [[ "$STATE_MARKER_STATUS" == ready && -z "$RECORDED_POOL_ID" ]]; then
+        die "The completed BMaaS provider-state marker is missing its bootstrap pool identity."
+    fi
+else
+    if ((POOL_COUNT > 0)) || [[ "$TENANT_PRECHECK_HTTP_CODE" == 200 ]]; then
+        die "Refusing to reuse an existing BMaaS pool or tenant without a provider-state marker; its net-node routes may have been lost. Restore provider state or reset the tenant and pool before retrying."
+    fi
+    KUBECONFIG="$KUBECONFIG" oc create configmap "$STATE_CONFIGMAP" -n "$OSAC_NAMESPACE" \
+        --from-literal="net-node-container-id=${NET_NODE_CONTAINER_ID}" \
+        --from-literal="tenant=${OSAC_TENANT}" \
+        --from-literal="bootstrap-pool-name=${POOL_NAME}" \
+        --from-literal=state=preparing >/dev/null \
+        || die "Could not record which net-node owns the new BMaaS provider state."
+    load_bmaas_state_marker
+    [[ "$STATE_MARKER_EXISTS" == true ]] \
+        || die "The BMaaS provider-state marker was not created."
+    STATE_MARKER_STATUS=preparing
+fi
+
 # Validate an explicit override before either the reuse or create path. Ignore
 # the named pool itself here so a matching existing CIDR can be reused below.
 VALIDATED_REQUESTED_POOL_CIDR=""
@@ -340,6 +436,19 @@ fi
 [[ "$POOL_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
     || die "ExternalIPPool lookup returned an invalid resource ID."
 
+# Persist the exact bootstrap pool identity so a retry cannot silently switch
+# the pool underneath an already-ready tenant.
+if [[ -n "$RECORDED_POOL_ID" || -n "$RECORDED_POOL_CIDR" ]]; then
+    [[ "$RECORDED_POOL_ID" == "$POOL_ID" && "$RECORDED_POOL_CIDR" == "$POOL_CIDR" ]] \
+        || die "The BMaaS provider-state marker records a different bootstrap pool ID or CIDR."
+elif [[ "$STATE_MARKER_STATUS" == ready ]]; then
+    die "The completed BMaaS provider-state marker is missing its bootstrap pool identity."
+else
+    state_patch="$(jq -cn --arg pool_id "$POOL_ID" --arg pool_cidr "$POOL_CIDR" \
+        '{data:{"bootstrap-pool-id":$pool_id,"bootstrap-pool-cidr":$pool_cidr}}')"
+    patch_bmaas_state_marker "$state_patch"
+fi
+
 # A pool that exists but is still provisioning cannot unblock tenant onboarding.
 info "Waiting for shared pool ${POOL_NAME} (${POOL_CIDR}) to become Ready..."
 POOL_READY=false
@@ -419,4 +528,84 @@ for ((attempt = 1; attempt <= 180; attempt++)); do
 done
 [[ "$TENANT_READY" == true ]] \
     || die "Timed out waiting for tenant ${OSAC_TENANT} DefaultNetworkingReady."
-info "BMaaS default networking is ready: ${POOL_CIDR} is shared and tenant ${OSAC_TENANT} is Ready."
+
+# The default ExternalIP can come from any Ready shared pool, not only the
+# bootstrap pool created above. Read the tenant's actual allocation and route
+# that pool back through the net-node before reporting the lab ready.
+DEFAULT_EXTERNAL_IP_FILTER="this.metadata.tenant == \"${OSAC_TENANT}\" && this.metadata.name == \"default-nat\""
+DEFAULT_EXTERNAL_IP_FILTER_ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+    "$DEFAULT_EXTERNAL_IP_FILTER")" \
+    || die "Could not encode the default NAT ExternalIP lookup filter."
+DEFAULT_EXTERNAL_IP_FILE="${TMP_DIR}/default-nat-external-ip.json"
+http_code="$(api_request GET "/external_ips?filter=${DEFAULT_EXTERNAL_IP_FILTER_ENCODED}" "$DEFAULT_EXTERNAL_IP_FILE")" \
+    || die "Could not look up tenant ${OSAC_TENANT} default NAT ExternalIP."
+[[ "$http_code" == 200 ]] \
+    || die "Default NAT ExternalIP lookup returned HTTP ${http_code}."
+jq -e '.items | type == "array" and length == 1' "$DEFAULT_EXTERNAL_IP_FILE" >/dev/null \
+    || die "Tenant ${OSAC_TENANT} does not have exactly one default NAT ExternalIP."
+DEFAULT_EXTERNAL_IP_STATE="$(jq -r '.items[0].status.state // ""' "$DEFAULT_EXTERNAL_IP_FILE")"
+[[ "$DEFAULT_EXTERNAL_IP_STATE" == EXTERNAL_IP_STATE_ALLOCATED || "$DEFAULT_EXTERNAL_IP_STATE" == ALLOCATED ]] \
+    || die "Tenant ${OSAC_TENANT} default NAT ExternalIP is not allocated (state ${DEFAULT_EXTERNAL_IP_STATE:-missing})."
+DEFAULT_EXTERNAL_IP="$(jq -er '.items[0].status.address | select(type == "string" and length > 0)' \
+    "$DEFAULT_EXTERNAL_IP_FILE")" \
+    || die "Tenant ${OSAC_TENANT} default NAT ExternalIP has no allocated address."
+DEFAULT_EXTERNAL_IP="$(python3 -c 'import ipaddress, sys
+address = ipaddress.ip_address(sys.argv[1])
+if address.version != 4:
+    raise SystemExit("the default NAT ExternalIP must be IPv4")
+print(address)' "$DEFAULT_EXTERNAL_IP")" \
+    || die "Tenant ${OSAC_TENANT} default NAT ExternalIP address is invalid."
+ACTUAL_POOL_ID="$(jq -er '.items[0].spec.pool.id // .items[0].status.pool // empty' \
+    "$DEFAULT_EXTERNAL_IP_FILE")" \
+    || die "Tenant ${OSAC_TENANT} default NAT ExternalIP has no pool ID."
+[[ "$ACTUAL_POOL_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+    || die "Tenant ${OSAC_TENANT} default NAT ExternalIP returned an invalid pool ID."
+ACTUAL_POOL_FILE="${TMP_DIR}/default-nat-external-ip-pool.json"
+http_code="$(api_request GET "/external_ip_pools/${ACTUAL_POOL_ID}" "$ACTUAL_POOL_FILE")" \
+    || die "Could not read the pool used by tenant ${OSAC_TENANT} default NAT ExternalIP."
+[[ "$http_code" == 200 ]] \
+    || die "The default NAT ExternalIP pool lookup returned HTTP ${http_code}."
+ACTUAL_POOL_STATE="$(jq -r '.object.status.state // .status.state // ""' "$ACTUAL_POOL_FILE")"
+[[ "$ACTUAL_POOL_STATE" == EXTERNAL_IP_POOL_STATE_READY || "$ACTUAL_POOL_STATE" == Ready ]] \
+    || die "The default NAT ExternalIP pool is not Ready (state ${ACTUAL_POOL_STATE:-missing})."
+ACTUAL_POOL_CIDR="$(python3 - "$ACTUAL_POOL_FILE" "$DEFAULT_EXTERNAL_IP" <<'PY'
+import ipaddress
+import json
+import sys
+
+pool_response_file, address_text = sys.argv[1:]
+with open(pool_response_file, encoding="utf-8") as source:
+    response = json.load(source)
+pool = response.get("object", response)
+address = ipaddress.ip_address(address_text)
+cidrs = pool.get("spec", {}).get("cidrs")
+if not isinstance(cidrs, list):
+    raise SystemExit("the selected ExternalIPPool has no CIDR list")
+matches = [
+    str(network)
+    for network in (ipaddress.ip_network(cidr, strict=True) for cidr in cidrs)
+    if address in network
+]
+if len(matches) != 1:
+    raise SystemExit(f"the default NAT ExternalIP matches {len(matches)} pool CIDRs")
+print(matches[0])
+PY
+)" || die "Could not find the pool CIDR containing the tenant's default NAT ExternalIP."
+ensure_upstream_pool_return_route "$ACTUAL_POOL_CIDR"
+
+# A Ready tenant is insufficient if a recreated net-node lost AAP's provider
+# route. Confirm the actual ExternalIP /32 remains in FRR before accepting reuse.
+DEFAULT_EXTERNAL_IP_ROUTE="$(docker exec "$NET_NODE_CONTAINER" vtysh \
+    -c "show ip route ${DEFAULT_EXTERNAL_IP}/32")" \
+    || die "Could not inspect the net-node route for default NAT ExternalIP ${DEFAULT_EXTERNAL_IP}."
+grep -Fq "${DEFAULT_EXTERNAL_IP}/32" <<<"$DEFAULT_EXTERNAL_IP_ROUTE" \
+    || die "Tenant ${OSAC_TENANT} reports Ready, but net-node has no provider route for ${DEFAULT_EXTERNAL_IP}/32; refusing to reuse stale BMaaS provider state."
+
+# Record the actual pool and address only after both the upstream return route
+# and the provider's /32 route have been verified on this net-node.
+state_patch="$(jq -cn --arg state ready --arg external_ip "$DEFAULT_EXTERNAL_IP" \
+    --arg actual_pool_id "$ACTUAL_POOL_ID" --arg actual_pool_cidr "$ACTUAL_POOL_CIDR" \
+    '{data:{state:$state,"default-nat-external-ip":$external_ip,
+      "default-nat-pool-id":$actual_pool_id,"default-nat-pool-cidr":$actual_pool_cidr}}')"
+patch_bmaas_state_marker "$state_patch"
+info "BMaaS default networking is ready: tenant ${OSAC_TENANT} uses pool ${ACTUAL_POOL_CIDR}, its return route is installed, and net-node has the provider /32 route."

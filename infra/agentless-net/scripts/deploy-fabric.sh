@@ -22,6 +22,7 @@ use_kubeconfig "${INFRA_DIR}/.mgmt-network"
 require_recorded_cluster
 
 OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
+OSAC_DIR="${OSAC_DIR:-/opt/osac}"
 
 LAB_NAME="agentless-net-lab"
 PREFIX="clab-${LAB_NAME}"
@@ -29,12 +30,45 @@ CONTAINERLAB="${CONTAINERLAB:-containerlab}"
 SWITCHES=("${PREFIX}-leaf-1" "${PREFIX}-leaf-2")
 NET_NODE="${PREFIX}-net-node"
 UPSTREAM_ROUTER="${PREFIX}-upstream-router"
+BMaaS_STATE_CONFIGMAP="agentless-net-bmaas-network-state"
 
 # Static upstream transit link (net-node:eth2 <-> upstream-router:eth1)
 UPSTREAM_NET_NODE_IP="10.253.0.1/30"
 UPSTREAM_ROUTER_IP="10.253.0.2/30"
 
 info() { echo "==> $*"; }
+
+# A completed BMaaS tenant is tied to the net-node container that holds its
+# provider routes and SQLite state. Refuse a fresh or changed node before the
+# topology command can erase that state and leave a stale Ready tenant behind.
+guard_bmaas_provider_state() {
+    [[ "${DEPLOY_SUITE:-caas}" == "bmaas" ]] || return 0
+
+    local state_json state_name recorded_node_id current_node_id
+    state_json="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$BMaaS_STATE_CONFIGMAP" \
+        -n "$OSAC_NAMESPACE" --ignore-not-found -o json)" \
+        || { echo "ERROR: could not check the saved BMaaS provider-state marker." >&2; exit 1; }
+    [[ -n "$state_json" ]] || return 0
+    state_name="$(jq -r '.metadata.name // ""' <<<"$state_json")" \
+        || { echo "ERROR: the BMaaS provider-state response is not valid JSON." >&2; exit 1; }
+    if [[ -z "$state_name" ]]; then
+        case "$state_json" in
+            '{}'|null) return 0 ;;
+            *) echo "ERROR: the provider-state lookup returned an object without a ConfigMap name." >&2; exit 1 ;;
+        esac
+    fi
+    [[ "$state_name" == "$BMaaS_STATE_CONFIGMAP" ]] \
+        || { echo "ERROR: the provider-state lookup returned an unexpected ConfigMap." >&2; exit 1; }
+    recorded_node_id="$(jq -er '.data["net-node-container-id"] | select(type == "string" and length > 0)' \
+        <<<"$state_json")" \
+        || { echo "ERROR: the BMaaS provider-state marker has no net-node container ID." >&2; exit 1; }
+    current_node_id="$(docker inspect --format '{{.Id}}' "$NET_NODE" 2>/dev/null || true)"
+    [[ "$current_node_id" == "$recorded_node_id" ]] \
+        || {
+            echo "ERROR: refusing to redeploy the BMaaS fabric: provider state is recorded for net-node ${recorded_node_id}, but the current net-node is ${current_node_id:-missing}. Restore the provider state or reset the existing tenant and pool before retrying." >&2
+            exit 1
+        }
+}
 
 # AAP networking jobs read their password-free host inventory from this
 # ConfigMap and their SSH private key from the matching Secret. The
@@ -207,6 +241,8 @@ forward_prepare_signal() {
 
 TOPO_FILE="${INFRA_DIR}/agentless-net-lab.clab.yml"
 
+guard_bmaas_provider_state
+
 if docker ps --format '{{.Names}}' | grep -q "^${PREFIX}-leaf-1$"; then
     info "Containerlab already running — skipping deploy"
 else
@@ -312,8 +348,17 @@ INVENTORY="${INFRA_DIR}/inventory/inventory.yml"
 RESOLVED_INVENTORY=$(mktemp --suffix=.yml)
 MGMT_PREFIX="$MGMT_PREFIX" envsubst < "$INVENTORY" > "$RESOLVED_INVENTORY"
 
+# The workflow installs OSAC in runner.temp, while ansible.cfg retains /opt/osac
+# for local runs. Override that path so this playbook uses the current checkout.
+OSAC_ANSIBLE_COLLECTIONS_PATH="${OSAC_DIR}/osac-aap/collections:${OSAC_DIR}/osac-aap/vendor"
+if [[ -n "${ANSIBLE_COLLECTIONS_PATH:-}" ]]; then
+    OSAC_ANSIBLE_COLLECTIONS_PATH+=":${ANSIBLE_COLLECTIONS_PATH}"
+fi
+[[ -d "${OSAC_DIR}/osac-aap/vendor/ansible_collections/ansible_network/network_runner/roles/switch" ]] \
+    || { echo "ERROR: the selected OSAC checkout has no vendored network_runner switch role at ${OSAC_DIR}." >&2; exit 1; }
+
 info "Configuring trunk ports on switches..."
-ansible-playbook \
+ANSIBLE_COLLECTIONS_PATH="$OSAC_ANSIBLE_COLLECTIONS_PATH" ansible-playbook \
     -i "$RESOLVED_INVENTORY" \
     "${INFRA_DIR}/playbooks/configure_network.yml"
 rm -f "$RESOLVED_INVENTORY"

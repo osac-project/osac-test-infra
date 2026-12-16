@@ -430,6 +430,9 @@ jobs:
         shell: bash
         env:
           DEPLOY_SUITE: bmaas
+          # Reuse the OSAC checkout from the install step so Ansible can load
+          # the exact vendored network_runner role used by this lab.
+          OSAC_DIR: ${{ runner.temp }}/osac-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           # Configure the AgentlessNet switches, host bridges, and net-node DHCP service.
