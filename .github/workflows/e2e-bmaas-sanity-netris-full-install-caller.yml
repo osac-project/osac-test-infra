@@ -7,6 +7,12 @@ permissions:
   pull-requests: read
 
 on:
+  schedule:
+    # Once a night, in the early-morning window the other manual-only suites
+    # use (netbox at 03:00, agentless-net at 03:15). The sanity suite holds a
+    # Netris metal box for about 2h40m; 03:12 keeps its start slot off the
+    # plain bmaas-netris ones (currently ten a day for flake hunting).
+    - cron: "12 3 * * *"
   workflow_dispatch:
     inputs:
       pr-number:
@@ -70,6 +76,8 @@ jobs:
       deploy-suite: bmaas
       test-suite: bmaas-sanity
       test-timeout-minutes: 120
+      # Periodic failures page the on-call; a run asked for by hand does not.
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}
