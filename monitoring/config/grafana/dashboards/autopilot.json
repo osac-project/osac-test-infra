@@ -1990,7 +1990,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 66
+        "y": 77
       },
       "panels": []
     },
@@ -2007,7 +2007,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 67
+        "y": 78
       },
       "fieldConfig": {
         "defaults": {
@@ -2067,7 +2067,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 67
+        "y": 78
       },
       "fieldConfig": {
         "defaults": {
@@ -2127,7 +2127,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 67
+        "y": 78
       },
       "fieldConfig": {
         "defaults": {
@@ -2187,7 +2187,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 67
+        "y": 78
       },
       "fieldConfig": {
         "defaults": {
@@ -2255,7 +2255,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 71
+        "y": 82
       },
       "fieldConfig": {
         "defaults": {
@@ -2316,7 +2316,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 71
+        "y": 82
       },
       "options": {
         "mode": "markdown",
@@ -2332,7 +2332,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 90
       },
       "panels": []
     },
@@ -2349,7 +2349,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 80
+        "y": 91
       },
       "fieldConfig": {
         "defaults": {
@@ -2409,7 +2409,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 80
+        "y": 91
       },
       "fieldConfig": {
         "defaults": {
@@ -2469,7 +2469,7 @@
         "h": 8,
         "w": 12,
         "x": 8,
-        "y": 80
+        "y": 91
       },
       "fieldConfig": {
         "defaults": {
@@ -2597,7 +2597,7 @@
         "h": 8,
         "w": 4,
         "x": 20,
-        "y": 80
+        "y": 91
       },
       "options": {
         "mode": "markdown",
@@ -3080,6 +3080,552 @@
         "mode": "markdown",
         "content": "The numbers above count; the details are in the log group `/ecs/autopilot-trial` (CloudWatch), one line for each failed entry: filter `{ $.kind = \"queue-failure\" }`. It has the pull request, why the gate failed and each failed job with its step and a link. The same record is in the history (`osac-ci history`). The Slack message has the same facts. Entries that left the queue for another reason (a conflict, a removal) are not counted. Counts start at 0 when the service starts."
       }
+    },
+    {
+      "id": 45,
+      "type": "row",
+      "title": "Quarantined tests",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 66
+      },
+      "panels": []
+    },
+    {
+      "id": 46,
+      "type": "stat",
+      "title": "Quarantine list",
+      "description": "Whether the service can read the list of quarantined tests (quarantine/quarantine.yml of osac-test-infra, main) and it passes the checks of the osac gate. Problem: the osac CI quarantines nothing while the list is unreadable or invalid, so the flaky failures are back. The service log has quarantine-error with the reason; the alert AutopilotQuarantineListBroken fires after 15 minutes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Problem",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "OK",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(autopilot_quarantine_list_ok)",
+          "legendFormat": "Quarantine list",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 47,
+      "type": "stat",
+      "title": "Tests quarantined",
+      "description": "Tests on the list now: they still run, but a failure no longer fails the check. Each names a ticket and the team that fixes it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(autopilot_quarantine_tests) or vector(0)",
+          "legendFormat": "Tests quarantined",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 48,
+      "type": "stat",
+      "title": "Oldest entry",
+      "description": "Days since the oldest entry was added to the list. A quarantine is meant to be temporary.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "d",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "autopilot_quarantine_oldest_age_days",
+          "legendFormat": "Oldest entry",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 49,
+      "type": "stat",
+      "title": "Over the age limit",
+      "description": "Entries older than the limit the service is configured with (30 days unless changed, see the limit in the table below). Red: the owning team has had a month and the test is still quarantined.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 12,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "autopilot_quarantine_over_age",
+          "legendFormat": "Over the age limit",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "type": "stat",
+      "title": "List changed",
+      "description": "How long ago the list file last changed (as the service first saw it; after a service start, since the start).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "time() - autopilot_quarantine_list_changed_timestamp_seconds",
+          "legendFormat": "List changed",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 51,
+      "type": "table",
+      "title": "Quarantined tests",
+      "description": "Each test on the list: the suite that runs it, the ticket, the team that fixes it and how many days it has been quarantined (yellow from 21 days, red from 30). The test name is in quarantine/quarantine.yml of osac-test-infra; the id tells two entries of one suite and ticket apart.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 16,
+        "x": 0,
+        "y": 71
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Days quarantined"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "d"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 150
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 21
+                    },
+                    {
+                      "color": "red",
+                      "value": 30
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Days quarantined",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "autopilot_quarantine_entry_age_days",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true
+            },
+            "renameByName": {
+              "Value": "Days quarantined",
+              "suite": "Suite",
+              "ticket": "Ticket",
+              "owner": "Owner",
+              "id": "Id"
+            },
+            "indexByName": {
+              "suite": 0,
+              "ticket": 1,
+              "owner": 2,
+              "Value": 3,
+              "id": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 52,
+      "type": "timeseries",
+      "title": "Quarantined tests, by suite",
+      "description": "How many tests the list holds, by the suite that runs them. It should fall as the teams fix their tests.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 16,
+        "y": 71
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "barAlignment": 0,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (suite) (autopilot_quarantine_tests)",
+          "legendFormat": "{{suite}}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

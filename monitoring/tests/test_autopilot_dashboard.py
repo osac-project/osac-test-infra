@@ -29,6 +29,12 @@ METRICS = {
     "autopilot_merges_recent",
     "autopilot_forced_merge_timestamp_seconds",
     "autopilot_merges_by_gate",
+    "autopilot_quarantine_entry_age_days",
+    "autopilot_quarantine_list_changed_timestamp_seconds",
+    "autopilot_quarantine_list_ok",
+    "autopilot_quarantine_oldest_age_days",
+    "autopilot_quarantine_over_age",
+    "autopilot_quarantine_tests",
     "autopilot_queue_failed_entries_total",
     "autopilot_queue_failures_total",
     "autopilot_slack_messages_total",
@@ -184,6 +190,22 @@ def test_the_queue_failures_row_counts_failed_entries_and_says_when_slack_was_no
     colours = {o["matcher"]["options"] for o in kinds["fieldConfig"]["overrides"]}
     assert colours == {"unit", "integration", "e2e", "other", "unknown"}, "every kind the service counts has a colour"
     assert "queue-failure" in by_title["Which pull request, which job"]["options"]["content"], "where the details are"
+
+
+def test_the_quarantine_row_says_whether_the_list_is_fine_and_how_old_its_entries_are() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    status = by_title["Quarantine list"]
+    texts = {k: v["text"] for k, v in status["fieldConfig"]["defaults"]["mappings"][0]["options"].items()}
+    assert texts == {"0": "Problem", "1": "OK"} and "autopilot_quarantine_list_ok" in status["targets"][0]["expr"]
+    over = by_title["Over the age limit"]
+    assert over["fieldConfig"]["defaults"]["thresholds"]["steps"][-1] == {"color": "red", "value": 1}
+    table = by_title["Quarantined tests"]
+    assert table["type"] == "table" and table["targets"][0].get("instant")
+    assert "autopilot_quarantine_entry_age_days" in table["targets"][0]["expr"]
+    ages = [o for o in table["fieldConfig"]["overrides"] if o["matcher"]["options"] == "Days quarantined"][0]
+    limits = [s["value"] for p in ages["properties"] if p["id"] == "thresholds" for s in p["value"]["steps"]]
+    assert limits == [None, 21, 30], "yellow from three weeks, red from a month"
+    assert "autopilot_quarantine_tests" in by_title["Quarantined tests, by suite"]["targets"][0]["expr"]
 
 
 def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:

@@ -66,6 +66,28 @@ tests:
       - eval_time: 48m
         alertname: CiObserveGitHubBudgetExhausted
         exp_alerts: []
+  # The list of quarantined tests: fine, then invalid for a while.
+  - interval: 1m
+    input_series:
+      - series: 'autopilot_quarantine_list_ok{job="autopilot", instance="autopilot"}'
+        values: '1x10 0x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AutopilotQuarantineListBroken
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: AutopilotQuarantineListBroken
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: AutopilotQuarantineListBroken
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: autopilot
+              instance: autopilot
+            exp_annotations:
+              summary: "The list of quarantined tests is broken"
+              description: "The Autopilot service has not been able to read quarantine/quarantine.yml of osac-test-infra, or it does not pass the checks of the osac gate, for 15 minutes. Nothing is quarantined meanwhile. The service log has quarantine-error with the reason."
   # The Autopilot service: healthy, then not answering, then stuck, with its counters.
   - interval: 1m
     input_series:
