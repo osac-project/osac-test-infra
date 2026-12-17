@@ -94,6 +94,27 @@ else
   pass=$((pass + 1))
 fi
 
+# Pool list must validate .items is an array before treating empty as absent.
+if grep -qF 'jq -e '\''.items | type == "array"'\''' "${CLEANUP_SCRIPT}" \
+  || grep -qF '.items | type == "array"' "${CLEANUP_SCRIPT}"; then
+  echo "PASS: cleanup validates pool list items array before parsing IDs"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cleanup does not validate pool list items array"
+  fail=$((fail + 1))
+fi
+
+# Net-node is required only when a tenant/pool delete is still needed.
+inspect_hits="$(grep -c 'docker inspect "$NET_NODE_CONTAINER"' "${CLEANUP_SCRIPT}" || true)"
+if grep -q 'require_net_node_for_delete' "${CLEANUP_SCRIPT}" \
+  && [[ "${inspect_hits}" -eq 1 ]]; then
+  echo "PASS: net-node guard is deferred until a delete is required"
+  pass=$((pass + 1))
+else
+  echo "FAIL: net-node guard still runs unconditionally before tenant/pool checks"
+  fail=$((fail + 1))
+fi
+
 echo ""
 echo "${pass} passed, ${fail} failed"
 if [[ "${fail}" -gt 0 ]]; then

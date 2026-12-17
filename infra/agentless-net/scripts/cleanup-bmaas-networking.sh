@@ -108,9 +108,9 @@ FULFILLMENT_HOST="$(KUBECONFIG="$KUBECONFIG" oc get route fulfillment-internal-a
 [[ -n "$FULFILLMENT_HOST" ]] \
     || die "Fulfillment route is unavailable; refuse to destroy fabric before BMaaS cleanup."
 
-docker inspect "$NET_NODE_CONTAINER" >/dev/null 2>&1 \
-    || die "Net-node is already gone; refuse to continue until lab tenant/pool state is reset manually."
-
+# Tenant/pool absence checks go through the Fulfillment route, not the net-node.
+# Require the net-node only when a remaining resource still needs deletion so a
+# repeated teardown can succeed after a prior successful cleanup.
 api_token="$(KUBECONFIG="$KUBECONFIG" oc create token admin -n "$OSAC_NAMESPACE" --duration=30m)" \
     || die "Could not mint a Fulfillment token for BMaaS networking cleanup."
 printf 'header = "Authorization: Bearer %s"\n' "$api_token" >"$AUTH_CONFIG"
@@ -127,6 +127,11 @@ api_request() {
         "${API_BASE}${path}"
 }
 
+require_net_node_for_delete() {
+    docker inspect "$NET_NODE_CONTAINER" >/dev/null 2>&1 \
+        || die "Net-node is already gone while lab tenant/pool resources remain; refuse to continue until state is reset manually."
+}
+
 TENANT_FILE="${TMP_DIR}/tenant.json"
 http_code="$(api_request GET "/tenants/${OSAC_TENANT}" "$TENANT_FILE")" \
     || die "Could not look up tenant ${OSAC_TENANT} during BMaaS cleanup."
@@ -141,6 +146,7 @@ case "$http_code" in
         if [[ -z "$TENANT_ID" ]]; then
             TENANT_ID="$OSAC_TENANT"
         fi
+        require_net_node_for_delete
         info "Deleting lab tenant ${OSAC_TENANT} while the fabric net-node is available..."
         delete_code="$(api_request DELETE "/tenants/${TENANT_ID}" "${TMP_DIR}/tenant-delete.json")" \
             || die "Tenant delete request failed for ${OSAC_TENANT}."
@@ -177,11 +183,14 @@ http_code="$(api_request GET "/external_ip_pools?filter=${POOL_FILTER_ENCODED}" 
     || die "Could not list bootstrap ExternalIPPools during cleanup."
 [[ "$http_code" == 200 ]] \
     || die "Bootstrap pool lookup returned HTTP ${http_code}."
+jq -e '.items | type == "array"' "$POOL_LIST_FILE" >/dev/null \
+    || die "Bootstrap pool lookup returned an unparseable pool list."
 mapfile -t POOL_IDS < <(jq -r '.items[]?.metadata.id // empty' "$POOL_LIST_FILE")
 if [[ "${#POOL_IDS[@]}" -eq 0 ]]; then
     POOL_ABSENT=true
     info "Bootstrap pool ${POOL_NAME} is already absent."
 else
+    require_net_node_for_delete
     for pool_id in "${POOL_IDS[@]}"; do
         [[ -n "$pool_id" ]] || continue
         info "Deleting bootstrap ExternalIPPool ${pool_id}..."
@@ -198,6 +207,8 @@ else
             || die "Could not recheck bootstrap pools after delete."
         [[ "$http_code" == 200 ]] \
             || die "Bootstrap pool recheck returned HTTP ${http_code}."
+        jq -e '.items | type == "array"' "$POOL_LIST_FILE" >/dev/null \
+            || die "Bootstrap pool recheck returned an unparseable pool list."
         remaining="$(jq -r '[.items[]?.metadata.id // empty] | length' "$POOL_LIST_FILE")"
         if [[ "$remaining" == 0 ]]; then
             POOL_ABSENT=true
