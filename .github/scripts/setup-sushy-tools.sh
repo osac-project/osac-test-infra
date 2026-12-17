@@ -63,7 +63,7 @@ if ${VIRSH} pool-info "${STORAGE_POOL_NAME}" &>/dev/null; then
 else
   ${VIRSH} pool-define-as "${STORAGE_POOL_NAME}" dir --target "${STORAGE_DIR}"
 fi
-if ! ${VIRSH} pool-info "${STORAGE_POOL_NAME}" | grep -q '^State:[[:space:]]*running'; then
+if ! ${VIRSH} pool-info "${STORAGE_POOL_NAME}" | grep '^State:[[:space:]]*running' >/dev/null; then
   ${VIRSH} pool-start "${STORAGE_POOL_NAME}"
 fi
 

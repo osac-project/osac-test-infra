@@ -3132,6 +3132,90 @@ class CIObservePRs:
 
     # -- read side ----------------------------------------------------------
 
+    def _queue_document(self, now):
+        """The mode=queue document: the merge queue's entries.
+
+        GitHub has no API for the queue's membership -- the queue page a
+        reader opens is UI-only -- so the answer's population is stated
+        plainly: an open pull request whose last stored queue event is an
+        add. Two ways this can read low are said, never hidden: an entry
+        added after the last backfill pass is not in the store yet, and an
+        open pull request the backfill has never read has no events at
+        all."""
+        entries = self.merge_queue_entries(now)
+        if entries is None:
+            return {
+                "mode": "queue",
+                "queue": [],
+                "about": [],
+                "window": {"window_from": None, "window_to": _iso(now)},
+                "not_answerable": "the pull request store has no database yet; the merge queue's "
+                                  "entries cannot be read",
+                "notes": [],
+                "generated_at": _iso(now),
+            }
+        notes = [
+            "An entry is an open pull request whose last stored queue event is an add. The store "
+            "is refreshed every ten minutes and re-reads each open pull request at least once "
+            "every twenty minutes: an entry added since its pull request's last read reaches the "
+            "store within one refresh bound, and an open pull request the backfill has not read "
+            "yet holds no events at all.",
+        ]
+        return {
+            "mode": "queue",
+            "queue": entries,
+            "about": [{
+                "population": "the merge queue's entries: open pull requests whose last queue event "
+                              "is an add, from the store's GitHub add and removal events. The queue "
+                              "has no API of its own; these events are the API-side truth.",
+                "window": f"an instant read at {_iso(now)}, of a store refreshed every ten minutes",
+                "missing": "entries whose pull request the last backfill pass has not read since "
+                           "its last queue event",
+                "sources": f"Generated at {_iso(now)}.",
+            }],
+            "window": {"window_from": None, "window_to": _iso(now)},
+            "not_answerable": "",
+            "notes": notes,
+            "generated_at": _iso(now),
+        }
+
+    def merge_queue_entries(self, now=None):
+        """The pull requests in the merge queue right now, from the events.
+
+        An entry is an open pull request whose last queue event is an add;
+        a removal after it -- the queue's or a person's -- takes it out.
+        None when the store has no database yet."""
+        if not os.path.exists(self.db_file):
+            return None
+        with self._db() as conn:
+            events = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT e.repo, e.number, e.title, e.author, e.state, q.kind, q.at, q.actor "
+                    "FROM pr_events e JOIN pr_timeline q ON q.repo = e.repo AND q.number = e.number "
+                    "WHERE q.kind IN ('queued', 'dequeued') ORDER BY q.at, q.kind"
+                )
+            ]
+        last = {}
+        for event in events:
+            # The last event wins; a removal sharing the add's second sorts
+            # after it and wins the tie.
+            last[(event["repo"], event["number"])] = event
+        entries = []
+        for event in sorted(last.values(), key=lambda event: event["at"]):
+            if event["state"] != "open" or event["kind"] != "queued":
+                continue
+            entries.append({
+                "repo": event["repo"],
+                "number": event["number"],
+                "title": event["title"] or "",
+                "author": event["author"] or "",
+                "enqueued_at": event["at"],
+                "enqueued_by": event["actor"] or "",
+                "url": pr_url(event["repo"], event["number"]),
+            })
+        return entries
+
     def get_json(self, params, now=None):
         """The /api/ci-observe/prs document.
 
@@ -3150,6 +3234,8 @@ class CIObservePRs:
         at the request time.
         """
         now = now or datetime.now(UTC)
+        if (_param(params, "mode") or "").strip() == "queue":
+            return self._queue_document(now)
         days_raw = (_param(params, "days") or str(DEFAULT_INDEX_DAYS)).strip()
         if not days_raw.isdigit() or not 1 <= int(days_raw) <= PRS_HISTORY_DAYS:
             raise FilterRefused(f"days must be a whole number from 1 to {PRS_HISTORY_DAYS} (the store keeps"

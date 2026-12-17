@@ -960,6 +960,10 @@ class TestRecordedSelection:
         # read it through the same data-only env channel as the test steps.
         assert resolve["env"]["TEST_MARKER"] == "${{ inputs.test-marker }}"
         assert resolve["env"]["TEST_SUITE"] == "${{ inputs.test-suite }}"
+        if "VMaaS" in workflow["name"]:
+            # Only the VMaaS machinery takes an explicit test-paths input
+            # (the gatewayapi suite, OSAC-8548, selects files with it).
+            assert resolve["env"]["TEST_PATHS_INPUT"] == "${{ inputs.test-paths }}"
         if "BMaaS" not in workflow["name"]:
             # VMaaS and CaaS resolve a suite fallback first; BMaaS runs the
             # raw input.
@@ -980,7 +984,7 @@ class TestRecordedSelection:
             ("caas/sanity", "sanity"),
             ("caas/regression", "regression"),
             ("bmaas", ""),
-            ("bmaas/sanity", "not TestBmaasNetworking"),
+            ("bmaas/sanity", "sanity"),
             ("bmaas/serial", "sanity"),
         ],
     )
@@ -1014,6 +1018,78 @@ class TestRecordedSelection:
         ).stdout.split()
         ran = subprocess.run(["bash", "-c", run_probe], capture_output=True, text=True, check=True).stdout.split()
         assert recorded == ran, (suite, marker, recorded, ran)
+
+    def test_the_recorded_selection_matches_the_test_command_with_explicit_paths(self, workflow: dict) -> None:
+        """Explicit test-paths replace the suite selection on all three
+        blocks: the recorded value must equal the path arguments pytest
+        received, and the capture command's block must produce the same
+        selection as the plain step's. VMaaS only: the other machineries
+        do not take the input."""
+        if "VMaaS" not in workflow["name"]:
+            pytest.skip("test-paths is a VMaaS-machinery input (OSAC-8548)")
+        paths = "vmaas/sanity/test_a.py vmaas/sanity/test_b.py"
+        resolve_script = self.resolve_step(workflow)["run"]
+        resolve_block = re.search(r'(?ms)^TEST_PATHS="tests/e2e/".*?"\$GITHUB_OUTPUT"$', resolve_script)
+        assert resolve_block, "selection computation not found in the resolve step"
+        run_script = step_by_id(steps_of(workflow), "test")["run"]
+        run_block = re.search(r"(?ms)^TEST_ARGS=.*?(?=^FILTER_ARGS)", run_script)
+        assert run_block, "TEST_ARGS computation not found in the plain test step"
+
+        preamble = (
+            f"TEST_SUITE='vmaas'\nEFFECTIVE_TEST_SUITE='vmaas'\nTEST_MARKER=''\n"
+            f"TEST_PATHS_INPUT={paths!r}\nGITHUB_OUTPUT=/dev/null\n"
+        )
+        resolve_probe = preamble + resolve_block.group(0) + "\nprintf '%s\\n' \"${TEST_PATHS}\"\n"
+        run_probe = preamble + run_block.group(0) + "\nprintf '%s\\n' \"${TEST_ARGS}\"\n"
+
+        # Exact strings, not .split(): the recorded selection feeds the
+        # capture action as the test-suite input, so a leading space (the
+        # paths-mode loop used to prefix one) is a real defect, not
+        # whitespace noise the split would absorb.
+        recorded = subprocess.run(
+            ["bash", "-c", resolve_probe], capture_output=True, text=True, check=True
+        ).stdout
+        ran = subprocess.run(
+            ["bash", "-c", run_probe], capture_output=True, text=True, check=True
+        ).stdout
+        expected = "tests/e2e/vmaas/sanity/test_a.py tests/e2e/vmaas/sanity/test_b.py\n"
+        assert recorded == expected, recorded
+        assert ran == expected, ran
+
+    def test_a_whitespace_only_paths_input_falls_back_to_the_suite_selection(self, workflow: dict) -> None:
+        """A whitespace-only test-paths input must read as unset: every block
+        normalizes before the nonempty check, so the selection falls back to
+        the configured suite instead of handing pytest zero paths. Spans the
+        normalization itself (the explicit-paths test extracts from below it),
+        on both the recorded selection and the plain test step's TEST_ARGS;
+        the capture command's block is pinned byte-identical to the plain
+        step's by the mirror test below. VMaaS only: the other machineries
+        do not take the input."""
+        if "VMaaS" not in workflow["name"]:
+            pytest.skip("test-paths is a VMaaS-machinery input (OSAC-8548)")
+        raw = "   "
+        resolve_script = self.resolve_step(workflow)["run"]
+        resolve_block = re.search(r'(?ms)^TEST_PATHS_INPUT=\$\(printf.*?"\$GITHUB_OUTPUT"$', resolve_script)
+        assert resolve_block, "normalization + selection not found in the resolve step"
+        run_script = step_by_id(steps_of(workflow), "test")["run"]
+        run_block = re.search(r"(?ms)^TEST_PATHS_INPUT=\$\(printf.*?(?=^FILTER_ARGS)", run_script)
+        assert run_block, "TEST_PATHS_INPUT normalization + TEST_ARGS not found in the plain test step"
+
+        preamble = (
+            f"TEST_SUITE='vmaas'\nEFFECTIVE_TEST_SUITE='vmaas'\nTEST_MARKER=''\n"
+            f"TEST_PATHS_INPUT={raw!r}\nGITHUB_OUTPUT=/dev/null\nGITHUB_ENV=/dev/null\n"
+        )
+        resolve_probe = preamble + resolve_block.group(0) + "\nprintf '%s\\n' \"${TEST_PATHS}\"\n"
+        run_probe = preamble + run_block.group(0) + "\nprintf '%s\\n' ${TEST_ARGS}\n"
+
+        recorded = subprocess.run(
+            ["bash", "-c", resolve_probe], capture_output=True, text=True, check=True
+        ).stdout.split()
+        ran = subprocess.run(
+            ["bash", "-c", run_probe], capture_output=True, text=True, check=True
+        ).stdout.split()
+        assert recorded == ["tests/e2e/vmaas/"], recorded
+        assert recorded == ran, (recorded, ran)
 
     def test_the_capture_commands_selection_block_is_identical_to_the_plain_test_step(self, workflow: dict) -> None:
         """Under ci-observe the action's command: block runs instead of the

@@ -1990,7 +1990,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 52
+        "y": 66
       },
       "panels": []
     },
@@ -2007,7 +2007,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 53
+        "y": 67
       },
       "fieldConfig": {
         "defaults": {
@@ -2067,7 +2067,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 53
+        "y": 67
       },
       "fieldConfig": {
         "defaults": {
@@ -2127,7 +2127,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 53
+        "y": 67
       },
       "fieldConfig": {
         "defaults": {
@@ -2187,7 +2187,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 53
+        "y": 67
       },
       "fieldConfig": {
         "defaults": {
@@ -2255,7 +2255,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 57
+        "y": 71
       },
       "fieldConfig": {
         "defaults": {
@@ -2316,7 +2316,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 57
+        "y": 71
       },
       "options": {
         "mode": "markdown",
@@ -2332,7 +2332,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 65
+        "y": 79
       },
       "panels": []
     },
@@ -2349,7 +2349,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 66
+        "y": 80
       },
       "fieldConfig": {
         "defaults": {
@@ -2409,7 +2409,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 66
+        "y": 80
       },
       "fieldConfig": {
         "defaults": {
@@ -2469,7 +2469,7 @@
         "h": 8,
         "w": 12,
         "x": 8,
-        "y": 66
+        "y": 80
       },
       "fieldConfig": {
         "defaults": {
@@ -2597,7 +2597,7 @@
         "h": 8,
         "w": 4,
         "x": 20,
-        "y": 66
+        "y": 80
       },
       "options": {
         "mode": "markdown",
@@ -2617,6 +2617,468 @@
       "options": {
         "mode": "markdown",
         "content": "### If it is not green\n\n**Service Down or Health Stuck.** The load balancer replaces the task by itself, in about a minute; the history is on a durable volume and the sweep and the replay at start catch up what was missed, so nothing needs doing unless it stays down. Then look at the events of the ECS service:\n`aws ecs describe-services --region us-east-1 --cluster autopilot-trial --services autopilot`\n\n**Waits or Looks waiting keep growing.** Check *API requests left* and *Problems*: a held look means the GitHub API budget is low and the service waits for the hour to reset.\n\n**Failed looks.** The log group `/ecs/autopilot-trial` (CloudWatch) has one JSON line each, filter `{ $.kind = \"error\" }`; the usual causes are a GitHub error, the app key, or a bug.\n\n**A pull request has no checks.** GitHub's record of the deliveries is in the app's settings, *Advanced*: a red one was refused while the service was down and is sent again at the next start; the sweep repairs it within 5 minutes anyway.\n\nWebhook endpoint: `https://autopilot-test.ecoeng-osac-ci.devcluster.openshift.com/webhook` \u00b7 alerts: `Autopilot*` in Prometheus \u00b7 stack: `autopilot-trial` (CloudFormation, us-east-1)\n"
+      }
+    },
+    {
+      "id": 38,
+      "type": "row",
+      "title": "Merge queue failures",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "panels": []
+    },
+    {
+      "id": 39,
+      "type": "stat",
+      "title": "Failed entries, 24h",
+      "description": "Merge queue entries that failed in the last 24 hours (a required job of the entry's CI or E2E run ended badly), each counted once. A merge conflict or a removal is not a failure. The pull request and the job are in the log (see below).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(autopilot_queue_failed_entries_total[24h]))",
+          "legendFormat": "Failed entries, 24h",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "stat",
+      "title": "Slack messages sent, 24h",
+      "description": "Messages about a failed entry that Slack took in the last 24 hours. It should match the failed entries of the repositories that are set to tell Slack.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(autopilot_slack_messages_total{result=\"sent\"}[24h]))",
+          "legendFormat": "Slack messages sent, 24h",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "stat",
+      "title": "Slack messages failed, 24h",
+      "description": "Messages Slack did not take in the last 24 hours. Above 0 means the team was not told: the service log has slack-error with the reason (the address may have been revoked, or Slack is down).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(autopilot_slack_messages_total{result=\"failed\"}[24h]))",
+          "legendFormat": "Slack messages failed, 24h",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Failed entries in the last hour, by kind of job",
+      "description": "A rolling count of the queue entries that failed in the last hour, by the kind of job that failed: unit tests, integration tests, e2e (a suite of the E2E run), other (another job of the CI run) and unknown (the gate failed but names no job). An entry that failed in two kinds counts in both.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "barAlignment": 0,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "unit"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "integration"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "e2e"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "other"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "unknown"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "round(sum by (kind) (increase(autopilot_queue_failures_total[1h])))",
+          "legendFormat": "{{kind}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "table",
+      "title": "Failed entries by repository and kind, 24h",
+      "description": "The queue entries that failed in the last 24 hours, by repository and kind of job. An entry that failed in two kinds is in both rows.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 12,
+        "x": 0,
+        "y": 57
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Failed",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(round(sum by (repo, kind) (increase(autopilot_queue_failures_total[24h]))) > 0)",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "repo": "Repository",
+              "kind": "Kind of job",
+              "Value": "Failed"
+            },
+            "indexByName": {
+              "repo": 0,
+              "kind": 1,
+              "Value": 2
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 44,
+      "type": "text",
+      "title": "Which pull request, which job",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "The numbers above count; the details are in the log group `/ecs/autopilot-trial` (CloudWatch), one line for each failed entry: filter `{ $.kind = \"queue-failure\" }`. It has the pull request, why the gate failed and each failed job with its step and a link. The same record is in the history (`osac-ci history`). The Slack message has the same facts. Entries that left the queue for another reason (a conflict, a removal) are not counted. Counts start at 0 when the service starts."
       }
     }
   ]

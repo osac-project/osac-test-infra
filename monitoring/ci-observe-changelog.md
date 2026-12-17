@@ -2,6 +2,14 @@
 
 The dated status log of the ci-observe stack, newest first: every entry speaks from its own date, and [`ci-observe.md`](ci-observe.md) is the current reference.
 
+## Status at 2026-12-16, the queue's membership
+
+Asked "what is in the merge queue right now", the tools answered about workflow runs: `ci_queue` said `queued: 0` while GitHub's queue page held nine entries, and a manual read of the running merge-group branches said five — the queue's front only, because a waiting entry has no runs at all. GitHub has no API for the queue's membership, so nothing could answer the question as asked. Now:
+
+- **`ci_queue` carries the entries.** The pull request store serves a `mode=queue` document: an entry is an open pull request whose last stored queue event is an add -- the add/removal events the ten-minute pass already collects, so the view is as fresh as the last pass. The rows are labeled `queue_entry`, the headline counts them, and the notes name the two populations: runs and entries are not the same thing, and neither is a proxy for the other.
+- **A refused read is a named gap, never a silent zero.** When the entries document cannot be read, the answer says the entries are unknown and keeps the runs numbers labeled as the other population.
+- The document's notes state the two ways the view can read low: an entry added since the last pass is not in the store yet, and an open pull request the backfill has never read holds no events at all.
+
 ## Status at 2026-12-16, the ejection recount
 
 Asked "how many ejections from the queue in the last 24h", the store answered 4; GitHub's own events said 17, counted by exhaustively scanning every pull request updated in the window. Two faults, both fixed here and pinned by tests.

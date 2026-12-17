@@ -2291,6 +2291,58 @@ class TestRuns:
         run_backfill(service)
         assert sum(1 for call in github.calls if "/888/" in call) > calls_before
 
+    def test_the_merge_queue_entries_read_from_the_events(self, service, github):
+        """The queue has no API of its own -- the page a reader opens is
+        UI-only -- so the entries are the store's own add and removal
+        events: an entry is an open pull request whose last queue event is
+        an add. A merged pull request is not an entry whatever its events,
+        and a removal after the add takes the entry out. Two ways the view
+        can read low are said in the notes, never hidden."""
+        run_backfill(service)
+        doc = service.get_json({"mode": ["queue"]})
+        # The three fixture pull requests all ended: none is an entry.
+        assert doc["queue"] == []
+        assert doc["not_answerable"] == ""
+        assert any("open pull request whose last stored queue event is an add" in note
+                   for note in doc["notes"])
+
+        fixture = load_fixture("merged_pr")
+        open_pr = dict(fixture["pr"])
+        open_pr.update({"number": 887, "state": "open", "merged_at": None, "closed_at": None,
+                        "created_at": "2026-10-12T00:00:00Z", "updated_at": "2026-10-14T22:00:00Z"})
+        graph = json.loads(json.dumps(fixture["graph"]))
+        graph["timelineItems"]["nodes"] = [
+            {"__typename": "AddedToMergeQueueEvent", "createdAt": "2026-10-14T20:00:00Z",
+             "actor": {"login": "osac-ci[bot]"}, "enqueuer": {"login": "osac-ci[bot]"}},
+        ]
+        github.add(open_pulls_path(RETENTION_START), FakeResponse(payload=[open_pr]))
+        route_pr(github, {**fixture, "pr": open_pr, "graph": graph}, number=887)
+        github.add(runs_window_path(datetime(2026, 10, 12, tzinfo=UTC), NOW),
+                   FakeResponse(payload={"total_count": 0, "workflow_runs": []}))
+        run_backfill(service)
+
+        doc = service.get_json({"mode": ["queue"]})
+        assert [(entry["number"], entry["enqueued_at"], entry["enqueued_by"]) for entry in doc["queue"]] == [
+            (887, "2026-10-14T20:00:00Z", "osac-ci[bot]")
+        ]
+
+        # A removal after the add takes the entry out, whoever removed it.
+        graph["timelineItems"]["nodes"].append(
+            {"__typename": "RemovedFromMergeQueueEvent", "createdAt": "2026-10-15T00:30:00Z",
+             "actor": {"login": "github-merge-queue"}, "reason": "failed_checks"}
+        )
+        route_pr(github, {**fixture, "pr": open_pr, "graph": graph}, number=887)
+        # The refresh bound again: the removal reaches the store within one
+        # bound of the pull request's last read, not on the very next pass.
+        with sqlite3.connect(service.db_file) as conn:
+            conn.execute(
+                "UPDATE pr_events SET fetched_at = ? WHERE number = 887",
+                (iso(NOW - timedelta(minutes=25)),),
+            )
+        run_backfill(service)
+        doc = service.get_json({"mode": ["queue"]})
+        assert doc["queue"] == []
+
     def test_a_stored_open_pr_is_refetched_when_it_later_merges(
         self, service: CIObservePRs, github: FakeGitHub
     ) -> None:

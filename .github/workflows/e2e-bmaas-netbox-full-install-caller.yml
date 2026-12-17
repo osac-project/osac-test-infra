@@ -18,7 +18,7 @@ on:
         required: false
         default: "bmaas/sanity"
       test-filter:
-        description: "pytest -k filter (GHA always also excludes TestBmaasNetworking)"
+        description: "pytest -k filter"
         required: false
         default: ""
       test-marker:
@@ -65,9 +65,7 @@ jobs:
     with:
       inventory-backend: netbox
       test-suite: ${{ inputs.test-suite || (github.event_name == 'schedule' && 'bmaas') || 'bmaas/sanity' }}
-      # Networking is Netris-lab only. Overlay of tests/e2e/bmaas would collect
-      # it from regression/; deselect so GHA matches lifecycle+inventory.
-      test-filter: ${{ inputs.test-filter && format('({0}) and not TestBmaasNetworking', inputs.test-filter) || 'not TestBmaasNetworking' }}
+      test-filter: ${{ inputs.test-filter || '' }}
       test-marker: ${{ inputs.test-marker || '' }}
       test-ref: ${{ inputs.test-ref || 'main' }}
       installer-ref: ${{ inputs.installer-ref || 'main' }}

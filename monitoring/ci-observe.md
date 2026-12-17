@@ -221,8 +221,8 @@ The standard full-install flows record:
 | VMaaS PR, merge queue and schedule | `tests/e2e/vmaas/ tests/e2e/references/` | `none` | `not requires_caas and not requires_bmaas` |
 | CaaS PR and merge queue | `tests/e2e/caas/sanity/` | `none` | `sanity` |
 | CaaS schedule | `tests/e2e/caas/ tests/e2e/references/` | `none` | `sanity or regression or requires_caas or reference_common` |
-| BMaaS PR and merge queue | `tests/e2e/bmaas/sanity/` | `not TestBmaasNetworking` | `none` |
-| BMaaS schedule | `tests/e2e/bmaas/serial/` | `not TestBmaasNetworking` | `none` |
+| BMaaS PR and merge queue | `tests/e2e/bmaas/sanity/` | `none` | `none` |
+| BMaaS schedule | `tests/e2e/bmaas/serial/` | `none` | `none` |
 
 Workflow dispatch records the effective suite and exact filter and marker
 inputs selected for that run. VMaaS records the resolved tier fallback, if a

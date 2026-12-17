@@ -29,6 +29,9 @@ METRICS = {
     "autopilot_merges_recent",
     "autopilot_forced_merge_timestamp_seconds",
     "autopilot_merges_by_gate",
+    "autopilot_queue_failed_entries_total",
+    "autopilot_queue_failures_total",
+    "autopilot_slack_messages_total",
     "autopilot_cost_usd",
     "autopilot_cost_updated_timestamp_seconds",
     "autopilot_memory_bytes",
@@ -166,6 +169,21 @@ def test_the_merges_row_shows_how_pull_requests_were_merged_and_which_ones_were_
     forced = by_title["Forced merges, last 30 days"]
     assert forced["type"] == "table" and forced["targets"][0].get("instant"), "a table of now, not a range"
     assert "autopilot_forced_merge_timestamp_seconds * 1000" in forced["targets"][0]["expr"], "the value is the time, in ms"
+
+
+def test_the_queue_failures_row_counts_failed_entries_and_says_when_slack_was_not_told() -> None:
+    by_title = {p["title"]: p for p in panels()}
+    entries = by_title["Failed entries, 24h"]
+    assert "autopilot_queue_failed_entries_total" in entries["targets"][0]["expr"] and entries["targets"][0].get("instant")
+    failed = by_title["Slack messages failed, 24h"]
+    assert 'result="failed"' in failed["targets"][0]["expr"]
+    steps = failed["fieldConfig"]["defaults"]["thresholds"]["steps"]
+    assert steps[-1] == {"color": "red", "value": 1}, "one message that Slack did not take is red"
+    kinds = by_title["Failed entries in the last hour, by kind of job"]
+    assert "by (kind)" in kinds["targets"][0]["expr"] and "autopilot_queue_failures_total" in kinds["targets"][0]["expr"]
+    colours = {o["matcher"]["options"] for o in kinds["fieldConfig"]["overrides"]}
+    assert colours == {"unit", "integration", "e2e", "other", "unknown"}, "every kind the service counts has a colour"
+    assert "queue-failure" in by_title["Which pull request, which job"]["options"]["content"], "where the details are"
 
 
 def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:
