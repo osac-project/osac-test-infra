@@ -156,10 +156,11 @@ class QuarantineList(unittest.TestCase):
         text = (
             "version: 1\nbase: &a {suite: e2e, ticket: OSAC-1, owner: x, since: 2026-12-01}\n"
             "middle: &b {<<: *a, owner: y}\ntests:\n  - {<<: *b, test: p}\n  - {<<: *b, owner: z, test: q}\n"
-            "  - {<<: [*a, *b], test: r}\n"
+            # Sources of a sequence that do not share a key: which of two conflicting sources wins depends on the PyYAML version.
+            "  - {<<: [*a, {reason: ra}], test: r}\n  - {<<: [*b, {reason: rb}], test: s}\n"
         )
         tests = load(text)["tests"]
-        self.assertEqual([(t["test"], t["owner"]) for t in tests], [("p", "y"), ("q", "z"), ("r", "x")])
+        self.assertEqual([(t["test"], t["owner"]) for t in tests], [("p", "y"), ("q", "z"), ("r", "x"), ("s", "y")])
 
     def test_a_repeated_explicit_key_next_to_a_merge_key_is_still_refused(self) -> None:
         text = "base: &b {suite: e2e}\ntests:\n  - {<<: *b, test: x, test: y}\n"
