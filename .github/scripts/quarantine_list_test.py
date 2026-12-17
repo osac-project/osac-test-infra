@@ -36,8 +36,14 @@ class StrictLoader(yaml.SafeLoader):
             return
         validated.add(node)
         seen: set = set()
+        merged = False
         for key_node, value_node in node.value:
             if key_node.tag == self.MERGE:
+                # One merge key per mapping, with a sequence for several sources: PyYAML would merge a second one too,
+                # and the later source would silently replace the earlier.
+                if merged:
+                    raise yaml.YAMLError("the merge key << appears twice in one mapping")
+                merged = True
                 sources = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
                 for source in sources:
                     if isinstance(source, yaml.MappingNode):
@@ -151,6 +157,13 @@ class QuarantineList(unittest.TestCase):
         ):
             with self.subTest(tests), self.assertRaises(yaml.YAMLError):
                 load("version: 1\ntests:\n" + tests)
+
+    def test_a_second_merge_key_in_one_mapping_is_refused(self) -> None:
+        text = "version: 1\ntests:\n  - <<: {test: narrow, suite: e2e}\n    <<: {test: '*'}\n"
+        with self.assertRaises(yaml.YAMLError):
+            load(text)
+        one_key = "version: 1\nbase: &b {test: narrow}\ntests:\n  - <<: [*b, {suite: e2e}]\n    test: '*'\n"
+        self.assertEqual(load(one_key)["tests"][0], {"test": "*", "suite": "e2e"})
 
     def test_a_merge_source_that_merges_another_and_is_reused_with_overrides_is_accepted(self) -> None:
         text = (
