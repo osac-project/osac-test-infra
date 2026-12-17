@@ -28,6 +28,9 @@ class StrictLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
         seen: set = set()
         for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                # `<<: *anchor` is merged by the loader itself, and an explicit key may override a merged one.
+                continue
             key = self.construct_object(key_node, deep=True)
             if key in seen:
                 raise yaml.YAMLError(f"the key {key!r} appears twice in one mapping")
@@ -113,6 +116,19 @@ class QuarantineList(unittest.TestCase):
 
     def test_a_repeated_key_is_refused(self) -> None:
         text = "version: 1\ntests:\n  - suite: e2e\n    test: narrow\n    test: '*'\n"
+        with self.assertRaises(yaml.YAMLError):
+            load(text)
+
+    def test_a_merge_key_is_accepted_and_an_explicit_key_overrides_it(self) -> None:
+        text = (
+            "version: 1\nbase: &b {suite: e2e, ticket: OSAC-1, owner: a, since: 2026-12-01}\ntests:\n"
+            "  - {<<: *b, test: x}\n  - {<<: *b, test: y, owner: override}\n"
+        )
+        tests = load(text)["tests"]
+        self.assertEqual([(t["test"], t["owner"]) for t in tests], [("x", "a"), ("y", "override")])
+
+    def test_a_repeated_explicit_key_next_to_a_merge_key_is_still_refused(self) -> None:
+        text = "base: &b {suite: e2e}\ntests:\n  - {<<: *b, test: x, test: y}\n"
         with self.assertRaises(yaml.YAMLError):
             load(text)
 
