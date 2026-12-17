@@ -25,6 +25,8 @@ BMAAS_FORWARD_RULE_ARGS=()
 
 # shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
 source "${SCRIPT_DIR}/host-bridge-lock.sh"
+# shellcheck source=infra/agentless-net/scripts/setup-caas-lib.sh
+source "${SCRIPT_DIR}/setup-caas-lib.sh"
 acquire_agentless_host_lock
 
 info() { echo "==> $*"; }
@@ -970,6 +972,17 @@ fi
 # Load support for bridged packet filtering without changing its global sysctls.
 sudo modprobe br_netfilter
 ensure_bridge_state_dir
+
+# Under the shared lock, refuse to move either uplink if any still belongs to a
+# live CaaS bridge. Check both before changing either so a partial move cannot
+# disconnect CaaS hosts.
+for veth in "${VETHS[@]}"; do
+    if ! link_info="$(ip -o link show "$veth" 2>/dev/null)"; then
+        echo "ERROR: ${veth} does not exist. Deploy the containerlab topology first." >&2
+        exit 1
+    fi
+    bmaas_veth_is_safe_to_attach "$veth" "$link_info" || exit 1
+done
 
 for i in "${!BRIDGES[@]}"; do
     bridge="${BRIDGES[$i]}"

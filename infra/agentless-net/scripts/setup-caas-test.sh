@@ -78,6 +78,14 @@ assert_rc "CaaS accepts its own bridge uplink" 0 caas_veth_is_safe_to_attach \
 assert_rc "CaaS accepts an unowned uplink after fabric teardown" 0 caas_veth_is_safe_to_attach \
   "leaf1-swp2" "5: leaf1-swp2@if6: <DOWN> mtu 1500 state DOWN"
 
+# Reciprocal guard: BMaaS must refuse to steal a live CaaS uplink.
+assert_rc "BMaaS refuses a CaaS-owned uplink" 1 bmaas_veth_is_safe_to_attach \
+  "leaf1-swp2" "5: leaf1-swp2@if6: <UP> mtu 1500 master br-host1 state UP"
+assert_rc "BMaaS accepts its own bridge uplink" 0 bmaas_veth_is_safe_to_attach \
+  "leaf1-swp2" "5: leaf1-swp2@if6: <UP> mtu 1500 master br-bmaas1 state UP"
+assert_rc "BMaaS accepts an unowned uplink" 0 bmaas_veth_is_safe_to_attach \
+  "leaf2-swp2" "6: leaf2-swp2@if7: <DOWN> mtu 1500 state DOWN"
+
 # ── Structural: setup-caas.sh does not log VM names ───────────────
 # VM creation/start messages must use index-only labels.
 # Detect both $vm and ${vm} — either form leaks the configured hostname.

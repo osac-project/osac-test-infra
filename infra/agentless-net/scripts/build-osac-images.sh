@@ -4,7 +4,16 @@ set -euo pipefail
 
 : "${GITHUB_OUTPUT:?}"
 : "${GITHUB_RUN_ID:?}"
-export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/agentless-lab-mgmt.kubeconfig}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INFRA_DIR="${SCRIPT_DIR}/.."
+REPO_ROOT="$(cd "${INFRA_DIR}/../.." && pwd)"
+
+# Prefer the kubeconfig recorded for this SNO over the Make/default path.
+# shellcheck source=use-kubeconfig.sh
+source "${SCRIPT_DIR}/use-kubeconfig.sh"
+use_kubeconfig "${INFRA_DIR}/.mgmt-network"
+require_recorded_cluster
 
 OSAC_REPO="${OSAC_REPO:-https://github.com/osac-project/osac.git}"
 OSAC_BRANCH="${OSAC_BRANCH:-main}"
@@ -14,6 +23,11 @@ fi
 if [[ -z "$OSAC_BRANCH" ]]; then
     OSAC_BRANCH="main"
 fi
+
+LOAD_IMAGE_HELPER="${REPO_ROOT}/.github/scripts/load_image_onto_node.py"
+[[ -f "$LOAD_IMAGE_HELPER" ]] \
+    || { echo "ERROR: missing ${LOAD_IMAGE_HELPER}" >&2; exit 1; }
+UBI_MIRROR="${REPO_ROOT}/.github/scripts/ubi-mirror.sh"
 
 # Resolve the ref once. Later component fetches and the chart install use this
 # commit, so a branch moving mid-build cannot mix images and charts.
@@ -33,6 +47,7 @@ bare-metal-fulfillment-operator/Containerfile|.|bmf_operator_image|containerfile
 EOF
 
 NODE_NAME="$(oc get nodes -o jsonpath='{.items[0].metadata.name}')"
+[[ -n "$NODE_NAME" ]] || { echo "ERROR: could not resolve the management node name." >&2; exit 1; }
 index=0
 for spec in "${COMPONENTS[@]}"; do
     IFS='|' read -r file context output_name build_type <<<"$spec"
@@ -59,13 +74,19 @@ for spec in "${COMPONENTS[@]}"; do
             "${venv}/bin/pip" install --quiet 'ansible-builder~=3.0'
         fi
         "${venv}/bin/ansible-builder" create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
+        if [[ -x "$UBI_MIRROR" ]]; then
+            "$UBI_MIRROR" prepull "${component_dir}/context/Containerfile" || true
+        fi
         podman build -t "$tag" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
     else
         build_context="${src}/${context}"
+        if [[ -x "$UBI_MIRROR" ]]; then
+            "$UBI_MIRROR" prepull "${component_dir}/${containerfile_name}" || true
+        fi
         podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG -t "$tag" -f "${component_dir}/${containerfile_name}" "$build_context"
     fi
     echo "Loading ${tag} onto node ${NODE_NAME}"
-    podman save "$tag" | oc debug "node/${NODE_NAME}" -t=false -- chroot /host podman load
+    python3 -I "$LOAD_IMAGE_HELPER" "$tag" "$NODE_NAME"
     printf '%s=%s\n' "$output_name" "$tag" >>"$GITHUB_OUTPUT"
     echo "::endgroup::"
     index=$((index + 1))

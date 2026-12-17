@@ -223,10 +223,27 @@ seed_quota_defaults() {
     unset api_token
 }
 
+# iproute2 prints a /32 destination as a bare host. Normalize both sides so a
+# working single-address return route is not rejected.
+route_destination_matches() {
+    python3 - "$1" "$2" <<'PY'
+import ipaddress
+import sys
+
+printed, expected = sys.argv[1:]
+try:
+    printed_net = ipaddress.ip_network(printed, strict=False)
+    expected_net = ipaddress.ip_network(expected, strict=False)
+except ValueError:
+    raise SystemExit(1)
+raise SystemExit(0 if printed_net == expected_net else 1)
+PY
+}
+
 # The shared pool's return traffic must reach the net-node, which applies the
 # default NAT gateway rules for tenant ExternalIPs.
 ensure_upstream_pool_return_route() {
-    local cidr="$1" route_output route_counts matches lines
+    local cidr="$1" route_output route_counts matches lines dest
     docker inspect "$UPSTREAM_ROUTER_CONTAINER" >/dev/null 2>&1 \
         || die "The Containerlab upstream router is unavailable for the pool return route."
     route_output="$(docker exec "$UPSTREAM_ROUTER_CONTAINER" ip -4 route show exact "$cidr")" \
@@ -238,17 +255,20 @@ ensure_upstream_pool_return_route() {
         route_output="$(docker exec "$UPSTREAM_ROUTER_CONTAINER" ip -4 route show exact "$cidr")" \
             || die "Could not verify the upstream return route for ExternalIPPool ${cidr}."
     fi
-    route_counts="$(awk -v cidr="$cidr" -v next_hop="$UPSTREAM_NET_NODE_ADDRESS" \
-        -v interface="$UPSTREAM_ROUTER_INTERFACE" '
-        NF {
-            lines++
-            if ($1 == cidr && $2 == "via" && $3 == next_hop && $4 == "dev" && $5 == interface) {
-                matches++
-            }
-        }
-        END { printf "%d %d\n", matches, lines }
-    ' <<<"$route_output")" \
-        || die "Could not parse the upstream return route for ExternalIPPool ${cidr}."
+    route_counts="$(
+        matches=0
+        lines=0
+        while read -r dest via_kw next_hop dev_kw interface rest; do
+            [[ -n "$dest" ]] || continue
+            lines=$((lines + 1))
+            if route_destination_matches "$dest" "$cidr" \
+                && [[ "$via_kw" == "via" && "$next_hop" == "$UPSTREAM_NET_NODE_ADDRESS" \
+                    && "$dev_kw" == "dev" && "$interface" == "$UPSTREAM_ROUTER_INTERFACE" ]]; then
+                matches=$((matches + 1))
+            fi
+        done <<<"$route_output"
+        printf '%d %d\n' "$matches" "$lines"
+    )" || die "Could not parse the upstream return route for ExternalIPPool ${cidr}."
     read -r matches lines <<<"$route_counts"
     [[ "$matches" == 1 && "$lines" == 1 ]] \
         || die "The upstream route for ${cidr} does not return through ${UPSTREAM_NET_NODE_ADDRESS} on ${UPSTREAM_ROUTER_INTERFACE}."
@@ -568,24 +588,33 @@ done
 [[ "$TENANT_READY" == true ]] \
     || die "Timed out waiting for tenant ${OSAC_TENANT} DefaultNetworkingReady."
 
-# The default ExternalIP can come from any Ready shared pool, not only the
-# bootstrap pool created above. Read the tenant's actual allocation and route
-# that pool back through the net-node before reporting the lab ready.
-DEFAULT_EXTERNAL_IP_FILTER="this.metadata.tenant == \"${OSAC_TENANT}\" && this.metadata.name == \"default-nat\""
-DEFAULT_EXTERNAL_IP_FILTER_ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
-    "$DEFAULT_EXTERNAL_IP_FILTER")" \
-    || die "Could not encode the default NAT ExternalIP lookup filter."
+# Follow the tenant's default NATGateway ExternalIP reference. Looking up by
+# ExternalIP name "default-nat" is ambiguous when another project reuses it.
+DEFAULT_NAT_GATEWAY_FILTER="this.metadata.tenant == \"${OSAC_TENANT}\" && this.metadata.name == \"default\""
+DEFAULT_NAT_GATEWAY_FILTER_ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+    "$DEFAULT_NAT_GATEWAY_FILTER")" \
+    || die "Could not encode the default NATGateway lookup filter."
+DEFAULT_NAT_GATEWAY_FILE="${TMP_DIR}/default-nat-gateway.json"
+http_code="$(api_request GET "/nat_gateways?filter=${DEFAULT_NAT_GATEWAY_FILTER_ENCODED}" "$DEFAULT_NAT_GATEWAY_FILE")" \
+    || die "Could not look up tenant ${OSAC_TENANT} default NATGateway."
+[[ "$http_code" == 200 ]] \
+    || die "Default NATGateway lookup returned HTTP ${http_code}."
+jq -e '.items | type == "array" and length == 1' "$DEFAULT_NAT_GATEWAY_FILE" >/dev/null \
+    || die "Tenant ${OSAC_TENANT} does not have exactly one default NATGateway."
+DEFAULT_EXTERNAL_IP_ID="$(jq -er '.items[0].spec.external_ip.id // .items[0].spec.externalIp.id // empty' \
+    "$DEFAULT_NAT_GATEWAY_FILE")" \
+    || die "Tenant ${OSAC_TENANT} default NATGateway has no ExternalIP reference."
+[[ "$DEFAULT_EXTERNAL_IP_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+    || die "Tenant ${OSAC_TENANT} default NATGateway returned an invalid ExternalIP ID."
 DEFAULT_EXTERNAL_IP_FILE="${TMP_DIR}/default-nat-external-ip.json"
-http_code="$(api_request GET "/external_ips?filter=${DEFAULT_EXTERNAL_IP_FILTER_ENCODED}" "$DEFAULT_EXTERNAL_IP_FILE")" \
-    || die "Could not look up tenant ${OSAC_TENANT} default NAT ExternalIP."
+http_code="$(api_request GET "/external_ips/${DEFAULT_EXTERNAL_IP_ID}" "$DEFAULT_EXTERNAL_IP_FILE")" \
+    || die "Could not read ExternalIP ${DEFAULT_EXTERNAL_IP_ID} for tenant ${OSAC_TENANT}."
 [[ "$http_code" == 200 ]] \
     || die "Default NAT ExternalIP lookup returned HTTP ${http_code}."
-jq -e '.items | type == "array" and length == 1' "$DEFAULT_EXTERNAL_IP_FILE" >/dev/null \
-    || die "Tenant ${OSAC_TENANT} does not have exactly one default NAT ExternalIP."
-DEFAULT_EXTERNAL_IP_STATE="$(jq -r '.items[0].status.state // ""' "$DEFAULT_EXTERNAL_IP_FILE")"
+DEFAULT_EXTERNAL_IP_STATE="$(jq -r '.object.status.state // .status.state // ""' "$DEFAULT_EXTERNAL_IP_FILE")"
 [[ "$DEFAULT_EXTERNAL_IP_STATE" == EXTERNAL_IP_STATE_ALLOCATED || "$DEFAULT_EXTERNAL_IP_STATE" == ALLOCATED ]] \
     || die "Tenant ${OSAC_TENANT} default NAT ExternalIP is not allocated (state ${DEFAULT_EXTERNAL_IP_STATE:-missing})."
-DEFAULT_EXTERNAL_IP="$(jq -er '.items[0].status.address | select(type == "string" and length > 0)' \
+DEFAULT_EXTERNAL_IP="$(jq -er '.object.status.address // .status.address | select(type == "string" and length > 0)' \
     "$DEFAULT_EXTERNAL_IP_FILE")" \
     || die "Tenant ${OSAC_TENANT} default NAT ExternalIP has no allocated address."
 DEFAULT_EXTERNAL_IP="$(python3 -c 'import ipaddress, sys
@@ -594,7 +623,7 @@ if address.version != 4:
     raise SystemExit("the default NAT ExternalIP must be IPv4")
 print(address)' "$DEFAULT_EXTERNAL_IP")" \
     || die "Tenant ${OSAC_TENANT} default NAT ExternalIP address is invalid."
-ACTUAL_POOL_ID="$(jq -er '.items[0].spec.pool.id // .items[0].status.pool // empty' \
+ACTUAL_POOL_ID="$(jq -er '.object.spec.pool.id // .spec.pool.id // .object.status.pool // .status.pool // empty' \
     "$DEFAULT_EXTERNAL_IP_FILE")" \
     || die "Tenant ${OSAC_TENANT} default NAT ExternalIP has no pool ID."
 [[ "$ACTUAL_POOL_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \

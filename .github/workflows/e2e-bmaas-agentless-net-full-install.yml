@@ -341,7 +341,7 @@ jobs:
 
       # These steps install shared prerequisites and boot the management SNO.
       # The OSAC and fabric targets use DEPLOY_SUITE=bmaas to select the BMaaS
-      # profile and prepare AgentlessNet host bridges and DHCP services.
+      # profile and prepare AgentlessNet host bridges and net-node scaffolding.
       - name: Install agentless-net prerequisites
         timeout-minutes: 30
         shell: bash
@@ -375,7 +375,9 @@ jobs:
       # the install, so the chart and images cannot drift during the run.
       - name: Build and load OSAC component images
         id: images
-        timeout-minutes: 30
+        # Match the sibling BMaaS full-install budget: four components including
+        # the ansible-builder EE, with retried oc-debug loads after SNO boot.
+        timeout-minutes: 120
         shell: bash
         env:
           GITHUB_RUN_ID: ${{ github.run_id }}
@@ -424,7 +426,7 @@ jobs:
 
       # The containerlab fabric: leaf-1, leaf-2, net-node and upstream-router.
       # In bmaas mode deploy-fabric also prepares the host bridges the virtual
-      # BMH NICs attach to and puts the DHCP supervisor on the net-node.
+      # BMH NICs attach to and scaffolds net-node supervisord for the later DHCP path.
       - name: Deploy the containerlab fabric
         timeout-minutes: 30
         shell: bash
@@ -435,7 +437,7 @@ jobs:
           OSAC_DIR: ${{ runner.temp }}/osac-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          # Configure the AgentlessNet switches, host bridges, and net-node DHCP service.
+          # Configure the AgentlessNet switches, host bridges, and net-node scaffold.
           if ! make -C infra/agentless-net deploy-fabric 2>&1 | tee "$DEPLOY_LOG"; then
             echo "::error::deploy-fabric failed. Last lines of its output:"
             tail -n 60 "$DEPLOY_LOG" || true

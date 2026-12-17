@@ -267,9 +267,23 @@ TOPO_FILE="${INFRA_DIR}/agentless-net-lab.clab.yml"
 
 guard_bmaas_provider_state
 
-if docker ps --format '{{.Names}}' | grep -q "^${PREFIX}-leaf-1$"; then
-    info "Containerlab already running — skipping deploy"
+FABRIC_CONTAINERS=("${SWITCHES[@]}" "$NET_NODE" "$UPSTREAM_ROUTER")
+fabric_containers_running() {
+    local container running
+    for container in "${FABRIC_CONTAINERS[@]}"; do
+        running="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)"
+        [[ "$running" == true ]] || return 1
+    done
+    return 0
+}
+
+if fabric_containers_running; then
+    info "Containerlab fabric already running — skipping deploy"
 else
+    if docker ps --format '{{.Names}}' | grep -q "^${PREFIX}-"; then
+        echo "ERROR: a partial AgentlessNet fabric is present; destroy it before redeploying." >&2
+        exit 1
+    fi
     info "Deploying containerlab topology..."
     sudo MGMT_BRIDGE="$MGMT_BRIDGE" MGMT_CIDR="$MGMT_CIDR" MGMT_GW="$MGMT_GW" MGMT_PREFIX="$MGMT_PREFIX" \
         ${CONTAINERLAB} deploy -t "$TOPO_FILE"
@@ -282,21 +296,43 @@ wait_for_switch() {
     local elapsed=0
     while ! docker exec "$sw" nv show system 2>/dev/null | grep -q "hostname"; do
         sleep 3; elapsed=$((elapsed + 3))
-        [ "$elapsed" -ge 90 ] && break
+        if [ "$elapsed" -ge 90 ]; then
+            echo "ERROR: ${sw} did not become ready for nv show within 90s." >&2
+            return 1
+        fi
     done
     local mgmt_ip
     mgmt_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$sw")
+    [[ -n "$mgmt_ip" ]] || {
+        echo "ERROR: ${sw} has no management IP yet." >&2
+        return 1
+    }
     while ! sshpass -p cumulus ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 cumulus@"$mgmt_ip" true &>/dev/null; do
         sleep 3; elapsed=$((elapsed + 3))
-        [ "$elapsed" -ge 120 ] && break
+        if [ "$elapsed" -ge 120 ]; then
+            echo "ERROR: ${sw} did not accept SSH within 120s." >&2
+            return 1
+        fi
     done
+    return 0
 }
 
 info "Waiting for Cumulus switches to be ready..."
+wait_pids=()
+wait_status=0
 for sw in "${SWITCHES[@]}"; do
     wait_for_switch "$sw" &
+    wait_pids+=("$!")
 done
-wait
+for pid in "${wait_pids[@]}"; do
+    if ! wait "$pid"; then
+        wait_status=1
+    fi
+done
+[[ "$wait_status" -eq 0 ]] || {
+    echo "ERROR: one or more Cumulus switches failed readiness checks." >&2
+    exit 1
+}
 info "All switches ready."
 
 # ---------- fix sudo on switches ----------
@@ -320,9 +356,15 @@ else
 fi
 
 FABRIC_MAC=$(virsh domiflist "$MGMT_VM_NAME" | grep br-mgmt | awk '{print $5}')
+[[ -n "$FABRIC_MAC" ]] \
+    || { echo "ERROR: could not find the management VM MAC on br-mgmt." >&2; exit 1; }
 MGMT_NODE=$(KUBECONFIG="$KUBECONFIG" oc get nodes -o name | head -1 | cut -d/ -f2)
+[[ -n "$MGMT_NODE" ]] \
+    || { echo "ERROR: could not resolve the management cluster node name." >&2; exit 1; }
 FABRIC_NIC=$(KUBECONFIG="$KUBECONFIG" oc debug "node/$MGMT_NODE" -- \
     nsenter -t 1 -n ip -o link show 2>&1 | grep "$FABRIC_MAC" | awk -F'[ :]+' '{print $2}')
+[[ -n "$FABRIC_NIC" ]] \
+    || { echo "ERROR: could not map MAC ${FABRIC_MAC} to a fabric NIC on ${MGMT_NODE}." >&2; exit 1; }
 
 info "Configuring mgmt VM fabric NIC ($FABRIC_NIC) with net-node as gateway..."
 KUBECONFIG="$KUBECONFIG" oc debug "node/$MGMT_NODE" -- \
@@ -510,7 +552,7 @@ fi
 
 # Host bridges are needed by a later virtual BMH step, not by this fabric
 # deployment. Prepare them last so an earlier switch, route, or inventory error
-# cannot leave the host-wide bridge-netfilter override enabled.
+# cannot leave dedicated BMaaS bridges or port-scoped FORWARD rules half-applied.
 if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
     info "Preparing host bridges for the BMaaS virtual BMH network..."
     trap 'forward_prepare_signal TERM 143' TERM
