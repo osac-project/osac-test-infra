@@ -23,18 +23,33 @@ TICKET = re.compile(r"^OSAC-\d+$")
 
 class StrictLoader(yaml.SafeLoader):
     """A safe loader that refuses a key repeated in one mapping: PyYAML keeps the last one without a word, so
-    `test: narrow` followed by `test: "*"` would quarantine every spec of the suite. osac's gate refuses such a list too."""
+    `test: narrow` followed by `test: "*"` would quarantine every spec of the suite. osac's gate refuses such a list too.
 
-    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+    Every original mapping is checked once, merge sources included (`<<: {..}`, `<<: [{..}, {..}]`, `<<: *anchor`), and
+    before PyYAML flattens it: flattening moves the merged pairs into the using mapping, and those must never be taken
+    for explicit keys (an explicit key may override a merged one)."""
+
+    MERGE = "tag:yaml.org,2002:merge"
+
+    def _check_keys(self, node, validated):  # type: ignore[no-untyped-def]
+        if node in validated:
+            return
+        validated.add(node)
         seen: set = set()
-        for key_node, _ in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                # `<<: *anchor` is merged by the loader itself, and an explicit key may override a merged one.
+        for key_node, value_node in node.value:
+            if key_node.tag == self.MERGE:
+                sources = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                for source in sources:
+                    if isinstance(source, yaml.MappingNode):
+                        self._check_keys(source, validated)
                 continue
             key = self.construct_object(key_node, deep=True)
             if key in seen:
                 raise yaml.YAMLError(f"the key {key!r} appears twice in one mapping")
             seen.add(key)
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        self._check_keys(node, self.__dict__.setdefault("_validated_nodes", set()))
         return super().construct_mapping(node, deep)
 
 
@@ -126,6 +141,25 @@ class QuarantineList(unittest.TestCase):
         )
         tests = load(text)["tests"]
         self.assertEqual([(t["test"], t["owner"]) for t in tests], [("x", "a"), ("y", "override")])
+
+    def test_a_repeated_key_inside_a_merge_source_is_refused(self) -> None:
+        for tests in (
+            "  - {<<: {test: narrow, test: '*'}, suite: e2e}\n",
+            "  - {<<: [{owner: a}, {owner: b, owner: c}], suite: e2e}\n",
+            "  - {<<: &x {test: narrow, test: '*'}, suite: e2e}\n  - {<<: *x, suite: e2e2}\n",
+            "  - {<<: {<<: {test: narrow, test: '*'}}, suite: e2e}\n",
+        ):
+            with self.subTest(tests), self.assertRaises(yaml.YAMLError):
+                load("version: 1\ntests:\n" + tests)
+
+    def test_a_merge_source_that_merges_another_and_is_reused_with_overrides_is_accepted(self) -> None:
+        text = (
+            "version: 1\nbase: &a {suite: e2e, ticket: OSAC-1, owner: x, since: 2026-12-01}\n"
+            "middle: &b {<<: *a, owner: y}\ntests:\n  - {<<: *b, test: p}\n  - {<<: *b, owner: z, test: q}\n"
+            "  - {<<: [*a, *b], test: r}\n"
+        )
+        tests = load(text)["tests"]
+        self.assertEqual([(t["test"], t["owner"]) for t in tests], [("p", "y"), ("q", "z"), ("r", "x")])
 
     def test_a_repeated_explicit_key_next_to_a_merge_key_is_still_refused(self) -> None:
         text = "base: &b {suite: e2e}\ntests:\n  - {<<: *b, test: x, test: y}\n"
