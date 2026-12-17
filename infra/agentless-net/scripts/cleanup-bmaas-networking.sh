@@ -185,14 +185,19 @@ http_code="$(api_request GET "/external_ip_pools?filter=${POOL_FILTER_ENCODED}" 
     || die "Bootstrap pool lookup returned HTTP ${http_code}."
 jq -e '.items | type == "array"' "$POOL_LIST_FILE" >/dev/null \
     || die "Bootstrap pool lookup returned an unparseable pool list."
-mapfile -t POOL_IDS < <(jq -r '.items[]?.metadata.id // empty' "$POOL_LIST_FILE")
+# Prefer top-level .id (same as prepare-bmaas / setup-caas); fall back to
+# metadata.id. An item without either must not look like an absent pool.
+jq -e 'all(.items[]; ((.id // .metadata.id // "") | type == "string" and length > 0))' \
+    "$POOL_LIST_FILE" >/dev/null \
+    || die "Bootstrap pool lookup returned an item without an id."
+mapfile -t POOL_IDS < <(jq -r '.items[] | .id // .metadata.id' "$POOL_LIST_FILE")
 if [[ "${#POOL_IDS[@]}" -eq 0 ]]; then
     POOL_ABSENT=true
     info "Bootstrap pool ${POOL_NAME} is already absent."
 else
     require_net_node_for_delete
     for pool_id in "${POOL_IDS[@]}"; do
-        [[ -n "$pool_id" ]] || continue
+        [[ -n "$pool_id" ]] || die "Bootstrap pool lookup produced an empty id."
         info "Deleting bootstrap ExternalIPPool ${pool_id}..."
         delete_code="$(api_request DELETE "/external_ip_pools/${pool_id}" \
             "${TMP_DIR}/pool-delete-${pool_id}.json")" \
@@ -209,7 +214,10 @@ else
             || die "Bootstrap pool recheck returned HTTP ${http_code}."
         jq -e '.items | type == "array"' "$POOL_LIST_FILE" >/dev/null \
             || die "Bootstrap pool recheck returned an unparseable pool list."
-        remaining="$(jq -r '[.items[]?.metadata.id // empty] | length' "$POOL_LIST_FILE")"
+        jq -e 'all(.items[]; ((.id // .metadata.id // "") | type == "string" and length > 0))' \
+            "$POOL_LIST_FILE" >/dev/null \
+            || die "Bootstrap pool recheck returned an item without an id."
+        remaining="$(jq -r '.items | length' "$POOL_LIST_FILE")"
         if [[ "$remaining" == 0 ]]; then
             POOL_ABSENT=true
             break

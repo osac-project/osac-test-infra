@@ -95,12 +95,22 @@ else
 fi
 
 # Pool list must validate .items is an array before treating empty as absent.
-if grep -qF 'jq -e '\''.items | type == "array"'\''' "${CLEANUP_SCRIPT}" \
-  || grep -qF '.items | type == "array"' "${CLEANUP_SCRIPT}"; then
+if grep -qF '.items | type == "array"' "${CLEANUP_SCRIPT}"; then
   echo "PASS: cleanup validates pool list items array before parsing IDs"
   pass=$((pass + 1))
 else
   echo "FAIL: cleanup does not validate pool list items array"
+  fail=$((fail + 1))
+fi
+
+# Pool IDs must prefer top-level .id and fail closed when an item lacks an id.
+if grep -qF '.id // .metadata.id' "${CLEANUP_SCRIPT}" \
+  && grep -qF 'item without an id' "${CLEANUP_SCRIPT}" \
+  && ! grep -qE 'items\[\]\?\.metadata\.id' "${CLEANUP_SCRIPT}"; then
+  echo "PASS: cleanup reads pool .id with metadata.id fallback and rejects missing ids"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cleanup still infers pool absence from metadata.id-only parsing"
   fail=$((fail + 1))
 fi
 
