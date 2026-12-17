@@ -21,6 +21,24 @@ SUITE = re.compile(r"^(go-unit:[A-Za-z0-9_./-]+|it-[a-z-]+|e2e)$")
 TICKET = re.compile(r"^OSAC-\d+$")
 
 
+class StrictLoader(yaml.SafeLoader):
+    """A safe loader that refuses a key repeated in one mapping: PyYAML keeps the last one without a word, so
+    `test: narrow` followed by `test: "*"` would quarantine every spec of the suite. osac's gate refuses such a list too."""
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        seen: set = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise yaml.YAMLError(f"the key {key!r} appears twice in one mapping")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
+def load(text: str) -> object:
+    return yaml.load(text, Loader=StrictLoader)  # noqa: S506 (a SafeLoader subclass)
+
+
 def problems(document: object, today: datetime.date | None = None) -> list[str]:
     """Everything wrong with a loaded list; empty when it is valid."""
     today = today or datetime.date.today()
@@ -70,7 +88,7 @@ def entry(**changes: object) -> dict:
 
 class QuarantineList(unittest.TestCase):
     def test_the_checked_in_list_is_valid(self) -> None:
-        self.assertEqual(problems(yaml.safe_load(LIST.read_text())), [])
+        self.assertEqual(problems(load(LIST.read_text())), [])
 
     def test_a_good_entry_passes(self) -> None:
         self.assertEqual(problems({"version": 1, "tests": [entry(reason="flaky")]}), [])
@@ -92,6 +110,16 @@ class QuarantineList(unittest.TestCase):
         for name, (document, expected) in cases.items():
             with self.subTest(name):
                 self.assertTrue(any(expected in line for line in problems(document, today)), problems(document, today))
+
+    def test_a_repeated_key_is_refused(self) -> None:
+        text = "version: 1\ntests:\n  - suite: e2e\n    test: narrow\n    test: '*'\n"
+        with self.assertRaises(yaml.YAMLError):
+            load(text)
+
+    def test_an_impossible_date_is_refused(self) -> None:
+        text = "version: 1\ntests:\n  - {suite: e2e, test: a, ticket: OSAC-1, owner: t, since: 2026-13-01}\n"
+        with self.assertRaises((yaml.YAMLError, ValueError)):
+            load(text)
 
     def test_the_suite_ids_osac_uses_are_accepted(self) -> None:
         for suite in ("go-unit:fulfillment-service", "go-unit:osac-metering/adapters", "it-caas", "it-osac-operator", "e2e"):
