@@ -505,6 +505,23 @@ while IFS= read -r ns; do
         hostedcontrolplanes.hypershift.openshift.io nodepools.hypershift.openshift.io; do
         collect_resource_status "$resource" "$ns" "$MGMT_CLUSTER_DIR/namespaces/$ns"
     done
+    # OSAC-9323: Keep deletion blockers without spec payloads or condition messages.
+    for resource in "namespace/$ns" machines.cluster.x-k8s.io \
+        agentmachines.capi-provider.agent-install.openshift.io; do
+        capture_with_timeout "${resource} ${ns}" 5s oc get "$resource" -n "$ns" -o json --request-timeout=4s \
+            2> "$MGMT_CLUSTER_DIR/namespaces/$ns/${resource%%/*}-errors.txt" \
+            | jq 'def deletion_status: {
+                apiVersion, kind,
+                metadata: (.metadata | {name, namespace, deletionTimestamp, finalizers}),
+                spec: (if .kind == "Namespace" then {finalizers: .spec.finalizers}
+                    else {infrastructureRef: (.spec.infrastructureRef |
+                        if . then {apiVersion, kind, name, namespace} else null end)} end),
+                status: {conditions: [.status.conditions[]? | {type, status, reason, lastTransitionTime}]}};
+                if .items then {apiVersion, kind, items: [.items[] | deletion_status]}
+                else deletion_status end' \
+            > "$MGMT_CLUSTER_DIR/namespaces/$ns/${resource%%/*}.json" \
+            2>> "$MGMT_CLUSTER_DIR/namespaces/$ns/${resource%%/*}-errors.txt" || true
+    done
 done < <(jq -r '[.items[]?.status.clusterReference |
     select(.namespace and .hostedClusterName) |
     .namespace, (.namespace + "-" + .hostedClusterName)] | unique[]' \
