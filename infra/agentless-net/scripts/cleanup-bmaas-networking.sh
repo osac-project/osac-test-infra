@@ -22,6 +22,31 @@ NET_NODE_CONTAINER="clab-agentless-net-lab-net-node"
 info() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Distinguish a successful empty lookup from a failed GET. A suppressed oc
+# failure must not look like "no marker" during plain destroy-fabric.
+load_cleanup_state_marker() {
+    local marker_json marker_name
+    marker_json="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$STATE_CONFIGMAP" \
+        -n "$OSAC_NAMESPACE" --ignore-not-found -o json)" \
+        || die "Could not read the BMaaS provider-state marker; refusing to destroy the fabric while marker state is unknown."
+    if [[ -z "$marker_json" ]]; then
+        MARKER_EXISTS=false
+        return
+    fi
+    marker_name="$(jq -r '.metadata.name // ""' <<<"$marker_json")" \
+        || die "The BMaaS provider-state marker is not valid JSON."
+    if [[ -z "$marker_name" ]]; then
+        case "$marker_json" in
+            '{}'|null) MARKER_EXISTS=false ;;
+            *) die "The BMaaS provider-state lookup returned an object without a ConfigMap name." ;;
+        esac
+    elif [[ "$marker_name" == "$STATE_CONFIGMAP" ]]; then
+        MARKER_EXISTS=true
+    else
+        die "The BMaaS provider-state lookup returned an unexpected ConfigMap."
+    fi
+}
+
 TENANT_ABSENT=false
 POOL_ABSENT=false
 MARKER_EXISTS=false
@@ -47,14 +72,9 @@ use_kubeconfig "${INFRA_DIR}/.mgmt-network" \
 # Probe for leftover BMaaS state before requiring a live cluster match. A plain
 # CaaS fabric destroy with no marker should still succeed if the cluster is gone.
 if require_recorded_cluster; then
-    marker_json="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$STATE_CONFIGMAP" \
-        -n "$OSAC_NAMESPACE" --ignore-not-found -o json 2>/dev/null || true)"
-    if [[ -n "$marker_json" ]]; then
-        marker_name="$(jq -r '.metadata.name // ""' <<<"$marker_json" 2>/dev/null || true)"
-        if [[ "$marker_name" == "$STATE_CONFIGMAP" ]]; then
-            MARKER_EXISTS=true
-            NEED_CLEANUP=true
-        fi
+    load_cleanup_state_marker
+    if [[ "$MARKER_EXISTS" == true ]]; then
+        NEED_CLEANUP=true
     fi
 else
     if [[ "$NEED_CLEANUP" == true ]]; then
@@ -199,12 +219,8 @@ else
     die "Could not delete provider-state marker ${STATE_CONFIGMAP} after lab resources were cleaned."
 fi
 
-marker_json="$(KUBECONFIG="$KUBECONFIG" oc get configmap "$STATE_CONFIGMAP" \
-    -n "$OSAC_NAMESPACE" --ignore-not-found -o json 2>/dev/null || true)"
-if [[ -n "$marker_json" ]]; then
-    marker_name="$(jq -r '.metadata.name // ""' <<<"$marker_json" 2>/dev/null || true)"
-    [[ "$marker_name" != "$STATE_CONFIGMAP" ]] \
-        || die "Provider-state marker ${STATE_CONFIGMAP} is still present after delete."
-fi
+load_cleanup_state_marker
+[[ "$MARKER_EXISTS" == false ]] \
+    || die "Provider-state marker ${STATE_CONFIGMAP} is still present after delete."
 
 info "BMaaS networking cleanup complete."
