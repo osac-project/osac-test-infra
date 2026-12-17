@@ -49,14 +49,16 @@ info() { echo "==> $*"; }
 
 # ---------- retire lab networking while the net-node is still available ----------
 
-# BMaaS tenant networking and the provider-state marker must leave before
-# Containerlab removes the net-node AAP needs for those deletes.
-if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
-    if ! DEPLOY_SUITE=bmaas OSAC_NAMESPACE="$OSAC_NAMESPACE" \
-        OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}" \
-        bash "${SCRIPT_DIR}/cleanup-bmaas-networking.sh"; then
-        echo "WARN: BMaaS networking cleanup reported an error; continuing fabric teardown." >&2
-    fi
+# Always attempt BMaaS cleanup before Containerlab destroy. The helper runs when
+# DEPLOY_SUITE=bmaas or when a leftover provider-state marker remains, so a plain
+# `make destroy-fabric` cannot leave state that blocks the next BMaaS deploy.
+# Fail closed: do not remove the net-node if tenant/pool cleanup is incomplete.
+if ! OSAC_NAMESPACE="$OSAC_NAMESPACE" \
+    OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}" \
+    DEPLOY_SUITE="${DEPLOY_SUITE:-}" \
+    bash "${SCRIPT_DIR}/cleanup-bmaas-networking.sh"; then
+    echo "ERROR: BMaaS networking cleanup failed; refusing to destroy the fabric while lab resources or the provider-state marker may still block the next deploy." >&2
+    exit 1
 fi
 
 # ---------- destroy containerlab ----------
@@ -90,16 +92,6 @@ if [ -f "${INFRA_DIR}/.mgmt-network" ]; then
             info "Cleaned up inventory ConfigMap"
         else
             echo "WARN: could not remove the inventory ConfigMap; continuing fabric teardown." >&2
-        fi
-        # Marker retirement belongs in cleanup-bmaas-networking.sh; retry here in
-        # case the earlier API cleanup path could not reach the cluster.
-        if [[ "${DEPLOY_SUITE:-}" == "bmaas" ]]; then
-            if oc delete configmap agentless-net-bmaas-network-state \
-                -n "$OSAC_NAMESPACE" --ignore-not-found 2>/dev/null; then
-                info "Ensured BMaaS provider-state marker is retired"
-            else
-                echo "WARN: could not remove the BMaaS provider-state marker; continuing." >&2
-            fi
         fi
     else
         echo "WARN: the recorded management cluster is unavailable; skipping inventory ConfigMap cleanup." >&2
