@@ -114,7 +114,7 @@ groups:
         expr: time() - ci_observe_store_last_success{store="jobs"} > 900
         for: 5m
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: "The workflow exporter poll has not finished in 15 minutes"
           description: "The exporter's collect cycle last completed at {{ $value | printf \"%.0f\" }} seconds ago. Check `podman logs workflow-exporter` and the journal of workflow-exporter.service."
