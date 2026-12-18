@@ -75,6 +75,7 @@ def test_known_dashboards_are_in_the_expected_folder() -> None:
     autopilot = {
         "autopilot.json",  # the service
         "autopilot-resources.json",  # what its task has and uses
+        "autopilot-quarantine.json",  # the quarantined flaky tests, by working group
     }
     expected = {
         **{name: "ci-observe" for name in ci_observe},
