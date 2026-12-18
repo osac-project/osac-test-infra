@@ -47,20 +47,6 @@ CONTAINERLAB="${CONTAINERLAB:-containerlab}"
 
 info() { echo "==> $*"; }
 
-# ---------- retire lab networking while the net-node is still available ----------
-
-# Always attempt BMaaS cleanup before Containerlab destroy. The helper runs when
-# DEPLOY_SUITE=bmaas or when a leftover provider-state marker remains, so a plain
-# `make destroy-fabric` cannot leave state that blocks the next BMaaS deploy.
-# Fail closed: do not remove the net-node if tenant/pool cleanup is incomplete.
-if ! OSAC_NAMESPACE="$OSAC_NAMESPACE" \
-    OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}" \
-    DEPLOY_SUITE="${DEPLOY_SUITE:-}" \
-    bash "${SCRIPT_DIR}/cleanup-bmaas-networking.sh"; then
-    echo "ERROR: BMaaS networking cleanup failed; refusing to destroy the fabric while lab resources or the provider-state marker may still block the next deploy." >&2
-    exit 1
-fi
-
 # ---------- destroy containerlab ----------
 
 if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "clab-${LAB_NAME}"; then
