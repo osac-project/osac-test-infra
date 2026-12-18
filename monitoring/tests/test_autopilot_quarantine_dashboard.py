@@ -98,14 +98,20 @@ def test_the_time_chart_and_the_table_say_what_each_group_has() -> None:
     assert detail["transformations"][0]["options"]["renameByName"]["group"] == "Working group"
 
 
-def test_each_group_has_a_chart_of_its_own_on_one_scale_and_one_colour() -> None:
-    """Ten groups are too many colours to tell apart, so the groups are small charts that are all alike and all on the
-    same scale, repeated for each chosen group, and no group needs a colour."""
+def test_each_group_has_a_chart_of_its_own_in_one_colour_and_a_taller_axis_only_when_it_needs_one() -> None:
+    """Ten groups are too many colours to tell apart, so the groups are small charts that are all alike, repeated for
+    each chosen group, and no group needs a colour. The axis starts at 0 and is at least 4 tests high (a soft maximum):
+    a group with more tests gets a taller axis of its own and nothing is clipped. Panels of a repeat cannot share one
+    axis, so the description says that heights above 4 are not comparable."""
     chart = panels()["$group"]
     assert chart["repeat"] == "group" and chart["repeatDirection"] == "h" and chart["maxPerRow"] == 4
     assert 'group="$group"' in chart["targets"][0]["expr"]
     custom = chart["fieldConfig"]["defaults"]["custom"]
-    assert custom["axisSoftMin"] == 0 and custom["axisSoftMax"] == 4, "the same scale for every group"
+    assert custom["axisSoftMin"] == 0 and custom["axisSoftMax"] == 4, "alike up to 4 tests"
+    assert "max" not in chart["fieldConfig"]["defaults"], "a hard maximum would clip a group with more tests"
+    description = chart["description"]
+    assert "more than 4" in description and "axis of its own" in description, "it says where the heights differ"
+    assert "same scale" not in description
     assert chart["fieldConfig"]["defaults"]["color"] == {"mode": "fixed", "fixedColor": "blue"}
     assert chart["options"]["legend"]["showLegend"] is False
 

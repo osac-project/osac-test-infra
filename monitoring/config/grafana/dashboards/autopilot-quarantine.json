@@ -683,7 +683,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "$group",
-      "description": "Tests of this working group on the list over time. Every group has the same scale (0 to 4 tests, more if it needs), so that the groups can be compared.",
+      "description": "Tests of this working group on the list over time. Every chart starts at 0 and is at least 4 tests high, so small groups look alike; a group with more than 4 tests gets a taller axis of its own, so compare the numbers and not the heights above 4.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
