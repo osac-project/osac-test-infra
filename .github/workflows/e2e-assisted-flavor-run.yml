@@ -1,5 +1,5 @@
 ---
-name: Build and test Assisted cluster flavor
+name: Assisted flavor E2E (reusable)
 
 on:
   workflow_call:
@@ -43,10 +43,9 @@ on:
         type: string
         default: "4.22"
       runner-label:
-        description: "Self-hosted runner label; use osac-ci-large for Assisted flavor builds"
-        required: false
+        description: "Runner label to run the Assisted flow on, typically the per-run ephemeral EC2 JIT runner label"
+        required: true
         type: string
-        default: "osac-ci-large"
     secrets:
       osac-ci-app-id:
         description: "GitHub App ID for private diagnostic artifacts"
@@ -58,18 +57,30 @@ on:
 jobs:
   e2e:
     runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 300
     environment: e2e-test
     permissions:
       contents: read
-
-    env:
-      FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+
+      # SAST: scripts/ec2-runner/bootstrap-box.sh is covered by the pre-commit
+      # ShellCheck gate on every push to this branch. SCA: the pip install in
+      # the bootstrap is audited (advisory, non-blocking) right after.
+      - name: Bootstrap the ephemeral EC2 box
+        run: bash scripts/ec2-runner/bootstrap-box.sh
+
+      - name: Audit pinned Python tools for known vulnerabilities (advisory)
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --ignore-installed pip-audit==2.9.0
+          printf 'strato-skipper==2.0.2\n' > "$RUNNER_TEMP/sca-requirements.txt"
+          python3 -m pip_audit -r "$RUNNER_TEMP/sca-requirements.txt" || true
+          rm -f -- "$RUNNER_TEMP/sca-requirements.txt"
 
       - name: Fetch OSAC installer and E2E tests
         env:
@@ -80,11 +91,20 @@ jobs:
             echo "::error::Choose a nonempty VMaaS E2E suite under tests/e2e/vmaas."
             exit 2
           }
+          [[ "$OSAC_REF" =~ ^(refs/)?(heads|tags)/[a-zA-Z0-9./_-]+$ || "$OSAC_REF" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$ ]] || {
+            echo "::error::osac-ref must be a branch, tag, or commit SHA; got: $OSAC_REF" >&2
+            exit 2
+          }
+          [[ ! "$OSAC_REF" =~ ^(refs/)?pull/ ]] || {
+            echo "::error::osac-ref must not reference a pull request ref" >&2
+            exit 2
+          }
           OSAC_SOURCE="$RUNNER_TEMP/osac-source"
           git init "$OSAC_SOURCE"
           git -C "$OSAC_SOURCE" fetch --depth 1 \
             https://github.com/osac-project/osac.git "$OSAC_REF"
           git -C "$OSAC_SOURCE" checkout FETCH_HEAD
+          echo "Resolved ${OSAC_REF} to $(git -C "$OSAC_SOURCE" rev-parse HEAD)"
           test -d "$OSAC_SOURCE/tests/e2e/vmaas/sanity"
           [[ -d "$OSAC_SOURCE/tests/e2e/$TEST_SUITE" ]] || {
             echo "::error::E2E test suite does not exist: $TEST_SUITE"
@@ -107,7 +127,7 @@ jobs:
           test-suite: ${{ inputs.test-suite }}
           run-id: ${{ github.run_id }}
 
-      - name: Check Assisted flavor runner helper
+      - name: Verify Assisted artifact credentials
         env:
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
           FLAVOR_NAME: ${{ inputs.flavor-name }}
@@ -123,40 +143,34 @@ jobs:
             echo "::error::Flavor name must match this workflow run and topology."
             exit 2
           }
-          if ! podman info >/dev/null; then
-            echo "::error::The runner user cannot use rootless Podman. Configure user namespaces before running this workflow."
-            exit 1
-          fi
-          for tool in helm jq yq; do
-            command -v "$tool" >/dev/null || { echo "::error::$tool is required on the runner."; exit 1; }
-          done
           [[ ${#OSAC_NAMESPACE} -le 63 && "$OSAC_NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
             echo "::error::Invalid OSAC namespace."
             exit 2
           }
-          for helper in osac-privileged osac-assisted-cluster-flavor osac-assisted-cluster-tool \
-                        cluster-tool-assisted-compact-boot assisted-compact-watchdog.py \
-                        osac-copy-runner-secret osac-compact-dns osac-cluster-kubeconfig; do
-            cmp -s "scripts/$helper" "/usr/local/sbin/$helper" || {
-              echo "::error::Runner helper $helper is stale; reinstall the root-owned helpers before running."
-              exit 1
-            }
-          done
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged flavor check "${CLUSTER_TOPOLOGY}"
-          bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
 
-      - name: Stage local Assisted secrets
-        uses: ./.github/actions/stage-local-assisted-secrets
-
-      - name: Prune expired Assisted flavors
-        # Captured Assisted flavors are kept local to this runner and would
-        # otherwise accumulate until the disk-space gate fails every run.
-        # Only flavors named osac-{sno,mno}-<run-id>-<attempt> older than
-        # seven days are deleted. A prune failure only warns; the disk-space
-        # gate before flavor creation still blocks the run when space is low.
+      - name: Stage Assisted secrets
         run: |
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged prune-flavors 7 || \
-            echo "::warning::Could not prune expired Assisted flavors; the disk-space gate will still block this run if space is low."
+          set -euo pipefail
+          install -m 0600 /root/assisted-secrets/pull-secret.json "${RUNNER_TEMP}/pull-secret.json"
+          install -m 0600 /root/assisted-secrets/aap-license.zip "${RUNNER_TEMP}/aap-license.zip"
+          jq -e '(.auths | type == "object")' "${RUNNER_TEMP}/pull-secret.json" > /dev/null
+          python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "${RUNNER_TEMP}/aap-license.zip"
+          # Keep the exact bytes used by this run for the artifact release gate.
+          install -m 0600 "${RUNNER_TEMP}/pull-secret.json" "${RUNNER_TEMP}/assisted-release-gate-secret.json"
+          echo "REGISTRY_AUTH_FILE=${RUNNER_TEMP}/pull-secret.json" >> "${GITHUB_ENV}"
+          echo "OSAC_ASSISTED_RELEASE_GATE_SECRET=${RUNNER_TEMP}/assisted-release-gate-secret.json" >> "${GITHUB_ENV}"
+
+      - name: Verify Assisted prerequisites
+        env:
+          CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
+          OSAC_NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          if ! podman info >/dev/null; then
+            echo "::error::Root Podman is not working on this box."
+            exit 1
+          fi
+          bash scripts/osac-assisted-cluster-flavor check "${CLUSTER_TOPOLOGY}"
+          bash scripts/check-assisted-disk-space.sh "${CLUSTER_TOPOLOGY}"
 
       - name: Create Assisted Test Infra cluster and capture flavor
         env:
@@ -171,23 +185,17 @@ jobs:
           FLAVOR_NAME: ${{ inputs.flavor-name }}
           CLUSTER_TOPOLOGY: ${{ inputs.cluster-topology }}
         run: |
-          # The privileged helper owns cluster-tool state and the new local flavor.
-          exec 9>"${FLAVOR_LOCK}"
-          flock --exclusive 9
-          echo "Acquired flavor lock."
-          if ! /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool flavors 9>&- \
+          if ! python3 /usr/local/bin/cluster-tool flavors \
               | awk -v flavor="${FLAVOR_NAME}" '$1 == flavor { found = 1 } END { exit !found }'; then
             echo "ERROR: Captured local flavor '${FLAVOR_NAME}' was not found." >&2
             exit 1
           fi
           echo "Using the local flavor '${FLAVOR_NAME}'."
-          exec 9>&-
-          echo "Released flavor lock."
 
           # Destroy any leftover clone from a previous run attempt.
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool destroy "${CLONE_NAME}"
+          bash scripts/osac-assisted-cluster-tool destroy "${CLONE_NAME}"
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns remove "${CLONE_NAME}"
+            bash scripts/osac-compact-dns remove "${CLONE_NAME}"
           fi
 
       - name: Boot cluster clone
@@ -201,26 +209,30 @@ jobs:
           # Multiple boots can run in parallel (shared locks are compatible).
           # Use fd-based locking with `9>&-` on the child so an orphaned
           # privileged process doesn't keep the lock alive after cancellation.
-          exec 9>"${FLAVOR_LOCK}"
-          flock --shared 9
+          eval "$(ssh-agent -s)"
+          ssh-add -q /root/.config/cluster-tool/cluster-tool.key
+          trap 'kill "${SSH_AGENT_PID}" 2>/dev/null || true' EXIT
           if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged compact-boot \
-              "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}" 9>&-
+            bash scripts/cluster-tool-assisted-compact-boot \
+              "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}"
           else
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged cluster-tool boot \
-              "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}" 9>&-
+            bash scripts/osac-assisted-cluster-tool boot \
+              "${FLAVOR_NAME}" "${CLONE_NAME}" "${PULL_SECRET_FILE}"
           fi
-          exec 9>&-
 
           echo "Cluster clone '${CLONE_NAME}' booted."
 
-          # cluster-tool runs as root. Copy its kubeconfig to RUNNER_TEMP so
-          # the runner user owns it and podman can relabel it for :Z mounts.
-          /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged kubeconfig "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"
-          if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-            /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns add "${CLONE_NAME}"
+          # cluster-tool runs as root; copy its kubeconfig to RUNNER_TEMP so
+          # podman can relabel it for :Z mounts.
+          if [[ "${CLUSTER_TOPOLOGY}" == "sno" ]]; then
+            cp -f /root/.kube/"${CLONE_NAME}".kubeconfig "${RUNNER_TEMP}/kubeconfig"
+          else
+            cp -f "/var/lib/libvirt/images/${CLONE_NAME}/clone.kubeconfig" "${RUNNER_TEMP}/kubeconfig"
           fi
           chmod 600 "$RUNNER_TEMP/kubeconfig"
+          if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
+            bash scripts/osac-compact-dns add "${CLONE_NAME}"
+          fi
 
       - name: Resolve OSAC CLI release
         id: osac-cli-release
@@ -475,11 +487,15 @@ jobs:
           # Compact boot may write a usable kubeconfig before its final
           # health gate fails. Stage it so artifact collection can still
           # inspect the clone before teardown.
-          if /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged kubeconfig \
-              "${CLUSTER_TOPOLOGY}" "${CLONE_NAME}" "${RUNNER_TEMP}"; then
+          if [[ "${CLUSTER_TOPOLOGY}" == "sno" ]]; then
+            src="/root/.kube/${CLONE_NAME}.kubeconfig"
+          else
+            src="/var/lib/libvirt/images/${CLONE_NAME}/clone.kubeconfig"
+          fi
+          if [[ -f "${src}" ]] && cp -f "${src}" "${RUNNER_TEMP}/kubeconfig"; then
+            chmod 600 "${RUNNER_TEMP}/kubeconfig"
             if [[ "${CLUSTER_TOPOLOGY}" == "mno" ]]; then
-              /usr/bin/pkexec --disable-internal-agent /usr/local/sbin/osac-privileged dns add \
-                "${CLONE_NAME}" || true
+              bash scripts/osac-compact-dns add "${CLONE_NAME}" || true
             fi
           fi
 

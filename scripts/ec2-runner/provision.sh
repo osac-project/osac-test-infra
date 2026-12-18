@@ -60,15 +60,14 @@
 #                        the two can't silently diverge
 #   KNOWN_HOSTS_FILE     a run-specific (not the orchestrator's shared
 #                        ~/.ssh/known_hosts) known_hosts path. EC2 public IPs
-#                        are recycled from a shared pool, and a previous
-#                        ephemeral instance's host key could already be
-#                        cached under the same IP in a shared file --
-#                        accept-new only auto-trusts genuinely new hosts, so
-#                        a stale cached entry causes a confusing connection
-#                        timeout. A fresh per-run file sidesteps this
-#                        entirely (nothing stale can be in a file that never
-#                        existed before this run) and avoids concurrent runs
-#                        racing on the same file. teardown.sh removes it.
+#                        are recycled from a shared pool, so a shared cache
+#                        can hold another run's key under the same IP. The
+#                        per-run file is primed by this script with the
+#                        host key generated below and injected into the
+#                        instance via user-data (an authenticated EC2 API
+#                        channel), so trust never depends on what the
+#                        network presents at first contact. teardown.sh
+#                        removes it.
 #
 # Optional env vars:
 #   AWS_REGION           the caller's region, tried first (default
@@ -239,7 +238,14 @@ echo -e "${GREEN}AMI: ${AMI_ID}  Types, in order: ${INSTANCE_TYPES[*]}${RESET}"
 USER_DATA_FILE=$(mktemp)
 RUN_INSTANCES_OUTPUT=$(mktemp)
 DESCRIBE_IMAGES_OUTPUT=$(mktemp)
-trap 'rm -f "$USER_DATA_FILE" "$RUN_INSTANCES_OUTPUT" "$DESCRIBE_IMAGES_OUTPUT"' EXIT
+HOST_KEY_DIR=$(mktemp -d)
+# Ephemeral SSH host key for this run, generated on the orchestrator and
+# injected into the instance via user-data (cloud-config write_files).
+# Trust never depends on the first network contact: the instance is
+# configured with exactly this key before it serves any SSH connection,
+# and $KNOWN_HOSTS_FILE is primed with it below.
+ssh-keygen -q -t ed25519 -N '' -f "${HOST_KEY_DIR}/host_key" -C "assisted-ephemeral-${RUN_ID}"
+trap 'rm -f "$USER_DATA_FILE" "$RUN_INSTANCES_OUTPUT" "$DESCRIBE_IMAGES_OUTPUT"; rm -rf "$HOST_KEY_DIR"' EXIT
 
 # Both the top-level ssh_authorized_keys directive and the runcmd write are
 # intentionally redundant, not a leftover: which one actually lands the key
@@ -253,12 +259,22 @@ cat > "$USER_DATA_FILE" <<EOF
 disable_root: false
 ssh_authorized_keys:
   - ${ORCHESTRATOR_PUBKEY}
+# cloud-init's ssh module installs exactly this pair as the instance's host
+# keys (replacing the image's defaults), so the pair the orchestrator pinned
+# before first contact is the one sshd serves.
+ssh_keys:
+  ed25519_private: |
+$(sed 's/^/    /' "${HOST_KEY_DIR}/host_key")
+  ed25519_public: |
+$(sed 's/^/    /' "${HOST_KEY_DIR}/host_key.pub")
 runcmd:
   - |
     mkdir -p /root/.ssh
     echo "${ORCHESTRATOR_PUBKEY}" >> /root/.ssh/authorized_keys
     chmod 700 /root/.ssh
     chmod 600 /root/.ssh/authorized_keys
+    restorecon -R /etc/ssh 2>/dev/null || true
+    systemctl restart sshd || systemctl restart ssh || systemctl try-restart ssh.socket
 EOF
 
 # Splits a subnet list (comma- and/or space-separated) into a
@@ -511,11 +527,16 @@ fi
 echo -e "${GREEN}Public IP: ${PUBLIC_IP}${RESET}"
 emit_output public-ip "$PUBLIC_IP"
 
+# Pin the ephemeral host key created above before any network contact:
+# the line is written from local key material, not from the wire.
+printf '%s ssh-ed25519 %s assisted-ephemeral-%s\n' "$PUBLIC_IP" "$(awk '{print $2}' "${HOST_KEY_DIR}/host_key.pub")" "$RUN_ID" > "$KNOWN_HOSTS_FILE"
+chmod 600 "$KNOWN_HOSTS_FILE"
+
 echo -e "${GREEN}Waiting for SSH to accept connections (timeout ${SSH_TIMEOUT_SECONDS}s)...${RESET}"
 ELAPSED=0
 POLL_INTERVAL=10
 until ssh -i "$SSH_KEY_PATH" \
-        -o StrictHostKeyChecking=accept-new \
+        -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
         -o BatchMode=yes \
         -o ConnectTimeout=5 \
@@ -540,7 +561,7 @@ echo -e "${GREEN}SSH ready.${RESET}"
 # another wasted partial CaaS/Netris run.
 echo -e "${GREEN}Verifying root filesystem grew to the requested volume size...${RESET}"
 ROOT_FS_SIZE_GB=$(ssh -i "$SSH_KEY_PATH" \
-        -o StrictHostKeyChecking=accept-new \
+        -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
         -o BatchMode=yes \
         -o ConnectTimeout=5 \

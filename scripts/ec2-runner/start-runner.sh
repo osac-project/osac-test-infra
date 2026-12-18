@@ -69,7 +69,7 @@ ENV_FILE="/etc/systemd/system/${SERVICE_NAME}.env"
 
 ssh_exec() {
     ssh -i "$SSH_KEY_PATH" \
-        -o StrictHostKeyChecking=accept-new \
+        -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
         -o BatchMode=yes \
         -o ConnectTimeout=10 \
