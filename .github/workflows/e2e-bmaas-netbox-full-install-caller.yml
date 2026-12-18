@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       test-suite:
-        description: "Suite relative to tests/e2e (bmaas/sanity, bmaas/regression, bmaas/serial, or bmaas for all). Default: bmaas/sanity."
+        description: "Suite relative to tests/e2e (bmaas/sanity, bmaas/regression, or bmaas for all). Default: bmaas/sanity."
         required: false
         default: "bmaas/sanity"
       test-filter:

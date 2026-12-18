@@ -12,10 +12,9 @@
 #   GITHUB_REPOSITORY — owner/repo for API lookup
 #
 # Prints the suite path to stdout (e.g. vmaas/regression). Priority:
-#   1) e2e-serial label → PLATFORM/serial
-#   2) e2e-regression label → PLATFORM/regression
-#   3) non-empty EXPLICIT_SUITE (workflow_dispatch input / its default)
-#   4) DEFAULT_SUITE
+#   1) e2e-regression label → PLATFORM/regression
+#   2) non-empty EXPLICIT_SUITE (workflow_dispatch input / its default)
+#   3) DEFAULT_SUITE
 set -euo pipefail
 
 PLATFORM=${1:?platform required}
@@ -46,10 +45,6 @@ elif [[ -n "${PR_NUMBER}" && -n "${GITHUB_REPOSITORY}" ]]; then
   fi
 fi
 
-if printf '%s\n' "${labels}" | grep -Fxq e2e-serial; then
-  printf '%s/serial\n' "${PLATFORM}"
-  exit 0
-fi
 if printf '%s\n' "${labels}" | grep -Fxq e2e-regression; then
   printf '%s/regression\n' "${PLATFORM}"
   exit 0

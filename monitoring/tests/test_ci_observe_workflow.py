@@ -984,8 +984,8 @@ class TestRecordedSelection:
             ("caas/sanity", "sanity"),
             ("caas/regression", "regression"),
             ("bmaas", ""),
-            ("bmaas/sanity", "sanity"),
-            ("bmaas/serial", "sanity"),
+            ("bmaas/sanity", "not TestBmaasNetworking"),
+            ("bmaas/regression", "regression"),
         ],
     )
     def test_the_recorded_selection_matches_the_test_command(self, workflow: dict, suite: str, marker: str) -> None:

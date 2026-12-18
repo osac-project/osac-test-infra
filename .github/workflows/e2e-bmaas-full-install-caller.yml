@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       pr-number:
-        description: "PR number (set by slash /test; used to read e2e-regression/e2e-serial labels)"
+        description: "PR number (set by slash /test; used to read the e2e-regression label)"
         required: false
         type: string
         default: ""
       test-suite:
-        description: "Suite relative to tests/e2e (bmaas/sanity, bmaas/regression, bmaas/serial, or bmaas for all). Default: bmaas/sanity. PR e2e-regression/e2e-serial labels override."
+        description: "Suite relative to tests/e2e (bmaas/sanity, bmaas/regression, or bmaas for all). Default: bmaas/sanity. PR e2e-regression label overrides."
         required: false
         default: "bmaas/sanity"
       test-filter:
@@ -106,10 +106,9 @@ jobs:
       test-suite: >-
         ${{
           needs.resolve-suite.outputs.test-suite ||
-          github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e-serial') && 'bmaas/serial' ||
           github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e-regression') && 'bmaas/regression' ||
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'bmaas/sanity' ||
-          github.event_name == 'schedule' && 'bmaas/serial' ||
+          github.event_name == 'schedule' && 'bmaas/regression' ||
           'bmaas/sanity'
         }}
       test-filter: ${{ inputs.test-filter || '' }}

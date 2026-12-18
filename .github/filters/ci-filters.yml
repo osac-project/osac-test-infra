@@ -11,6 +11,7 @@ e2e-code:
   - '!**/*.md'
   - '!docs/**'
   - '!infra/netris/**'
+  - '!quarantine/**'
 
 # The Netris backend: a change to it runs the VMaaS and BMaaS Netris suites (.github/e2e-policy.yml).
 netris-infra:
