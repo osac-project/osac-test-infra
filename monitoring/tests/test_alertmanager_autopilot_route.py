@@ -32,7 +32,7 @@ def route_of(alertname: str, severity: str) -> str:
 
 def test_every_autopilot_alert_goes_to_the_receiver_that_notifies_nobody() -> None:
     autopilot = [name for name in alert_names() if name.startswith("Autopilot")]
-    assert len(autopilot) == 6
+    assert len(autopilot) == 7 and "AutopilotQuarantineListBroken" in autopilot
     receivers = {r["name"]: r for r in ALERTMANAGER["receivers"]}
     for name in autopilot:
         for severity in ("critical", "warning"):

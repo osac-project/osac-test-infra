@@ -206,6 +206,8 @@ def test_the_quarantine_row_says_whether_the_list_is_fine_and_how_old_its_entrie
     limits = [s["value"] for p in ages["properties"] if p["id"] == "thresholds" for s in p["value"]["steps"]]
     assert limits == [None, 21, 30], "yellow from three weeks, red from a month"
     assert "autopilot_quarantine_tests" in by_title["Quarantined tests, by suite"]["targets"][0]["expr"]
+    count = by_title["Tests quarantined"]["targets"][0]["expr"]
+    assert "vector(0)" in count and "autopilot_quarantine_list_ok" in count, "zero only when the list was read: else no data"
 
 
 def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:

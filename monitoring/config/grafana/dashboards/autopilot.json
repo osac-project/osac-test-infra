@@ -3177,7 +3177,7 @@
       "id": 47,
       "type": "stat",
       "title": "Tests quarantined",
-      "description": "Tests on the list now: they still run, but a failure no longer fails the check. Each names a ticket and the team that fixes it.",
+      "description": "Tests on the list now: they still run, but a failure no longer fails the check. Each names a ticket and the team that fixes it. No data until the service exports the list (a healthy empty list shows 0).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3225,7 +3225,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(autopilot_quarantine_tests) or vector(0)",
+          "expr": "sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))",
           "legendFormat": "Tests quarantined",
           "refId": "A",
           "instant": true,
