@@ -227,6 +227,7 @@ The test-suite targets are:
 | `maas` | `test-maas` | Dedicated OSAC path, when it exists |
 | `vmaas` | `test-vmaas` | `tests/e2e/networking/vmaas/test_vmaas_networking.py`, then its billing files |
 | `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/` |
+| `bmaas-sanity` | `test-bmaas-sanity` | `tests/e2e/bmaas/sanity/` |
 | `full` | `test-full` | `tests/e2e/` minus `networking/vmaas` and `networking/bmaas`, serial |
 | `stretched` | `test-stretched` | `tests/e2e/networking/stretched/` |
 
@@ -236,9 +237,12 @@ The PR E2E commands use the same split:
 |---|---|---|---|---|
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
+| `/test bmaas-sanity-netris` | `bmaas` | `bmaas-sanity` | `bmaas-ci` | `E2E / BMaaS Sanity Netris Full Install` |
 | `/test netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / Netris VAST Full Install` |
 
 `netris-vast` is manual-only in the policy (checkbox or `/test netris-vast`) and also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC); no pull request runs it automatically.
+
+`bmaas-sanity-netris` is manual-only in the policy (checkbox or `/test bmaas-sanity-netris`) and never blocks a pull request; it also runs nightly at 03:12 UTC from `e2e-bmaas-sanity-netris-full-install-caller.yml`.
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
@@ -258,7 +262,9 @@ The variables select different parts of the run:
   (`vmaas` → `vmaas-ci`, `bmaas` → `bmaas-ci`, `full` → `full-ci`).
 - `TEST_SUITE=...` selects the test target independently. It defaults to
   `DEPLOY_SUITE`; use `TEST_SUITE=stretched` with `DEPLOY_SUITE=full` to run only the
-  shared-subnet VMaaS↔BMaaS test against a full-ci deployment.
+  shared-subnet VMaaS↔BMaaS test against a full-ci deployment, or
+  `TEST_SUITE=bmaas-sanity` with `DEPLOY_SUITE=bmaas` to run only the BMaaS
+  sanity suite.
 - `EXTRA_VARS=...` passes Ansible variables, such as the image overrides and
   `osac_branch` below. Common overrides are shown below; the [target reference](targets.md)
   lists all supported variables and which targets consume them.
@@ -447,7 +453,7 @@ The focused BMaaS Netris networking invocation is:
 
 `make e2e INFRA=netris DEPLOY_SUITE=bmaas EXTRA_VARS="$IMG"`
 
-`DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory. The standard BMaaS suite does not select that directory. It is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
+`DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory. The standard BMaaS suite does not select that directory; it runs as its own `bmaas-sanity` test suite (`/test bmaas-sanity-netris`) against the same deployment. The networking directory is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
 
 The stretched VMaaS↔BMaaS Netris invocation is:
 

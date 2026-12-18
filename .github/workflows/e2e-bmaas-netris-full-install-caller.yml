@@ -46,6 +46,14 @@ on:
         description: "PR author login used by fork authorization"
         required: false
         default: ""
+      test-suite:
+        description: "OSAC test selection -- empty runs the deploy suite's default test target"
+        required: false
+        default: ""
+      test-timeout-minutes:
+        description: "Timeout of the Run Netris E2E tests step, in minutes"
+        required: false
+        default: "60"
       instance-type:
         description: "EC2 instance type -- curated allow-list, not free text, so a dispatch can't accidentally launch an unexpectedly expensive type."
         required: false
@@ -89,6 +97,8 @@ jobs:
     uses: ./.github/workflows/e2e-bmaas-netris-full-install.yml
     with:
       deploy-suite: bmaas
+      test-suite: ${{ inputs.test-suite }}
+      test-timeout-minutes: ${{ inputs.test-timeout-minutes != '' && fromJSON(inputs.test-timeout-minutes) || 60 }}
       # Periodic failures page the on-call; a run asked for by hand does not.
       notify-on-failure: ${{ github.event_name == 'schedule' }}
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}

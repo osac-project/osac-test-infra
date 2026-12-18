@@ -12,6 +12,16 @@ on:
         required: false
         type: string
         default: "bmaas"
+      test-suite:
+        description: "OSAC test selection -- empty runs the deploy suite's default test target"
+        required: false
+        type: string
+        default: ""
+      test-timeout-minutes:
+        description: "Timeout of the Run Netris E2E tests step, in minutes"
+        required: false
+        type: number
+        default: 60
       # Deprecated and ignored: osac main passes these until osac#2051 merges.
       # Delete both right after it does.
       suite:
@@ -523,13 +533,14 @@ jobs:
 
       - name: Run Netris E2E tests
         id: test
-        timeout-minutes: 60
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
         shell: bash
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          TEST_SUITE: ${{ inputs.test-suite || inputs.deploy-suite }}
         run: |
           # Keep the slow, flaky cross-tenant class out of this workflow.
-          make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST='not TestCrossTenantBmaasNetworking'
+          make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE="${TEST_SUITE}" TEST='not TestCrossTenantBmaasNetworking'
 
       - name: Gather infra diagnostics
         if: always()
