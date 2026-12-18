@@ -34,6 +34,16 @@ tests:
     owner: wg-vmaas
     since: 2026-12-17
     reason: Duplicate-name check races VirtualNetwork teardown (osac#3255).
+  - suite: e2e
+    test: "tests/e2e/networking/bmaas/test_bmaas_networking.py::TestBmaasNetworking::test_04_create_nat_gateway"
+    ticket: OSAC-9374
+    owner: wg-connectivity
+    since: 2026-12-18
+  - suite: e2e
+    test: "tests/e2e/networking/vmaas/test_vmaas_networking.py::TestVmaasNetworking::test_09_nat_gateway_egress"
+    ticket: OSAC-9374
+    owner: wg-connectivity
+    since: 2026-12-18
   - suite: it-fulfillment-service
     test: "Billing delivery regressions rejects Create after provider-only deactivation without rediscovery and recovers after reactivation"
     ticket: OSAC-8705
