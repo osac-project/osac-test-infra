@@ -11,6 +11,8 @@ import json
 import re
 from pathlib import Path
 
+import yaml
+
 DASHBOARDS_DIR = Path(__file__).resolve().parents[1] / "config" / "grafana" / "dashboards"
 DASHBOARD = json.loads((DASHBOARDS_DIR / "autopilot.json").read_text())
 RESOURCES = json.loads((DASHBOARDS_DIR / "autopilot-resources.json").read_text())
@@ -207,7 +209,14 @@ def test_the_quarantine_row_says_whether_the_list_is_fine_and_how_old_its_entrie
     assert limits == [None, 21, 30], "yellow from three weeks, red from a month"
     assert "autopilot_quarantine_tests" in by_title["Quarantined tests, by suite"]["targets"][0]["expr"]
     count = by_title["Tests quarantined"]["targets"][0]["expr"]
-    assert "vector(0)" in count and "autopilot_quarantine_list_ok" in count, "zero only when the list was read: else no data"
+    # The cases of this expression (a healthy empty list is 0; an invalid list and missing metrics are no data) are
+    # evaluated by promtool in alert-rules.test.yml, on exactly this text: the two must not drift apart.
+    tested = {
+        t["expr"]
+        for group in yaml.safe_load((Path(__file__).parent / "alert-rules.test.yml").read_text())["tests"]
+        for t in group.get("promql_expr_test", [])
+    }
+    assert count in tested, "the panel's expression is the one the promtool test evaluates"
 
 
 def test_the_forced_merges_table_links_each_pull_request_and_says_when_who_and_what_was_missing() -> None:

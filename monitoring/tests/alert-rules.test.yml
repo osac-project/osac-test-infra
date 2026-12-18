@@ -88,6 +88,49 @@ tests:
             exp_annotations:
               summary: "The list of quarantined tests is broken"
               description: "The Autopilot service has not been able to read quarantine/quarantine.yml of osac-test-infra, or it does not pass the checks of the osac gate, for 15 minutes. Nothing is quarantined meanwhile. The service log has quarantine-error with the reason."
+  # The "Tests quarantined" panel of the Autopilot dashboard: a zero only for a list that was read and is valid.
+  - interval: 1m
+    input_series:
+      # healthy and empty: the list is fine and no test series exist
+      - series: 'autopilot_quarantine_list_ok{job="autopilot", instance="healthy-empty"}'
+        values: '1x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))'
+        eval_time: 3m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+  - interval: 1m
+    input_series:
+      # something on the list: the count, whatever the status
+      - series: 'autopilot_quarantine_list_ok{job="autopilot", instance="a"}'
+        values: '1x5'
+      - series: 'autopilot_quarantine_tests{job="autopilot", instance="a", suite="e2e", owner="wg"}'
+        values: '2x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))'
+        eval_time: 3m
+        exp_samples:
+          - labels: '{}'
+            value: 2
+  - interval: 1m
+    input_series:
+      # the list is invalid (and nothing was ever read): no data, not a zero
+      - series: 'autopilot_quarantine_list_ok{job="autopilot", instance="invalid"}'
+        values: '0x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))'
+        eval_time: 3m
+        exp_samples: []
+  - interval: 1m
+    input_series:
+      # the service does not export the metrics yet (an old image): no data, not a zero
+      - series: 'autopilot_healthy{job="autopilot", instance="old"}'
+        values: '1x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))'
+        eval_time: 3m
+        exp_samples: []
   # The Autopilot service: healthy, then not answering, then stuck, with its counters.
   - interval: 1m
     input_series:
