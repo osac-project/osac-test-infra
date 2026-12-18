@@ -152,6 +152,96 @@ create_runner_user() {
         echo "    User ${RUNNER_USER} created."
     fi
 
+    # Install a tmpfiles rule so the shared AgentlessNet host lock is recreated
+    # after reboot, and apply it now for new and already-provisioned hosts.
+    HOST_BRIDGE_LOCK_FILE=/run/lock/osac-agentless-net-host-bridge.lock
+    HOST_BRIDGE_TMPFILES_RULE=/etc/tmpfiles.d/osac-agentless-net-host-bridge.conf
+    HOST_BRIDGE_TMPFILES_STAGING="$(mktemp /etc/tmpfiles.d/.osac-agentless-net-host-bridge.XXXXXX)"
+    if [[ -L /run/lock || ! -d /run/lock ]]; then
+        echo "ERROR: /run/lock is not a stable lock directory." >&2
+        exit 1
+    fi
+    if [[ -L "${HOST_BRIDGE_TMPFILES_RULE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_TMPFILES_RULE} is a symlink." >&2
+        exit 1
+    fi
+    cat >"${HOST_BRIDGE_TMPFILES_STAGING}" <<'EOF'
+# Keep one lock inode for every account that manages the AgentlessNet host fabric.
+f /run/lock/osac-agentless-net-host-bridge.lock 0666 root root -
+EOF
+    install -o root -g root -m 0644 "${HOST_BRIDGE_TMPFILES_STAGING}" "${HOST_BRIDGE_TMPFILES_RULE}"
+    rm -f "${HOST_BRIDGE_TMPFILES_STAGING}"
+    systemd-tmpfiles --create "${HOST_BRIDGE_TMPFILES_RULE}"
+    if [[ -L "${HOST_BRIDGE_LOCK_FILE}" || ! -f "${HOST_BRIDGE_LOCK_FILE}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is not a regular lock file." >&2
+        exit 1
+    fi
+    chown root:root "${HOST_BRIDGE_LOCK_FILE}"
+    chmod 666 "${HOST_BRIDGE_LOCK_FILE}"
+
+    # Existing bridge checkpoints stay private, while mode 711 lets the
+    # scoped runner test the two known state paths before a no-op teardown.
+    HOST_BRIDGE_STATE_DIR=/var/lib/osac-host-bridges
+    if [[ -L "${HOST_BRIDGE_STATE_DIR}" ]]; then
+        echo "ERROR: ${HOST_BRIDGE_STATE_DIR} is a symlink." >&2
+        exit 1
+    fi
+    if [[ -e "${HOST_BRIDGE_STATE_DIR}" ]]; then
+        if [[ ! -d "${HOST_BRIDGE_STATE_DIR}" ]]; then
+            echo "ERROR: ${HOST_BRIDGE_STATE_DIR} is not a directory." >&2
+            exit 1
+        fi
+        state_dir_owner="$(stat -c '%u' "${HOST_BRIDGE_STATE_DIR}")"
+        state_dir_mode="$(stat -c '%a' "${HOST_BRIDGE_STATE_DIR}")"
+        if [[ "${state_dir_owner}" != "0" || ( "${state_dir_mode}" != "700" && "${state_dir_mode}" != "711" ) ]]; then
+            echo "ERROR: ${HOST_BRIDGE_STATE_DIR} must be root-owned and mode 700 or 711." >&2
+            exit 1
+        fi
+        if [[ "${state_dir_mode}" == "700" ]]; then
+            chmod 711 "${HOST_BRIDGE_STATE_DIR}"
+        fi
+    fi
+
+    # Install a root-owned restore copy so scoped runners can restore saved
+    # host state through one fixed command instead of broad sudo permissions.
+    HOST_BRIDGE_SOURCE_DIR="${OSAC_HOST_BRIDGE_SOURCE_DIR:-${SCRIPT_DIR}/../infra/agentless-net/scripts}"
+    HOST_BRIDGE_HELPER_DIR=/usr/local/libexec/osac-host-bridge
+    HOST_BRIDGE_RESTORE_COMMAND=/usr/local/sbin/osac-host-bridge-restore
+    if [[ -L "${HOST_BRIDGE_HELPER_DIR}" || -L "${HOST_BRIDGE_RESTORE_COMMAND}" ]]; then
+        echo "ERROR: an AgentlessNet privileged helper path is a symlink." >&2
+        exit 1
+    fi
+    if ! install -d -o root -g root -m 0755 "${HOST_BRIDGE_HELPER_DIR}"; then
+        echo "ERROR: could not prepare ${HOST_BRIDGE_HELPER_DIR}." >&2
+        exit 1
+    fi
+    for helper in prepare-host-bridges.sh host-bridge-lock.sh; do
+        helper_source="${HOST_BRIDGE_SOURCE_DIR}/${helper}"
+        helper_target="${HOST_BRIDGE_HELPER_DIR}/${helper}"
+        if [[ ! -f "$helper_source" || -L "$helper_source" || -L "$helper_target" ]]; then
+            echo "ERROR: required AgentlessNet helper ${HOST_BRIDGE_SOURCE_DIR}/${helper} is missing or unsafe." >&2
+            exit 1
+        fi
+        if ! install -o root -g root -m 0755 "$helper_source" "$helper_target"; then
+            echo "ERROR: could not install the root-owned AgentlessNet helper ${helper}." >&2
+            exit 1
+        fi
+    done
+    HOST_BRIDGE_RESTORE_STAGING="$(mktemp /usr/local/sbin/.osac-host-bridge-restore.XXXXXX)"
+    cat >"${HOST_BRIDGE_RESTORE_STAGING}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# The sudoers entry can only invoke restore from the root-owned helper copy.
+exec /usr/local/libexec/osac-host-bridge/prepare-host-bridges.sh restore
+EOF
+    if ! install -o root -g root -m 0755 \
+        "${HOST_BRIDGE_RESTORE_STAGING}" "${HOST_BRIDGE_RESTORE_COMMAND}"; then
+        rm -f "${HOST_BRIDGE_RESTORE_STAGING}"
+        echo "ERROR: could not install the scoped host-bridge restore command." >&2
+        exit 1
+    fi
+    rm -f "${HOST_BRIDGE_RESTORE_STAGING}"
+
     # Add to libvirt group for VM management (group is created by libvirt package)
     if ! getent group libvirt &>/dev/null; then
         groupadd libvirt
@@ -245,6 +335,8 @@ Cmnd_Alias CLUSTER_TOOL_INSTALL = /usr/local/sbin/osac-install-cluster-tool v[0-
 
 Cmnd_Alias BRIDGE_DOWN   = /usr/sbin/ip link set br-* down
 Cmnd_Alias BRIDGE_DELETE = /usr/sbin/ip link delete br-*
+# One fixed root-owned entry point restores AgentlessNet host bridge state.
+Cmnd_Alias HOST_BRIDGE_RESTORE = /usr/local/sbin/osac-host-bridge-restore ""
 
 Cmnd_Alias AUTH_JSON_MKDIR = /usr/bin/mkdir -p /root/.config/containers
 Cmnd_Alias AUTH_JSON_COPY  = /usr/bin/cp ${RUNNER_HOME}/.config/containers/auth.json /root/.config/containers/auth.json
@@ -263,6 +355,7 @@ ${KUBECONFIG_CHOWN_ALIAS}
 
 ${RUNNER_USER} ALL=(root) NOPASSWD: CLUSTER_TOOL_FLAVORS, CLUSTER_TOOL_FLAVORS_DELETE, \\
     CLUSTER_TOOL_PULL, CLUSTER_TOOL_DESTROY, CLUSTER_TOOL_BOOT, CLUSTER_TOOL_COMPACT_BOOT, COMPACT_BOOT_DIAGNOSTICS, CLUSTER_TOOL_CLEANUP_HAPROXY, CLUSTER_TOOL_INSTALL, \\
+    HOST_BRIDGE_RESTORE, \\
     BRIDGE_DOWN, BRIDGE_DELETE, \\
     AUTH_JSON_MKDIR, AUTH_JSON_COPY, AUTH_JSON_CHMOD, AUTH_JSON_RM, \\
     HOSTS_ENTRY_ADD, HOSTS_ENTRY_REMOVE, COMPACT_DNS_ADD, COMPACT_DNS_REMOVE, \\
