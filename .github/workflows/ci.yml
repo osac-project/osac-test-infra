@@ -76,6 +76,8 @@ jobs:
           bash .github/scripts/install-hook-gather-test.sh
           bash .github/scripts/ec2-provision-launch-test.sh
           bash .github/scripts/push-golden-test.sh
+          # Guard against CaaS moving a switch port away from an active BMaaS fabric.
+          bash infra/agentless-net/scripts/setup-caas-test.sh
 
   CI:
     name: CI
