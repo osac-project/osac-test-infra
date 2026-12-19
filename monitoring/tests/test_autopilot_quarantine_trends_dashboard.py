@@ -70,7 +70,8 @@ def test_the_pass_rate_columns_turn_red_below_ninety_and_green_from_ninety_nine(
         assert [s["value"] for s in steps] == [None, 90, 99] and steps[0]["color"] == "red" and steps[-1]["color"] == "green"
     columns = {c["text"] for c in table["targets"][0]["columns"]}
     assert {"Pass 3 d", "Runs 3 d", "Pass 7 d", "Pass 14 d", "Pass 30 d", "Runs not counted", "Last failure", "Verdict", "Why"} <= columns
-    assert {"Runs 7 d", "Failures 7 d"} <= columns and not {"Runs 14 d", "Failures 14 d"} & columns, "the quiet window"
+    # the counts of the windows the quiet days variable offers (7, 14 and 30), as columns that can be sorted and filtered
+    assert {"Runs 7 d", "Failures 7 d", "Runs 14 d", "Failures 14 d"} <= columns
 
 
 def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:

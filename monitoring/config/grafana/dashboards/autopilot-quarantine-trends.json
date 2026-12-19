@@ -942,6 +942,16 @@
               "type": "number"
             },
             {
+              "selector": "runs_14d",
+              "text": "Runs 14 d",
+              "type": "number"
+            },
+            {
+              "selector": "failures_14d",
+              "text": "Failures 14 d",
+              "type": "number"
+            },
+            {
               "selector": "last_failure",
               "text": "Last failure",
               "type": "string"
