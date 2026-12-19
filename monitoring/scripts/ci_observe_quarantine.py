@@ -46,7 +46,7 @@ MAX_LIST_BYTES = 256 * 1024
 RESULT_TTL_SECONDS = 60.0
 
 DEFAULT_MIN_RUNS = 20
-DEFAULT_QUIET_DAYS = 14
+DEFAULT_QUIET_DAYS = 7
 MAX_DAYS = 30
 WINDOWS = (3, 7, 14, 30)
 # Runs on or for the main branch: the scheduled runs, pushes and the merge queue. A pull request run says less.

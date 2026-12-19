@@ -51,17 +51,17 @@
         "includeAll": false,
         "current": {
           "selected": true,
-          "text": "14",
-          "value": "14"
+          "text": "7",
+          "value": "7"
         },
         "options": [
           {
-            "selected": false,
+            "selected": true,
             "text": "7",
             "value": "7"
           },
           {
-            "selected": true,
+            "selected": false,
             "text": "14",
             "value": "14"
           },
@@ -811,6 +811,24 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Ticket"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open ${__value.raw} in Jira",
+                    "url": "https://redhat.atlassian.net/browse/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Last failure"
             },
             "properties": [
@@ -914,13 +932,13 @@
               "type": "number"
             },
             {
-              "selector": "runs_14d",
-              "text": "Runs 14 d",
+              "selector": "runs_7d",
+              "text": "Runs 7 d",
               "type": "number"
             },
             {
-              "selector": "failures_14d",
-              "text": "Failures 14 d",
+              "selector": "failures_7d",
+              "text": "Failures 7 d",
               "type": "number"
             },
             {

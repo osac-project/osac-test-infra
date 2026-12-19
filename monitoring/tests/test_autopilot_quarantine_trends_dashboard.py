@@ -70,6 +70,7 @@ def test_the_pass_rate_columns_turn_red_below_ninety_and_green_from_ninety_nine(
         assert [s["value"] for s in steps] == [None, 90, 99] and steps[0]["color"] == "red" and steps[-1]["color"] == "green"
     columns = {c["text"] for c in table["targets"][0]["columns"]}
     assert {"Pass 3 d", "Runs 3 d", "Pass 7 d", "Pass 14 d", "Pass 30 d", "Runs not counted", "Last failure", "Verdict", "Why"} <= columns
+    assert {"Runs 7 d", "Failures 7 d"} <= columns and not {"Runs 14 d", "Failures 14 d"} & columns, "the quiet window"
 
 
 def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:
@@ -94,3 +95,11 @@ def test_what_the_service_says_about_the_data_is_on_the_page() -> None:
     (target,) = notes["targets"]
     assert target["root_selector"] == "note_rows" and [c["selector"] for c in target["columns"]] == ["note"]
     assert notes["type"] == "table" and "last good one" in notes["description"]
+
+
+def test_a_ticket_opens_in_jira() -> None:
+    table = panels()["Quarantined tests: can they leave the list?"]
+    overrides = {o["matcher"]["options"]: {p["id"]: p["value"] for p in o["properties"]} for o in table["fieldConfig"]["overrides"]}
+    (link,) = overrides["Ticket"]["links"]
+    assert link["url"] == "https://redhat.atlassian.net/browse/${__value.raw}" and link["targetBlank"]
+    assert "Ticket" in {c["text"] for c in table["targets"][0]["columns"]}, "the column the override names"

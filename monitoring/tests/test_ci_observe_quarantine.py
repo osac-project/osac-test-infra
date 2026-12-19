@@ -130,9 +130,10 @@ def test_only_a_github_address_is_fetched(quarantine) -> None:
 
 def test_a_test_that_never_failed_in_enough_runs_can_leave_the_list(quarantine, store) -> None:
     for index in range(25):
-        store.add(key=VMAAS_KEY, days_ago=0.3 + index * 0.4)
+        store.add(key=VMAAS_KEY, days_ago=0.1 + index * 0.25)  # all inside the last week: the default window
     row = entry_of(document(quarantine, store), "e2e")
-    assert (row["verdict"], row["runs_14d"], row["failures_14d"], row["pass_rate_14d"]) == ("ready", 25, 0, 100.0)
+    assert quarantine.DEFAULT_QUIET_DAYS == 7 and row["verdict_text"].endswith("over 7 days: it can leave the list")
+    assert (row["verdict"], row["runs_7d"], row["failures_7d"], row["pass_rate_7d"]) == ("ready", 25, 0, 100.0)
     assert "can leave the list" in row["verdict_text"] and row["runs_not_counted"] == 0
     assert row["name"] == "test_name_uniqueness::TestNames::test_duplicate" and row["age_days"] == 18
 
@@ -146,12 +147,13 @@ def test_one_failure_in_the_quiet_window_keeps_it_on_the_list(quarantine, store)
 
 
 def test_an_old_failure_outside_the_quiet_window_does_not_block_it(quarantine, store) -> None:
-    store.add(key=VMAAS_KEY, days_ago=20, passed=False)
+    store.add(key=VMAAS_KEY, days_ago=12, passed=False)  # inside the 14 days, outside the quiet week
     for index in range(22):
-        store.add(key=VMAAS_KEY, days_ago=0.2 + index * 0.5)
+        store.add(key=VMAAS_KEY, days_ago=0.1 + index * 0.3)
     row = entry_of(document(quarantine, store), "e2e")
-    assert row["verdict"] == "ready" and row["failures_30d"] == 1 and row["failures_14d"] == 0
-    assert row["pass_rate_30d"] < 100 and row["runs_since_failure"] == 22
+    assert row["verdict"] == "ready" and row["failures_30d"] == 1 and row["failures_7d"] == 0
+    assert row["failures_14d"] == 1 and row["pass_rate_30d"] < 100 and row["runs_since_failure"] == 22
+    assert entry_of(document(quarantine, store, quiet_days=14), "e2e")["verdict"] == "failing", "a longer quiet window sees it"
 
 
 def test_too_few_runs_is_not_enough_to_say_anything(quarantine, store) -> None:
