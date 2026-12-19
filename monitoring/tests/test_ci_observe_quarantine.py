@@ -46,12 +46,15 @@ def iso(days_ago: float) -> str:
 class Store:
     """A trends.db with the runs a test of these tests needs."""
 
+    now = NOW  # the clock the runs are dated by; a test that reads the real clock sets it
+
     def __init__(self, trends, path):
         self.path = str(path)
         self.conn = trends.open_trends_db(self.path)
         self.run = 1000
 
     def add(self, *, key="", test_id="", suite_key="vmaas", days_ago=1.0, passed=True, trigger="pr", version=5, run=None):
+        stamp = (self.now - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
         if run is None:
             self.run += 1
         run = run or self.run
@@ -59,13 +62,13 @@ class Store:
         self.conn.execute(
             "INSERT INTO test_runs (day, repo, workflow, suite, test_id, source_sha, run_id, created_at, duration_s,"
             " passed, suite_key, test_key, trigger, pr, message) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (iso(days_ago)[:10], "osac", "E2E", "s", test_id or key, "a" * 40, run, iso(days_ago), 1.0,
+            (stamp[:10], "osac", "E2E", "s", test_id or key, "a" * 40, run, stamp, 1.0,
              1 if passed else 0, suite_key, key, trigger, "", ""),
         )
         self.conn.execute(
             "INSERT OR REPLACE INTO run_fetches (run_id, day, state, reason, version, checked_at, finished_at)"
             " VALUES (?,?,?,?,?,?,?)",
-            (run, iso(days_ago)[:10], "parsed", "", version, iso(days_ago), iso(days_ago)),
+            (run, stamp[:10], "parsed", "", version, stamp, stamp),
         )
         self.conn.commit()
 
@@ -263,6 +266,7 @@ def test_the_parameters_are_bounded(quarantine, store) -> None:
 
 
 def test_the_exporter_serves_it_from_its_own_trends_file(quarantine, exporter, store, monkeypatch) -> None:
+    store.now = datetime.now(UTC)  # the exporter reads the real clock: the runs are dated by it, not by a fixed day
     for index in range(3):
         store.add(key=VMAAS_KEY, days_ago=1 + index)
     quarantine.reset_caches()
@@ -336,3 +340,44 @@ def test_a_suite_that_is_not_stored_is_not_tracked_even_when_the_store_cannot_be
     quarantine.reset_caches()
     doc = quarantine.quarantine_document(str(corrupt), {}, now=NOW, fetch=lambda _u: LIST)
     assert entry_of(doc, "go-unit:fulfillment-service")["verdict"] == "untracked"
+
+
+# --- a refused address is asked once a minute, not for every refresh -----------------------------------------------------
+
+
+class Fetches:
+    def __init__(self, *replies):
+        self.replies, self.calls = list(replies), 0
+
+    def __call__(self, _url):
+        self.calls += 1
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def test_after_a_failed_read_nothing_is_fetched_again_until_the_retry_time(quarantine) -> None:
+    cache = quarantine._ListCache()
+    fetch = Fetches(OSError("refused"))
+    assert cache.get(fetch, 1000.0) == (None, ["the quarantine list could not be read (OSError)"])
+    for later in (1001.0, 1030.0, 1059.0):
+        assert cache.get(fetch, later)[0] is None and fetch.calls == 1, "no second request inside the minute"
+    cache.get(fetch, 1000.0 + quarantine.LIST_RETRY_SECONDS)
+    assert fetch.calls == 2, "asked again when the time is up"
+
+
+def test_while_retrying_the_last_good_list_is_shown_with_the_failure_and_a_good_reply_ends_it(quarantine, monkeypatch) -> None:
+    monkeypatch.setattr(quarantine, "LIST_TTL_SECONDS", 10.0)
+    cache = quarantine._ListCache()
+    good = 'version: 1\ntests:\n  - {suite: e2e, test: "t.py::a", ticket: OSAC-1, owner: wg-core, since: 2026-12-01}\n'
+    fetch = Fetches(good, OSError("refused"), "version: 1\n")
+    entries, _ = cache.get(fetch, 1000.0)
+    assert len(entries) == 1
+    entries, notes = cache.get(fetch, 1020.0)  # the list is stale, the read fails
+    assert len(entries) == 1 and "showing the last list that was read" in notes[0] and fetch.calls == 2
+    entries, notes = cache.get(fetch, 1040.0)  # inside the retry minute: no request, same answer
+    assert len(entries) == 1 and "showing the last list" in notes[0] and fetch.calls == 2
+    entries, notes = cache.get(fetch, 1081.0)  # time is up: a valid empty list replaces it and ends the failure
+    assert entries == [] and notes == [] and fetch.calls == 3
+    assert cache.get(fetch, 1082.0) == ([], []) and fetch.calls == 3, "and it is kept for its minutes"

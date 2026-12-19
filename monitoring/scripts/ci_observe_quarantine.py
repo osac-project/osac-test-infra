@@ -40,6 +40,7 @@ LIST_URL = os.getenv(
     "https://raw.githubusercontent.com/osac-project/osac-test-infra/main/quarantine/quarantine.yml",
 )
 LIST_TTL_SECONDS = 300.0
+LIST_RETRY_SECONDS = 60.0  # after a failed read, nothing is fetched again for this long
 FETCH_TIMEOUT_SECONDS = 10.0
 MAX_LIST_BYTES = 256 * 1024
 RESULT_TTL_SECONDS = 60.0
@@ -76,36 +77,45 @@ class ListError(ValueError):
 
 class _ListCache:
     """The entries of the list as last fetched and checked, for a few minutes. A reply that cannot be read or does not
-    pass the checks never replaces them: the last good list stays, with a note."""
+    pass the checks never replaces them: the last good list stays, with a note. After a failed read nothing is fetched
+    again for a minute, so a refused address costs one request a minute and not one for every page refresh."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: list[dict] | None = None
         self._notes: list[str] = []
         self._at = 0.0
+        self._retry_at = 0.0
+        self._problem = ""
+
+    def _failed(self) -> tuple[list[dict] | None, list[str]]:
+        if self._entries is not None:
+            return self._entries, [f"{self._problem}; showing the last list that was read", *self._notes]
+        return None, [self._problem]
 
     def get(self, fetch, now: float) -> tuple[list[dict] | None, list[str]]:
         """(the entries, notes) or (None, notes saying why there is none)."""
         with self._lock:
             if self._entries is not None and now - self._at < LIST_TTL_SECONDS:
                 return self._entries, list(self._notes)
+            if now < self._retry_at:
+                return self._failed()
             try:
                 entries, notes = parse_entries(fetch(LIST_URL))
             except (OSError, ValueError) as exc:
-                problem = (
+                self._problem = (
                     f"the quarantine list is not usable: {exc}"
                     if isinstance(exc, ListError)
                     else f"the quarantine list could not be read ({type(exc).__name__})"
                 )
-                if self._entries is not None:
-                    return self._entries, [f"{problem}; showing the last list that was read", *self._notes]
-                return None, [problem]
-            self._entries, self._notes, self._at = entries, notes, now
+                self._retry_at = now + LIST_RETRY_SECONDS
+                return self._failed()
+            self._entries, self._notes, self._at, self._retry_at, self._problem = entries, notes, now, 0.0, ""
             return entries, list(notes)
 
     def clear(self) -> None:
         with self._lock:
-            self._entries, self._notes, self._at = None, [], 0.0
+            self._entries, self._notes, self._at, self._retry_at, self._problem = None, [], 0.0, 0.0, ""
 
 
 LIST_CACHE = _ListCache()
