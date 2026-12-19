@@ -47,6 +47,12 @@ tests:
     owner: wg-bmaas
     since: 2026-12-19
     reason: Metal3 CRD round-trip intermittently reads an unset Secure Boot status.
+  - suite: e2e
+    test: "tests/e2e/caas/regression/test_cluster_node_sets.py::test_cluster_create_with_two_node_sets"
+    ticket: OSAC-8568
+    owner: wg-caas
+    since: 2026-12-19
+    reason: The NodePool lookup uses the old ClusterOrder label key (osac#3198).
 #  - suite: it-fulfillment-service
 #    test: "Clusters create rejects a duplicate name"
 #    ticket: OSAC-1234
