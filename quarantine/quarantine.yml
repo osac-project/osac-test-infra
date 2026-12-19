@@ -73,6 +73,12 @@ tests:
     ticket: OSAC-9383
     owner: wg-metering
     since: 2026-12-19
+  - suite: it-fulfillment-service
+    test: "Service-account infrastructure failure boundaries keeps failed Create credentials off the wire and out of storage cleanup retry retains finalizer until Keycloak deletion"
+    ticket: OSAC-9386
+    owner: wg-core
+    since: 2026-12-19
+    reason: The spec intermittently times out starting its PostgreSQL test fixture.
 #  - suite: it-fulfillment-service
 #    test: "Clusters create rejects a duplicate name"
 #    ticket: OSAC-1234
