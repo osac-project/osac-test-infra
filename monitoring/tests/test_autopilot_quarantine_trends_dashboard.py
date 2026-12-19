@@ -65,11 +65,11 @@ def test_every_verdict_the_api_gives_has_a_word_and_a_colour(quarantine) -> None
 def test_the_pass_rate_columns_turn_red_below_ninety_and_green_from_ninety_nine() -> None:
     table = panels()["Quarantined tests: can they leave the list?"]
     overrides = {o["matcher"]["options"]: o for o in table["fieldConfig"]["overrides"]}
-    for name in ("Pass 7 d", "Pass 14 d", "Pass 30 d"):
+    for name in ("Pass 3 d", "Pass 7 d", "Pass 14 d", "Pass 30 d"):
         steps = next(p["value"] for p in overrides[name]["properties"] if p["id"] == "thresholds")["steps"]
         assert [s["value"] for s in steps] == [None, 90, 99] and steps[0]["color"] == "red" and steps[-1]["color"] == "green"
     columns = {c["text"] for c in table["targets"][0]["columns"]}
-    assert {"Pass 7 d", "Pass 14 d", "Pass 30 d", "Runs not counted", "Last failure", "Verdict", "Why"} <= columns
+    assert {"Pass 3 d", "Runs 3 d", "Pass 7 d", "Pass 14 d", "Pass 30 d", "Runs not counted", "Last failure", "Verdict", "Why"} <= columns
 
 
 def test_panel_ids_are_unique_and_no_panel_covers_another() -> None:

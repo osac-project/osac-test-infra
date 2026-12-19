@@ -48,7 +48,7 @@ RESULT_TTL_SECONDS = 60.0
 DEFAULT_MIN_RUNS = 20
 DEFAULT_QUIET_DAYS = 14
 MAX_DAYS = 30
-WINDOWS = (7, 14, 30)
+WINDOWS = (3, 7, 14, 30)
 # Runs on or for the main branch: the scheduled runs, pushes and the merge queue. A pull request run says less.
 MAIN_TRIGGERS = frozenset({"scheduled", "push", "merge_queue"})
 # The first reader version that stores the failure of a quarantined E2E test (ci_observe_trends.PARSED_CURRENT_FROM).
@@ -65,7 +65,7 @@ NODE_PREFIX = re.compile(r"^\[(\w+)\]\s*")
 VERDICTS = ("ready", "failing", "few_runs", "no_data", "untracked")
 FIELDS = (
     "test", "name", "suite", "ticket", "owner", "since", "age_days", "verdict", "verdict_text",
-    "runs_7d", "failures_7d", "pass_rate_7d", "runs_14d", "failures_14d", "pass_rate_14d",
+    "runs_3d", "failures_3d", "pass_rate_3d", "runs_7d", "failures_7d", "pass_rate_7d", "runs_14d", "failures_14d", "pass_rate_14d",
     "runs_30d", "failures_30d", "pass_rate_30d", "main_runs_30d", "main_failures_30d",
     "last_failure", "last_pass", "runs_since_failure", "runs_not_counted",
 )

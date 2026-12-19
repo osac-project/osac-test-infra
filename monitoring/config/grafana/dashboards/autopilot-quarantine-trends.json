@@ -495,7 +495,7 @@
       "id": 6,
       "type": "table",
       "title": "Quarantined tests: can they leave the list?",
-      "description": "One row for each entry of the quarantine list, from the runs ci-observe stores: the tests keep running while quarantined, so every run counts. Pass rate = runs that passed over runs, for the last 7, 14 and 30 days. The verdict is the rule above (minimum runs and quiet days, set with the variables) and nothing else. E2E tests: only runs read by the reader that stores quarantined failures count; the column 'Runs not counted' says how many were left out, and they fill in as old runs are read again.",
+      "description": "One row for each entry of the quarantine list, from the runs ci-observe stores: the tests keep running while quarantined, so every run counts. Pass rate = runs that passed over runs, for the last 3, 7, 14 and 30 days (the 3 days say how it is doing now: a few runs, so read them with the run count). The verdict is the rule above (minimum runs and quiet days, set with the variables) and nothing else. E2E tests: only runs read by the reader that stores quarantined failures count; the column 'Runs not counted' says how many were left out, and they fill in as old runs are read again.",
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
         "uid": "workflow-api"
@@ -621,6 +621,52 @@
               {
                 "id": "custom.width",
                 "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pass 3 d"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "red",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 90
+                    },
+                    {
+                      "color": "green",
+                      "value": 99
+                    }
+                  ]
+                }
               }
             ]
           },
@@ -841,6 +887,16 @@
               "selector": "verdict_text",
               "text": "Why",
               "type": "string"
+            },
+            {
+              "selector": "pass_rate_3d",
+              "text": "Pass 3 d",
+              "type": "number"
+            },
+            {
+              "selector": "runs_3d",
+              "text": "Runs 3 d",
+              "type": "number"
             },
             {
               "selector": "pass_rate_7d",

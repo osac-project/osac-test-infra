@@ -381,3 +381,23 @@ def test_while_retrying_the_last_good_list_is_shown_with_the_failure_and_a_good_
     entries, notes = cache.get(fetch, 1081.0)  # time is up: a valid empty list replaces it and ends the failure
     assert entries == [] and notes == [] and fetch.calls == 3
     assert cache.get(fetch, 1082.0) == ([], []) and fetch.calls == 3, "and it is kept for its minutes"
+
+
+def test_the_last_three_days_have_a_pass_rate_of_their_own(quarantine, store) -> None:
+    store.add(key=VMAAS_KEY, days_ago=0.5)
+    store.add(key=VMAAS_KEY, days_ago=1.5, passed=False)
+    store.add(key=VMAAS_KEY, days_ago=2.5)
+    store.add(key=VMAAS_KEY, days_ago=4.0, passed=False)  # older than three days: in the week, not in the three days
+    row = entry_of(document(quarantine, store), "e2e")
+    assert (row["runs_3d"], row["failures_3d"], row["pass_rate_3d"]) == (3, 1, 66.7)
+    assert (row["runs_7d"], row["failures_7d"], row["pass_rate_7d"]) == (4, 2, 50.0)
+    assert set(quarantine.FIELDS) <= set(row), "every field of the API is on every row"
+
+
+def test_a_test_that_did_not_run_in_the_last_three_days_has_no_rate_for_them(quarantine, store) -> None:
+    store.add(key=VMAAS_KEY, days_ago=5)
+    row = entry_of(document(quarantine, store), "e2e")
+    assert (row["runs_3d"], row["failures_3d"], row["pass_rate_3d"]) == (0, 0, None)
+    assert row["runs_7d"] == 1
+    untracked = entry_of(document(quarantine, store), "go-unit:fulfillment-service")
+    assert untracked["runs_3d"] is None and untracked["pass_rate_3d"] is None and set(quarantine.FIELDS) <= set(untracked)
