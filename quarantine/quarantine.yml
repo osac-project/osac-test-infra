@@ -41,6 +41,12 @@ tests:
     owner: wg-metering
     since: 2026-12-17
     reason: Intermittent billing integration failure after a gRPC server rollout (osac#3241).
+  - suite: it-bare-metal-fulfillment-operator
+    test: "BareMetalInstance Secure Boot round trips policy and optional decision values through the installed CRD"
+    ticket: OSAC-9376
+    owner: wg-bmaas
+    since: 2026-12-19
+    reason: Metal3 CRD round-trip intermittently reads an unset Secure Boot status.
 #  - suite: it-fulfillment-service
 #    test: "Clusters create rejects a duplicate name"
 #    ticket: OSAC-1234
