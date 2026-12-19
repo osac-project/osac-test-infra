@@ -37,8 +37,8 @@ def test_every_query_asks_the_quarantine_api_for_fields_it_serves(quarantine) ->
         for target in panel["targets"]:
             assert target["datasource"] == INFINITY and target["format"] == "table", title
             assert target["url"].startswith("http://127.0.0.1:9103/api/ci-observe/quarantine?"), title
-            assert target["root_selector"] in ("summary", "entries"), title
-            served = SUMMARY_FIELDS if target["root_selector"] == "summary" else set(quarantine.FIELDS)
+            assert target["root_selector"] in ("summary", "entries", "note_rows"), title
+            served = {"summary": SUMMARY_FIELDS, "entries": set(quarantine.FIELDS), "note_rows": {"note"}}[target["root_selector"]]
             for column in target["columns"]:
                 assert column["selector"] in served, f"{title}: {column['selector']} is not served"
 
@@ -87,3 +87,10 @@ def test_the_help_text_names_the_rule_and_where_the_other_view_is() -> None:
     text = panels()["How to read this page"]["options"]["content"]
     assert re.search(r"at least \*Minimum runs\* runs", text) and "Quiet days" in text and "go-unit" in text
     assert "Autopilot — Quarantined tests" in text
+
+
+def test_what_the_service_says_about_the_data_is_on_the_page() -> None:
+    notes = panels()["Notes about this data"]
+    (target,) = notes["targets"]
+    assert target["root_selector"] == "note_rows" and [c["selector"] for c in target["columns"]] == ["note"]
+    assert notes["type"] == "table" and "last good one" in notes["description"]

@@ -70,32 +70,42 @@ FIELDS = (
 )
 
 
+class ListError(ValueError):
+    """The text of the list cannot be used: not YAML, or not a list of tests."""
+
+
 class _ListCache:
-    """The text of the list as last fetched, for a few minutes, and kept when a later fetch fails."""
+    """The entries of the list as last fetched and checked, for a few minutes. A reply that cannot be read or does not
+    pass the checks never replaces them: the last good list stays, with a note."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._text: str | None = None
+        self._entries: list[dict] | None = None
+        self._notes: list[str] = []
         self._at = 0.0
 
-    def get(self, fetch, now: float) -> tuple[str | None, str]:
-        """(the text, "") or (the last good text or None, what went wrong)."""
+    def get(self, fetch, now: float) -> tuple[list[dict] | None, list[str]]:
+        """(the entries, notes) or (None, notes saying why there is none)."""
         with self._lock:
-            if self._text is not None and now - self._at < LIST_TTL_SECONDS:
-                return self._text, ""
+            if self._entries is not None and now - self._at < LIST_TTL_SECONDS:
+                return self._entries, list(self._notes)
             try:
-                text = fetch(LIST_URL)
+                entries, notes = parse_entries(fetch(LIST_URL))
             except (OSError, ValueError) as exc:
-                problem = f"the quarantine list could not be read ({type(exc).__name__})"
-                if self._text is not None:
-                    return self._text, f"{problem}; showing the last list that was read"
-                return None, problem
-            self._text, self._at = text, now
-            return text, ""
+                problem = (
+                    f"the quarantine list is not usable: {exc}"
+                    if isinstance(exc, ListError)
+                    else f"the quarantine list could not be read ({type(exc).__name__})"
+                )
+                if self._entries is not None:
+                    return self._entries, [f"{problem}; showing the last list that was read", *self._notes]
+                return None, [problem]
+            self._entries, self._notes, self._at = entries, notes, now
+            return entries, list(notes)
 
     def clear(self) -> None:
         with self._lock:
-            self._text, self._at = None, 0.0
+            self._entries, self._notes, self._at = None, [], 0.0
 
 
 LIST_CACHE = _ListCache()
@@ -117,19 +127,20 @@ def fetch_list(url: str) -> str:
 
 
 def parse_entries(text: str) -> tuple[list[dict], list[str]]:
-    """(the entries of the list, notes about what could not be read). An entry that is not a mapping with a suite and
-    a test is skipped with a note; the list itself is checked by the pull request test of the repository."""
+    """(the entries of the list, notes about entries that were skipped). An entry that is not a mapping with a suite
+    and a test is skipped with a note. Raises ``ListError`` when the list as a whole cannot be used; the list itself is
+    checked by the pull request test of the repository."""
     notes: list[str] = []
     try:
         import yaml
-    except ImportError:  # the exporter image has pyyaml (Containerfile.workflow-exporter)
-        return [], ["pyyaml is not installed here, so the quarantine list cannot be read"]
+    except ImportError as exc:  # the exporter image has pyyaml (Containerfile.workflow-exporter)
+        raise ListError("pyyaml is not installed here") from exc
     try:
         document = yaml.safe_load(text)
-    except yaml.YAMLError:
-        return [], ["the quarantine list is not valid YAML"]
+    except yaml.YAMLError as exc:
+        raise ListError("it is not valid YAML") from exc
     if not isinstance(document, dict) or not isinstance(document.get("tests") or [], list):
-        return [], ["the quarantine list has no `tests` list"]
+        raise ListError("it has no `tests` list")
     entries: list[dict] = []
     for index, item in enumerate(document.get("tests") or [], 1):
         if not isinstance(item, dict) or not item.get("suite") or not item.get("test"):
@@ -182,9 +193,18 @@ def name_candidates(case_name: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _rows_for(conn: sqlite3.Connection, entry: dict, since_iso: str) -> tuple[list[sqlite3.Row] | None, str]:
-    """The stored runs of one entry in the window, or (None, why it is not tracked). Each row: created_at, passed,
-    trigger, run_id, version."""
+def untracked_reason(entry: dict) -> str:
+    """Why ci-observe has no history for this entry's suite, or "" when it stores it. Decided by the suite alone, so
+    it holds whether or not the store can be read."""
+    suite = entry["suite"]
+    if suite == "e2e" or suite in phases.IT_JOB_SUITES:
+        return ""
+    return "go-unit suites are not stored by ci-observe: this test has no history here"
+
+
+def _rows_for(conn: sqlite3.Connection, entry: dict, since_iso: str) -> list[sqlite3.Row]:
+    """The stored runs of one tracked entry in the window. Each row: created_at, passed, trigger, run_id, test_id,
+    test_key, version."""
     suite = entry["suite"]
     base = (
         "SELECT t.created_at, t.passed, t.trigger, t.run_id, t.test_id, t.test_key,"
@@ -194,14 +214,11 @@ def _rows_for(conn: sqlite3.Connection, entry: dict, since_iso: str) -> tuple[li
     test = entry["test"]
     if suite == "e2e":
         if "*" not in test:
-            rows = conn.execute(base + " AND t.test_key = ?", (since_iso, phases.canonical_test_key(test))).fetchall()
-            return rows, ""
+            return conn.execute(base + " AND t.test_key = ?", (since_iso, phases.canonical_test_key(test))).fetchall()
         rows = conn.execute(base + " AND t.test_key LIKE 'tests.e2e.%'", (since_iso,)).fetchall()
         pattern = _pattern(test)
-        return [r for r in rows if pattern.fullmatch(node_id(r["test_key"] or ""))], ""
-    key = phases.IT_JOB_SUITES.get(suite)
-    if key is None:
-        return None, "go-unit suites are not stored by ci-observe: this test has no history here"
+        return [r for r in rows if pattern.fullmatch(node_id(r["test_key"] or ""))]
+    key = phases.IT_JOB_SUITES[suite]
     rows = conn.execute(
         base + " AND t.suite_key = ? AND t.test_id LIKE ? ESCAPE '\\'",
         (since_iso, key, _like(_literal_chunk(test))),
@@ -212,11 +229,31 @@ def _rows_for(conn: sqlite3.Connection, entry: dict, since_iso: str) -> tuple[li
         _, _, name = (row["test_id"] or "").partition("::")
         if any(pattern.fullmatch(candidate) for candidate in name_candidates(name)):
             kept.append(row)
-    return kept, ""
+    return kept
 
 
 def _rate(runs: int, failures: int) -> float | None:
     return round(100.0 * (runs - failures) / runs, 1) if runs else None
+
+
+def _by_run(rows: list[sqlite3.Row]) -> list[dict]:
+    """One result for each run, oldest first: a run is a failure when any of its rows for the test failed. A test run
+    by two suites of one run (a reference test) or sharded is several rows of one run, and counting each would make
+    one run two."""
+    runs: dict[int, dict] = {}
+    for row in rows:
+        kept = runs.get(row["run_id"])
+        if kept is None:
+            runs[row["run_id"]] = {
+                "run_id": row["run_id"],
+                "created_at": row["created_at"],
+                "passed": bool(row["passed"]),
+                "trigger": row["trigger"] or "",
+            }
+        else:
+            kept["passed"] = kept["passed"] and bool(row["passed"])
+            kept["created_at"] = max(kept["created_at"], row["created_at"])
+    return sorted(runs.values(), key=lambda r: r["created_at"])
 
 
 def _evaluate(entry: dict, rows: list[sqlite3.Row], now: dt.datetime, min_runs: int, quiet_days: int) -> dict:
@@ -225,7 +262,7 @@ def _evaluate(entry: dict, rows: list[sqlite3.Row], now: dt.datetime, min_runs: 
     if entry["suite"] == "e2e":
         counted = [r for r in rows if r["version"] >= E2E_READER_VERSION]
         not_counted = len({r["run_id"] for r in rows if r["version"] < E2E_READER_VERSION})
-    counted = sorted(counted, key=lambda r: r["created_at"])
+    counted = _by_run(counted)
     result: dict = {"runs_not_counted": not_counted}
     for days in WINDOWS:
         edge = (now - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -302,14 +339,13 @@ def quarantine_document(trends_db: str, params: dict, now: dt.datetime | None = 
         "notes": [],
         "summary": [{"tests": 0, **{v: 0 for v in VERDICTS}}],
         "entries": [],
+        "note_rows": [],  # the notes again, one object each: the table panel of the page cannot read a list of strings
     }
-    text, problem = LIST_CACHE.get(fetch, time.time())
-    if problem:
-        document["notes"].append(problem)
-    if text is None:
-        return document
-    entries, notes = parse_entries(text)
+    entries, notes = LIST_CACHE.get(fetch, time.time())
     document["notes"].extend(notes)
+    if entries is None:
+        document["note_rows"] = [{"note": n} for n in document["notes"]]
+        return document
     if not os.path.exists(trends_db):
         document["notes"].append("no per-test rollup has been written on this machine yet, so there is no history")
         conn = None
@@ -323,7 +359,6 @@ def quarantine_document(trends_db: str, params: dict, now: dt.datetime | None = 
     since_iso = (now - dt.timedelta(days=max(WINDOWS))).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         for entry in entries:
-            rows, why = ([], "") if conn is None else _rows_for_safe(conn, entry, since_iso, document["notes"])
             row = {
                 "test": entry["test"],
                 "name": _name(entry),
@@ -333,10 +368,12 @@ def quarantine_document(trends_db: str, params: dict, now: dt.datetime | None = 
                 "since": entry["since"].isoformat() if entry["since"] else "",
                 "age_days": max((now.date() - entry["since"]).days, 0) if entry["since"] else None,
             }
-            if rows is None:
+            why = untracked_reason(entry)
+            if why:
                 row.update({f: None for f in FIELDS if f not in row})
                 row.update(verdict="untracked", verdict_text=why, last_failure="", last_pass="", runs_not_counted=0)
             else:
+                rows = [] if conn is None else _rows_for_safe(conn, entry, since_iso, document["notes"])
                 row.update(_evaluate(entry, rows, now, min_runs, quiet_days))
             document["entries"].append(row)
             document["summary"][0]["tests"] += 1
@@ -344,6 +381,7 @@ def quarantine_document(trends_db: str, params: dict, now: dt.datetime | None = 
     finally:
         if conn is not None:
             conn.close()
+    document["note_rows"] = [{"note": n} for n in document["notes"]]
     with _RESULTS_LOCK:
         _RESULTS[cache_key] = (time.monotonic(), document)
     return document
@@ -354,7 +392,7 @@ def _rows_for_safe(conn, entry, since_iso, notes):
         return _rows_for(conn, entry, since_iso)
     except sqlite3.Error as exc:
         notes.append(f"the stored runs of one test could not be read: {exc}")
-        return [], ""
+        return []
 
 
 def reset_caches() -> None:

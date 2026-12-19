@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -50,18 +51,21 @@ class Store:
         self.conn = trends.open_trends_db(self.path)
         self.run = 1000
 
-    def add(self, *, key="", test_id="", suite_key="vmaas", days_ago=1.0, passed=True, trigger="pr", version=5):
-        self.run += 1
+    def add(self, *, key="", test_id="", suite_key="vmaas", days_ago=1.0, passed=True, trigger="pr", version=5, run=None):
+        if run is None:
+            self.run += 1
+        run = run or self.run
+        self.run = max(self.run, run)
         self.conn.execute(
             "INSERT INTO test_runs (day, repo, workflow, suite, test_id, source_sha, run_id, created_at, duration_s,"
             " passed, suite_key, test_key, trigger, pr, message) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (iso(days_ago)[:10], "osac", "E2E", "s", test_id or key, "a" * 40, self.run, iso(days_ago), 1.0,
+            (iso(days_ago)[:10], "osac", "E2E", "s", test_id or key, "a" * 40, run, iso(days_ago), 1.0,
              1 if passed else 0, suite_key, key, trigger, "", ""),
         )
         self.conn.execute(
             "INSERT OR REPLACE INTO run_fetches (run_id, day, state, reason, version, checked_at, finished_at)"
             " VALUES (?,?,?,?,?,?,?)",
-            (self.run, iso(days_ago)[:10], "parsed", "", version, iso(days_ago), iso(days_ago)),
+            (run, iso(days_ago)[:10], "parsed", "", version, iso(days_ago), iso(days_ago)),
         )
         self.conn.commit()
 
@@ -101,9 +105,9 @@ def test_the_entries_of_the_list_are_read_with_their_dates(quarantine) -> None:
         ("- a\n- b\n", "no `tests` list"),
     ],
 )
-def test_a_list_that_cannot_be_read_gives_no_entries_and_a_note(quarantine, text: str, note: str) -> None:
-    entries, notes = quarantine.parse_entries(text)
-    assert entries == [] and any(note in n for n in notes)
+def test_a_list_that_cannot_be_used_is_refused_with_the_reason(quarantine, text: str, note: str) -> None:
+    with pytest.raises(quarantine.ListError, match=note.replace("`", ".")):
+        quarantine.parse_entries(text)
 
 
 def test_an_entry_without_a_suite_or_a_test_is_skipped_with_a_note(quarantine) -> None:
@@ -259,9 +263,76 @@ def test_the_parameters_are_bounded(quarantine, store) -> None:
 
 
 def test_the_exporter_serves_it_from_its_own_trends_file(quarantine, exporter, store, monkeypatch) -> None:
+    for index in range(3):
+        store.add(key=VMAAS_KEY, days_ago=1 + index)
     quarantine.reset_caches()
-    quarantine.LIST_CACHE._text, quarantine.LIST_CACHE._at = LIST, time.time()
-    monkeypatch.setattr(exporter, "CIOBS_TRENDS_FILE", "trends.db", raising=False)
+    quarantine.LIST_CACHE.get(lambda _url: LIST, time.time())  # primed: the test makes no request
+    monkeypatch.setattr(exporter, "CIOBS_TRENDS_FILE", Path(store.path).name, raising=False)
     doc = exporter.get_ci_observe_quarantine_json({})
     assert [e["suite"] for e in doc["entries"]] == ["e2e", "it-fulfillment-service", "go-unit:fulfillment-service"]
+    assert entry_of(doc, "e2e")["runs_30d"] == 3, "it read the database the exporter is configured with"
     quarantine.reset_caches()
+
+
+# --- what a reply of the list may do to the list that is kept -------------------------------------------------------------
+
+
+def test_a_reply_that_does_not_pass_the_checks_never_replaces_the_list_that_is_kept(quarantine, store, monkeypatch) -> None:
+    document(quarantine, store)
+    monkeypatch.setattr(quarantine, "LIST_TTL_SECONDS", 0.0)
+    for broken in ("tests: [oops", "- a\n- b\n", "version: 1\ntests: 5\n"):
+        doc = quarantine.quarantine_document(store.path, {}, now=NOW, fetch=lambda _u, text=broken: text)
+        assert len(doc["entries"]) == 3, broken
+        assert any("not usable" in n and "last list that was read" in n for n in doc["notes"]), broken
+
+
+def test_a_reply_that_passes_replaces_the_list_even_when_it_is_empty(quarantine, store, monkeypatch) -> None:
+    document(quarantine, store)
+    monkeypatch.setattr(quarantine, "LIST_TTL_SECONDS", 0.0)
+    one = 'version: 1\ntests:\n  - {suite: e2e, test: "t.py::a", ticket: OSAC-1, owner: wg-core, since: 2026-12-01}\n'
+    assert len(quarantine.quarantine_document(store.path, {"min_runs": ["3"]}, now=NOW, fetch=lambda _u: one)["entries"]) == 1
+    empty = quarantine.quarantine_document(store.path, {"min_runs": ["4"]}, now=NOW, fetch=lambda _u: "version: 1\n")
+    assert empty["entries"] == [] and empty["notes"] == []
+
+
+def test_the_notes_are_also_served_as_rows_for_the_notes_table(quarantine, store) -> None:
+    text = "version: 1\ntests:\n  - {suite: e2e}\n"
+    doc = document(quarantine, store, text)
+    assert doc["notes"] and doc["note_rows"] == [{"note": n} for n in doc["notes"]]
+    assert document(quarantine, store)["note_rows"] == []
+    quarantine.reset_caches()  # a list within its five minutes is not fetched again
+    broken = quarantine.quarantine_document(store.path, {"min_runs": ["3"]}, now=NOW, fetch=lambda _u: "tests: [oops")
+    assert broken["note_rows"] and broken["note_rows"][0]["note"] == broken["notes"][0]
+
+
+def test_a_list_that_was_never_read_and_is_broken_gives_no_entries_and_says_why(quarantine, store) -> None:
+    quarantine.reset_caches()
+    doc = quarantine.quarantine_document(store.path, {}, now=NOW, fetch=lambda _u: "tests: [oops")
+    assert doc["entries"] == [] and any("not usable" in n and "not valid YAML" in n for n in doc["notes"])
+
+
+# --- what is a run, and what is tracked ---------------------------------------------------------------------------------
+
+
+def test_a_run_is_one_result_however_many_rows_it_has_and_one_failed_row_fails_it(quarantine, store) -> None:
+    """A reference test is run by two suites of one run: two rows, one run."""
+    store.add(key=VMAAS_KEY, suite_key="vmaas", run=7001, days_ago=1)
+    store.add(key=VMAAS_KEY, suite_key="bmaas", run=7001, days_ago=1)
+    store.add(key=VMAAS_KEY, suite_key="vmaas", run=7002, days_ago=2)
+    store.add(key=VMAAS_KEY, suite_key="bmaas", run=7002, days_ago=2, passed=False)
+    row = entry_of(document(quarantine, store), "e2e")
+    assert (row["runs_30d"], row["failures_30d"], row["pass_rate_30d"]) == (2, 1, 50.0)
+    assert row["runs_since_failure"] == 1 and row["main_runs_30d"] == 0
+
+
+def test_a_suite_that_is_not_stored_is_not_tracked_even_when_the_store_cannot_be_read(quarantine, tmp_path) -> None:
+    quarantine.reset_caches()
+    doc = quarantine.quarantine_document(str(tmp_path / "none.db"), {}, now=NOW, fetch=lambda _u: LIST)
+    assert entry_of(doc, "go-unit:fulfillment-service")["verdict"] == "untracked"
+    assert entry_of(doc, "e2e")["verdict"] == "no_data" and entry_of(doc, "it-fulfillment-service")["verdict"] == "no_data"
+    assert doc["summary"][0]["untracked"] == 1
+    corrupt = tmp_path / "bad.db"
+    corrupt.write_bytes(b"not a database at all, just text" * 10)
+    quarantine.reset_caches()
+    doc = quarantine.quarantine_document(str(corrupt), {}, now=NOW, fetch=lambda _u: LIST)
+    assert entry_of(doc, "go-unit:fulfillment-service")["verdict"] == "untracked"

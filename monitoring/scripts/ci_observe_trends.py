@@ -156,8 +156,11 @@ PARSED_CURRENT_FROM = 5
 # Version 3 (2026-11-22) looks in both places an artifact can be, so a run
 # an older reader did not find may be found now; version 4 also finds the
 # suffixed integration variants, so a run an older reader stored with no
-# artifact may hold them after all.
-NO_DATA_CURRENT_FROM = 4
+# artifact may hold them after all. Version 5 counts a quarantined test's
+# expected failure as a run: a run whose JUnit held nothing but those (every
+# other test skipped) had no test at all for version 4 and was stored as
+# "no data", and only a re-read finds its tests.
+NO_DATA_CURRENT_FROM = 5
 # What a pass leaves of the shared token's hourly budget for the exporter,
 # the run pages and the other rollups: at the exporter's gap-check floor
 # (GAP_CHECK_MIN_RATE_LIMIT), so the hourly completeness check still runs

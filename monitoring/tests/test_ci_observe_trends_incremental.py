@@ -223,6 +223,17 @@ class TestReadDecision:
         old_run = {**self.run, "created_at": iso(NOW - timedelta(days=40))}
         assert trends.read_decision(old_run, older, False, NOW) == "skip"
 
+    def test_a_run_a_version_4_reader_found_no_test_in_is_read_again_and_a_version_5_answer_is_kept(self, trends):
+        """Version 4 stored a run whose JUnit held only quarantined expected failures as "no data" (it had no test for
+        it); version 5 reads those as runs, so the run is read again while its artifact exists, once."""
+        assert trends.NO_DATA_CURRENT_FROM == 5
+        earlier = self.fetch("no_data", version=4, checked=NOW - timedelta(hours=2), finished=NOW - timedelta(hours=6))
+        assert trends.read_decision(self.run, earlier, False, NOW) == "fetch"
+        current = self.fetch("no_data", version=5, checked=NOW - timedelta(hours=2), finished=NOW - timedelta(hours=6))
+        assert trends.read_decision(self.run, current, False, NOW) == "skip"
+        old_run = {**self.run, "created_at": iso(NOW - timedelta(days=40))}
+        assert trends.read_decision(old_run, earlier, False, NOW) == "skip", "past retention the answer cannot change"
+
     def test_an_error_is_retried_after_a_while(self, trends):
         assert trends.read_decision(self.run, self.fetch("error", checked=NOW - timedelta(minutes=5)), False,
                                     NOW) == "skip"

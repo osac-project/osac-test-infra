@@ -925,6 +925,73 @@
         "mode": "markdown",
         "content": "A quarantined test still runs; only its failure stops failing the check. So its results keep arriving and this page counts them. **Ready to leave** means: at least *Minimum runs* runs in the last *Quiet days* days and none of them failed. Change both with the variables above; the rule is the same for every row. A test that is *Ready* can be removed from `quarantine/quarantine.yml` in a pull request to osac-test-infra (its ticket should say why it is fixed). Runs from pull requests count too; the *on main* columns show the scheduled runs, pushes and the merge queue alone. `go-unit` entries are not stored by ci-observe, so they have no history here. The by-group view is on **Autopilot \u2014 Quarantined tests**."
       }
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Notes about this data",
+      "description": "What the service says about how complete this page is: a list it could not read and the last good one it shows instead, a skipped entry, a store that is missing. Empty when everything was read.",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "workflow-api"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": false,
+        "footer": {
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "workflow-api"
+          },
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "url": "http://127.0.0.1:9103/api/ci-observe/quarantine?min_runs=${min_runs}&quiet_days=${quiet_days}",
+          "url_options": {
+            "method": "GET",
+            "data": ""
+          },
+          "root_selector": "note_rows",
+          "columns": [
+            {
+              "selector": "note",
+              "text": "Note",
+              "type": "string"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
