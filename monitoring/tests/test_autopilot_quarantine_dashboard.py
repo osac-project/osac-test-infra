@@ -98,6 +98,43 @@ def test_the_time_chart_and_the_table_say_what_each_group_has() -> None:
     assert detail["transformations"][0]["options"]["renameByName"]["group"] == "Working group"
 
 
+def test_the_time_chart_has_a_line_for_each_group_in_the_colour_the_group_keeps() -> None:
+    chart = panels()["Quarantined tests over time"]
+    (target,) = chart["targets"]
+    assert target["expr"].startswith("sum by (group) (autopilot_quarantine_group_tests{") and target["legendFormat"] == "{{group}}"
+    colours = {
+        o["matcher"]["options"]: next(p["value"]["fixedColor"] for p in o["properties"] if p["id"] == "color")
+        for o in chart["fieldConfig"]["overrides"]
+    }
+    assert set(colours) == GROUPS, "a colour for every group the service counts, other too"
+    assert len(set(colours.values())) == len(GROUPS), "no two groups share a colour"
+    assert chart["options"]["legend"]["displayMode"] == "table" and "lastNotNull" in chart["options"]["legend"]["calcs"]
+    assert chart["options"]["legend"]["showLegend"] is True
+
+
+def test_a_ticket_opens_in_jira_and_a_row_is_coloured_by_how_long_it_has_been_quarantined() -> None:
+    table = panels()["Quarantined tests"]
+    overrides = {o["matcher"]["options"]: {p["id"]: p["value"] for p in o["properties"]} for o in table["fieldConfig"]["overrides"]}
+    (link,) = overrides["Ticket"]["links"]
+    assert link["url"] == "https://redhat.atlassian.net/browse/${__value.raw}" and link["targetBlank"]
+    assert "Ticket" in table["transformations"][0]["options"]["renameByName"].values(), "the column the override names"
+    age = overrides["Days quarantined"]
+    assert age["custom.cellOptions"] == {"type": "color-background", "mode": "basic", "applyToRow": True}
+    steps = age["thresholds"]["steps"]
+    assert [(s["color"], s["value"]) for s in steps] == [("green", None), ("orange", 21), ("red", 30)], "traffic lights"
+
+
+def test_every_age_on_the_page_uses_the_same_traffic_colours() -> None:
+    for title in ("Oldest entry",):
+        steps = panels()[title]["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        assert [(s["color"], s["value"]) for s in steps] == [("green", None), ("orange", 21), ("red", 30)], title
+    table = panels()["Now, by working group"]
+    oldest = next(o for o in table["fieldConfig"]["overrides"] if o["matcher"]["options"] == "Oldest (days)")
+    steps = next(p["value"] for p in oldest["properties"] if p["id"] == "thresholds")["steps"]
+    assert [(s["color"], s["value"]) for s in steps] == [("green", None), ("orange", 21), ("red", 30)]
+    assert "yellow" not in json.dumps(DASHBOARD)
+
+
 def test_each_group_has_a_chart_of_its_own_in_one_colour_and_a_taller_axis_only_when_it_needs_one() -> None:
     """Ten groups are too many colours to tell apart, so the groups are small charts that are all alike, repeated for
     each chosen group, and no group needs a colour. The axis starts at 0 and is at least 4 tests high (a soft maximum):

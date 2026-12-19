@@ -297,7 +297,7 @@
                 "value": null
               },
               {
-                "color": "yellow",
+                "color": "orange",
                 "value": 21
               },
               {
@@ -403,13 +403,13 @@
       "id": 6,
       "type": "timeseries",
       "title": "Quarantined tests over time",
-      "description": "How many tests the list held, all the chosen groups together. It should fall as the groups fix their tests. A step up is a test added; the ticket and the group are in the table below. Starts when the service first read the list (12-18).",
+      "description": "How many tests each working group has on the list, one line for each group (the legend has the current numbers, the hover has all of them at that time). It should fall as the groups fix their tests. A step up is a test added; the ticket and the group are in the table below. Starts when the service first read the list (12-18). The groups are bmaas, vmaas, core, maas, networking (the wg-connectivity team), storage, caas, metering and infra; an owner the service does not know is counted as other, so a misspelt owner is seen. The service reads the owner of each entry of quarantine/quarantine.yml (osac-test-infra) and drops case and a wg- prefix.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 10,
         "w": 12,
         "x": 0,
         "y": 4
@@ -451,14 +451,149 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Tests"
+              "options": "bmaas"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "blue"
+                  "fixedColor": "#4E79A7"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vmaas"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F28E2B"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "core"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#E15759"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "maas"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#76B7B2"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "networking"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#59A14F"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "storage"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#EDC948"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "caas"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#B07AA1"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "metering"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9DA7"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "infra"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9C755F"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "other"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#BAB0AC"
                 }
               }
             ]
@@ -467,10 +602,14 @@
       },
       "options": {
         "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": false,
-          "calcs": []
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -483,8 +622,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(autopilot_quarantine_group_tests{group=~\"$group\"}) and on() (max(autopilot_quarantine_list_read_timestamp_seconds) > 0)",
-          "legendFormat": "Tests",
+          "expr": "sum by (group) (autopilot_quarantine_group_tests{group=~\"$group\"}) and on() (max(autopilot_quarantine_list_read_timestamp_seconds) > 0)",
+          "legendFormat": "{{group}}",
           "refId": "A"
         }
       ]
@@ -493,13 +632,13 @@
       "id": 7,
       "type": "table",
       "title": "Now, by working group",
-      "description": "Each group now: its quarantined tests, its oldest entry (yellow from 21 days, red from 30) and how many are over the age limit. The groups are bmaas, vmaas, core, maas, networking (the wg-connectivity team), storage, caas, metering and infra; an owner the service does not know is counted as other, so a misspelt owner is seen. The service reads the owner of each entry of quarantine/quarantine.yml (osac-test-infra) and drops case and a wg- prefix.",
+      "description": "Each group now: its quarantined tests, its oldest entry (green, orange from 21 days, red from 30) and how many are over the age limit. The groups are bmaas, vmaas, core, maas, networking (the wg-connectivity team), storage, caas, metering and infra; an owner the service does not know is counted as other, so a misspelt owner is seen. The service reads the owner of each entry of quarantine/quarantine.yml (osac-test-infra) and drops case and a wg- prefix.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 10,
         "w": 12,
         "x": 12,
         "y": 4
@@ -550,7 +689,7 @@
                       "value": null
                     },
                     {
-                      "color": "yellow",
+                      "color": "orange",
                       "value": 21
                     },
                     {
@@ -692,7 +831,7 @@
         "h": 5,
         "w": 6,
         "x": 0,
-        "y": 12
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {
@@ -764,7 +903,7 @@
       "id": 9,
       "type": "table",
       "title": "Quarantined tests",
-      "description": "Each test on the list: its working group, the suite that runs it, the ticket, the owner as written in the list and how many days it has been quarantined (yellow from 21 days, red from 30). The test name is in quarantine/quarantine.yml of osac-test-infra; the id tells two entries of one suite and ticket apart.",
+      "description": "Each test on the list: its working group, the suite that runs it, the ticket, the owner as written in the list and how many days it has been quarantined: the whole row is green, orange from 21 days and red from 30. The ticket opens in Jira. The test name is in quarantine/quarantine.yml of osac-test-infra; the id tells two entries of one suite and ticket apart.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -773,7 +912,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 17
+        "y": 19
       },
       "fieldConfig": {
         "defaults": {
@@ -816,7 +955,9 @@
               {
                 "id": "custom.cellOptions",
                 "value": {
-                  "type": "color-text"
+                  "type": "color-background",
+                  "mode": "basic",
+                  "applyToRow": true
                 }
               },
               {
@@ -829,7 +970,7 @@
                       "value": null
                     },
                     {
-                      "color": "yellow",
+                      "color": "orange",
                       "value": 21
                     },
                     {
@@ -838,6 +979,24 @@
                     }
                   ]
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Ticket"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open ${__value.raw} in Jira",
+                    "url": "https://redhat.atlassian.net/browse/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
               }
             ]
           }
