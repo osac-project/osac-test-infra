@@ -1,0 +1,37 @@
+---
+name: CI Observe Selection
+description: Publish requested test selection before provisioning, independently of test execution.
+inputs:
+  suite:
+    description: E2E suite family (vmaas, caas or bmaas).
+    required: true
+  test-suite:
+    description: Requested pytest paths or suite.
+    default: ""
+  test-filter:
+    description: Requested pytest -k expression.
+    default: ""
+  test-marker:
+    description: Requested pytest -m expression.
+    default: ""
+  otlp-password:
+    description: Existing central OTLP ingest credential.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Publish test selection
+      shell: bash
+      env:
+        SUITE_INPUT: ${{ inputs.suite }}
+        TEST_SUITE_INPUT: ${{ inputs.test-suite }}
+        TEST_FILTER_INPUT: ${{ inputs.test-filter }}
+        TEST_MARKER_INPUT: ${{ inputs.test-marker }}
+        OTLP_PASSWORD_INPUT: ${{ inputs.otlp-password }}
+      run: |
+        if [[ -z "${OTLP_PASSWORD_INPUT}" ]]; then
+          exit 0
+        fi
+        CI_OBSERVE_OTLP_AUTH="Basic $(printf '%s:%s' "ci-observe" "${OTLP_PASSWORD_INPUT}" | base64 -w0)" \
+          python3 "${GITHUB_WORKSPACE}/monitoring/scripts/ci_observe_verify.py" post-selection \
+          || echo "::warning::ci-observe: test selection was not published"

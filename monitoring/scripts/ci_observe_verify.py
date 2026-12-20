@@ -1,9 +1,10 @@
-"""Requested test selection, capture identity and delivery verification for CI Observe.
+"""Selection metadata, capture identity and delivery verification for CI Observe.
 
-The telemetry commands are non-gating:
+Telemetry commands are non-gating:
 
-- ``write-identity`` records selection metadata with the action's existing
-  credential. It emits a separate metric without a capture id.
+- ``post-selection`` publishes requested selection before provisioning,
+  independently of capture identity and test execution.
+
 - ``post-info`` posts one ``osac_ci_capture_info`` gauge to the central OTLP
   ingest so the capture registry has an identity series for this run. It runs
   after deploy and again in verify. A failed post is a warning.
@@ -17,7 +18,6 @@ The script never exits non-zero, including on a crash or bad arguments.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import ssl
@@ -140,17 +140,9 @@ def post_capture_info(
     capture: dict[str, str],
     timeout: float = INFO_TIMEOUT_SECONDS,
     transport: Callable[[str, bytes, dict[str, str], float], None] | None = None,
-    requested: bool = False,
 ) -> tuple[bool, str]:
-    """Post capture identity or requested selection. Returns (posted, detail); never raises."""
-    payload = capture_info_payload(capture)
-    if requested:
-        resource = payload["resourceMetrics"][0]
-        del resource["resource"]
-        metric = resource["scopeMetrics"][0]["metrics"][0]
-        metric["name"] = "osac_ci_test_request_info"
-        metric["gauge"]["dataPoints"][0]["attributes"] += _string_attributes({"ci_selection_source": "requested"})
-    body = json.dumps(payload).encode("utf-8")
+    """Post the identity metric once. Returns (posted, detail); never raises."""
+    body = json.dumps(capture_info_payload(capture)).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if auth:
         headers["Authorization"] = auth
@@ -446,19 +438,52 @@ def _post_info_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _post_selection_command(args: argparse.Namespace) -> int:
+    auth = os.environ.get("CI_OBSERVE_OTLP_AUTH", "")
+    if not auth:
+        return 0
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    suite = os.environ.get("SUITE_INPUT", "")
+    if not run_id.isdecimal() or not attempt.isdecimal() or suite not in ("vmaas", "caas", "bmaas"):
+        raise ValueError("test selection requires a valid run, attempt and suite")
+    attributes = {
+        "ci_run_id": run_id,
+        "ci_run_attempt": attempt,
+        "ci_suite": suite,
+        "ci_selection_source": "requested",
+        "cicd.pipeline.run.id": run_id,
+    }
+    for name, limit in (("suite", 256), ("filter", 512), ("marker", 512)):
+        value = os.environ.get(f"TEST_{name.upper()}_INPUT", "")
+        if len(value.encode("utf-8")) > limit:
+            raise ValueError(f"requested test {name} exceeds {limit} UTF-8 bytes")
+        attributes[f"ci_test_{name}"] = value
+    metric = {
+        "name": "osac_ci_test_request_info",
+        "gauge": {
+            "dataPoints": [
+                {"asInt": "1", "timeUnixNano": str(time.time_ns()), "attributes": _string_attributes(attributes)}
+            ]
+        },
+    }
+    payload = {
+        "resourceMetrics": [{"scopeMetrics": [{"scope": {"name": "ci-observe-selection"}, "metrics": [metric]}]}]
+    }
+    _post_bytes(
+        INFO_ENDPOINT,
+        json.dumps(payload).encode(),
+        {"Content-Type": "application/json", "Authorization": auth},
+        INFO_TIMEOUT_SECONDS,
+    )
+    return 0
+
+
 def _write_identity_command(args: argparse.Namespace) -> int:
     capture = {"capture_id": args.capture_id}
     for field in IDENTITY_FIELDS:
         capture[field] = getattr(args, field)
     write_identity(args.file, capture)
-    password = os.environ.get("OTLP_PASSWORD_INPUT", "")
-    if password:
-        auth = base64.b64encode(f"ci-observe:{password}".encode()).decode()
-        posted, detail = post_capture_info(
-            endpoint=INFO_ENDPOINT, auth=f"Basic {auth}", capture=capture, requested=True
-        )
-        if not posted:
-            Reporter(summary_path=_summary_path()).warning(f"requested selection was not posted: {detail}")
     return 0
 
 
@@ -495,6 +520,9 @@ def _parser() -> argparse.ArgumentParser:
     post_info.add_argument("--identity", type=Path, required=True)
     post_info.add_argument("--endpoint", default=os.environ.get("CI_OBSERVE_INFO_ENDPOINT", INFO_ENDPOINT))
     post_info.set_defaults(handler=_post_info_command)
+
+    post_selection = commands.add_parser("post-selection", help="publish requested test selection before provisioning")
+    post_selection.set_defaults(handler=_post_selection_command)
 
     write_identity_command = commands.add_parser("write-identity", help="record the run identity for the info metric")
     write_identity_command.add_argument("--file", type=Path, required=True)

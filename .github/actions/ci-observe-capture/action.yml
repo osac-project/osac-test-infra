@@ -121,7 +121,6 @@ runs:
   steps:
     - name: Deploy collectors
       id: deploy
-      if: ${{ !cancelled() }}
       # A telemetry problem must never fail the job BEFORE the test: the
       # deployment degrades to a warning and the test command runs without
       # telemetry. The Verify telemetry delivery step after the test then
@@ -546,11 +545,6 @@ runs:
           --ci-test-filter "${test_filter}" \
           --ci-test-marker "${test_marker}"
 
-        # A setup failure records selection only; collectors and tests require successful setup.
-        if [[ "${{ job.status }}" != "success" ]]; then
-          exit 0
-        fi
-
         if ! deploy_collectors; then
           echo "::warning::ci-observe: collector deployment failed; running the test without telemetry"
           touch "${ci_dir}/deploy-failed"
@@ -578,7 +572,6 @@ runs:
 
     - name: Run test command
       id: run
-      if: ${{ success() && job.status == 'success' }}
       # No continue-on-error here on purpose: this step's outcome is the
       # test's own outcome, exactly as it would be without the telemetry.
       shell: bash
@@ -657,7 +650,7 @@ runs:
         done
 
     - name: Write capture summary
-      if: always() && steps.run.outcome != 'skipped'
+      if: always()
       continue-on-error: true
       shell: bash
       run: |
@@ -699,7 +692,7 @@ runs:
       # it can be tested: it reads the deploy step's self-metrics through the
       # SAME port-forward (no second one), waits for the exporter queue to
       # drain, and reports any residue as in flight rather than as a verdict.
-      if: always() && !cancelled() && steps.run.outcome != 'skipped'
+      if: always() && !cancelled()
       continue-on-error: true
       shell: bash
       env:

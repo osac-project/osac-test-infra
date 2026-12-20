@@ -244,7 +244,7 @@ jobs:
     outputs:
       # Considers both test steps: the plain one (ci-observe off) and the
       # ci-observe-capture wrapper (ci-observe on); exactly one of them runs.
-      result: ${{ (steps.test.outcome == 'success' || (steps.test-observed.outcome == 'success' && env.CI_OBSERVE_TEST_EXIT_CODE == '0')) && 'PASSED' || 'FAILED' }}
+      result: ${{ (steps.test.outcome == 'success' || steps.test-observed.outcome == 'success') && 'PASSED' || 'FAILED' }}
 
     env:
       FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
@@ -389,6 +389,17 @@ jobs:
         with:
           role-id: ${{ steps.setup.outputs.role-id }}
           secret-id: ${{ steps.setup.outputs.secret-id }}
+
+      - name: Publish test selection
+        if: ${{ inputs.ci-observe }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-observe-selection
+        with:
+          suite: vmaas
+          test-suite: ${{ inputs.test-paths || inputs.test-suite }}
+          test-filter: ${{ inputs.test-filter }}
+          test-marker: ${{ inputs.test-marker }}
+          otlp-password: ${{ secrets.ci-observe-otlp-password }}
 
       # Must run before Boot cluster clone: cluster-tool boot reads
       # pull-secret.json once, at boot time, to seed the cluster's own pull
@@ -1581,7 +1592,7 @@ jobs:
       # step's outcome; telemetry problems surface as warnings only.
       - name: Run E2E tests (ci-observe capture)
         id: test-observed
-        if: ${{ !cancelled() && inputs.ci-observe && steps.secrets.outcome == 'success' }}
+        if: ${{ inputs.ci-observe }}
         uses: ./.github/actions/ci-observe-capture
         # The suite inputs reach the generated script as environment
         # variables, never as interpolated script text -- the same data-only
@@ -1613,7 +1624,7 @@ jobs:
           test-sha: ${{ steps.line-refs.outputs.test-sha || steps.overlay-tests.outputs.test-sha }}
           test-infra-ref: ${{ inputs.test-infra-ref }}
           test-infra-workflow-sha: ${{ job.workflow_sha }}
-          test-suite: ${{ steps.resolve-test-suite.outputs.test-selection || inputs.test-paths || inputs.test-suite }}
+          test-suite: ${{ steps.resolve-test-suite.outputs.test-selection }}
           test-filter: ${{ inputs.test-filter }}
           test-marker: ${{ inputs.test-marker }}
           # The central ingest password reaches the action as a secret, the

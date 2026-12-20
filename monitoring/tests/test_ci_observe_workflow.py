@@ -664,7 +664,7 @@ class TestVerifyStep:
         return step_by_id(action["runs"]["steps"], "verify")
 
     def test_runs_after_the_test_and_never_gates(self, verify: dict, action: dict) -> None:
-        assert verify["if"] == "always() && !cancelled() && steps.run.outcome != 'skipped'"
+        assert verify["if"] == "always() && !cancelled()"
         # The owner's rule: ci-observe is opt-in telemetry, so a delivery
         # failure must be visible (::warning, summary) but must never change
         # the job's conclusion or block the required E2E check.
@@ -832,17 +832,9 @@ class TestWorkflowWiring:
         assert observed["with"]["test-infra-ref"] == "${{ inputs.test-infra-ref }}"
         assert observed["with"]["test-infra-workflow-sha"] == "${{ job.workflow_sha }}"
         if "BMaaS" in workflow["name"]:
-            assert observed["with"]["test-suite"] == (
-                "${{ steps.resolve-test-selection.outputs.test-selection || inputs.test-suite }}"
-            )
-        elif "VMaaS" in workflow["name"]:
-            assert observed["with"]["test-suite"] == (
-                "${{ steps.resolve-test-suite.outputs.test-selection || inputs.test-paths || inputs.test-suite }}"
-            )
+            assert observed["with"]["test-suite"] == "${{ steps.resolve-test-selection.outputs.test-selection }}"
         else:
-            assert observed["with"]["test-suite"] == (
-                "${{ steps.resolve-test-suite.outputs.test-selection || inputs.test-suite }}"
-            )
+            assert observed["with"]["test-suite"] == "${{ steps.resolve-test-suite.outputs.test-selection }}"
         assert observed["with"]["test-filter"] == "${{ inputs.test-filter }}"
         assert observed["with"]["test-marker"] == "${{ inputs.test-marker }}"
 
@@ -898,7 +890,7 @@ class TestWorkflowWiring:
         plain = step_by_id(steps, "test")
         observed = step_by_id(steps, "test-observed")
         assert plain["if"] == "${{ !inputs.ci-observe }}"
-        assert observed["if"] == "${{ !cancelled() && inputs.ci-observe && steps.secrets.outcome == 'success' }}"
+        assert observed["if"] == "${{ inputs.ci-observe }}"
         assert observed["uses"] == CAPTURE_ACTION
         assert steps.index(observed) == steps.index(plain) + 1
         assert plain["name"] == "Run E2E tests"
@@ -977,10 +969,7 @@ class TestRecordedSelection:
             # raw input.
             assert "EFFECTIVE_TEST_SUITE" in script
         observed = step_by_id(steps_of(workflow), "test-observed")
-        fallback = "inputs.test-paths || inputs.test-suite" if "VMaaS" in workflow["name"] else "inputs.test-suite"
-        assert observed["with"]["test-suite"] == (
-            f"${{{{ steps.{resolve['id']}.outputs.test-selection || {fallback} }}}}"
-        )
+        assert observed["with"]["test-suite"] == f"${{{{ steps.{resolve['id']}.outputs.test-selection }}}}"
 
     @pytest.mark.parametrize(
         ("suite", "marker"),

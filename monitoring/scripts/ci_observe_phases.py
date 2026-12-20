@@ -412,6 +412,7 @@ _STEP_PHASE = {
     "reject stamped-image overrides in oci mode": "prepare",
     "authorize fork pr": "prepare",
     "fetch and write secrets": "prepare",
+    "publish test selection": "prepare",
     "fetch caas secrets": "prepare",
     "fetch and merge stage registry credential": "prepare",
     "fetch and merge prod registry credential": "prepare",
