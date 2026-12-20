@@ -294,6 +294,16 @@ jobs:
           fork-pr-author: ${{ inputs.fork-pr-author }}
           pr-number: ${{ inputs.pr-number }}
 
+      - name: Record requested test selection
+        if: inputs.ci-observe
+        continue-on-error: true
+        env:
+          CI_OBSERVE_OTLP_PASSWORD: ${{ secrets.ci-observe-otlp-password }}
+          CI_OBSERVE_TEST_SUITE: ${{ inputs.test-suite }}
+          CI_OBSERVE_TEST_FILTER: ${{ inputs.test-filter }}
+          CI_OBSERVE_TEST_MARKER: ${{ inputs.test-marker }}
+        run: python3 monitoring/scripts/ci_observe_verify.py post-request --suite bmaas
+
       - name: Fetch and write secrets
         id: secrets
         uses: ./.github/actions/fetch-and-write-secrets

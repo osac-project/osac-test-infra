@@ -1,7 +1,9 @@
-"""Post-test delivery verification and capture identity for the ci-observe action.
+"""Requested test selection, capture identity and delivery verification for CI Observe.
 
-Two jobs, both non-gating:
+The telemetry commands are non-gating:
 
+- ``post-request`` records workflow test-selection inputs before provisioning.
+  It emits a separate metric without a capture id.
 - ``post-info`` posts one ``osac_ci_capture_info`` gauge to the central OTLP
   ingest so the capture registry has an identity series for this run. It runs
   after deploy and again in verify. A failed post is a warning.
@@ -15,6 +17,7 @@ The script never exits non-zero, including on a crash or bad arguments.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import ssl
@@ -96,6 +99,8 @@ def _ssl_context() -> ssl.SSLContext:
 
 def _post_bytes(url: str, body: bytes, headers: dict[str, str], timeout: float) -> None:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    if "Authorization" in request.headers:
+        request.add_unredirected_header("Authorization", request.headers.pop("Authorization"))
     with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
         response.read()
 
@@ -433,6 +438,70 @@ def _post_info_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _post_request_command(args: argparse.Namespace) -> int:
+    reporter = Reporter(summary_path=_summary_path())
+    password = os.environ.get("CI_OBSERVE_OTLP_PASSWORD", "")
+    if not password:
+        reporter.line("ci-observe: no ingest password; requested selection was not posted")
+        return 0
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if not run_id.isdecimal() or not attempt.isdecimal():
+        reporter.warning("requested selection has no valid run identity")
+        return 0
+    attributes = {
+        "ci_run_id": run_id,
+        "ci_run_attempt": attempt,
+        "ci_suite": args.suite,
+        "ci_repository": os.environ.get("GITHUB_REPOSITORY", ""),
+        "ci_selection_source": "requested",
+    }
+    for name, limit in (("suite", 256), ("filter", 512), ("marker", 512)):
+        value = os.environ.get(f"CI_OBSERVE_TEST_{name.upper()}", "")
+        if len(value.encode("utf-8")) > limit:
+            reporter.warning(f"requested test {name} exceeds {limit} UTF-8 bytes")
+            return 0
+        attributes[f"ci_test_{name}"] = value
+    payload = {
+        "resourceMetrics": [
+            {
+                "scopeMetrics": [
+                    {
+                        "scope": {"name": "ci-observe-request"},
+                        "metrics": [
+                            {
+                                "name": "osac_ci_test_request_info",
+                                "gauge": {
+                                    "dataPoints": [
+                                        {
+                                            "asInt": "1",
+                                            "timeUnixNano": str(time.time_ns()),
+                                            "attributes": _string_attributes(attributes),
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    auth = base64.b64encode(f"ci-observe:{password}".encode()).decode()
+    try:
+        _post_bytes(
+            args.endpoint,
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Basic {auth}"},
+            INFO_TIMEOUT_SECONDS,
+        )
+    except Exception as error:
+        reporter.warning(f"requested selection was not posted: {error}")
+    else:
+        reporter.line("ci-observe: posted requested test selection")
+    return 0
+
+
 def _write_identity_command(args: argparse.Namespace) -> int:
     capture = {"capture_id": args.capture_id}
     for field in IDENTITY_FIELDS:
@@ -468,6 +537,11 @@ def _verify_command(args: argparse.Namespace) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    post_request = commands.add_parser("post-request", help="record requested selection before provisioning")
+    post_request.add_argument("--suite", choices=("vmaas", "caas", "bmaas"), required=True)
+    post_request.add_argument("--endpoint", default=os.environ.get("CI_OBSERVE_INFO_ENDPOINT", INFO_ENDPOINT))
+    post_request.set_defaults(handler=_post_request_command)
 
     post_info = commands.add_parser("post-info", help="post the capture identity metric once")
     post_info.add_argument("--ci-dir", type=Path, required=True)
