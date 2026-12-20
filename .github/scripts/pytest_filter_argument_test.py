@@ -18,6 +18,9 @@ from pathlib import Path
 GITHUB = Path(__file__).resolve().parents[1]
 # FILTER_ARGS=(), the `if` that fills it, and the line that hands it to pytest
 BUILD = re.compile(r"^( *)FILTER_ARGS=\(\)\n(?:.*\n)*?\1fi\n", re.M)
+# the line that starts the real pytest command, after the filter is built (comments start with #)
+PYTEST_LINE = re.compile(r"^[ \t]+pytest\b[^\n]*$", re.M)
+QUOTED_ARRAY = '"${FILTER_ARGS[@]}"'
 STRING_FORM = re.compile(r'FILTER_ARGS="|\$\{FILTER_ARGS\}|(?<!")\$\{FILTER_ARGS\[@\]\}')
 
 
@@ -63,6 +66,14 @@ class FilterArgument(unittest.TestCase):
                     capture_output=True, text=True, check=True,
                 ).stdout
                 self.assertEqual(empty, "<tests/e2e/>", "no filter: nothing is added")
+
+    def test_the_real_pytest_call_after_each_build_receives_the_quoted_array(self) -> None:
+        for path in workflows():
+            text = path.read_text()
+            for build in BUILD.finditer(text):
+                call = PYTEST_LINE.search(text, build.end())
+                self.assertIsNotNone(call, f"{path.name}: no pytest call after the filter is built")
+                self.assertIn(QUOTED_ARRAY, call.group(0), f"{path.name}: pytest is not given {QUOTED_ARRAY}")
 
     def test_the_string_form_is_what_the_check_rejects(self) -> None:
         self.assertIsNotNone(STRING_FORM.search('FILTER_ARGS="-k ${TEST_FILTER}"'))
