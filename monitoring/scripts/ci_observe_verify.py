@@ -2,7 +2,7 @@
 
 The telemetry commands are non-gating:
 
-- ``post-request`` records workflow test-selection inputs before provisioning.
+- ``post-request`` records workflow test-selection inputs during diagnostics.
   It emits a separate metric without a capture id.
 - ``post-info`` posts one ``osac_ci_capture_info`` gauge to the central OTLP
   ingest so the capture registry has an identity series for this run. It runs
@@ -449,17 +449,21 @@ def _post_request_command(args: argparse.Namespace) -> int:
     if not run_id.isdecimal() or not attempt.isdecimal():
         reporter.warning("requested selection has no valid run identity")
         return 0
+    selection = json.loads(os.environ["CI_OBSERVE_TEST_SELECTION"])
+    if not isinstance(selection, dict) or selection.get("suite") not in ("vmaas", "caas", "bmaas"):
+        reporter.warning("requested test selection has no valid suite")
+        return 0
     attributes = {
         "ci_run_id": run_id,
         "ci_run_attempt": attempt,
-        "ci_suite": args.suite,
+        "ci_suite": selection["suite"],
         "ci_repository": os.environ.get("GITHUB_REPOSITORY", ""),
         "ci_selection_source": "requested",
     }
     for name, limit in (("suite", 256), ("filter", 512), ("marker", 512)):
-        value = os.environ.get(f"CI_OBSERVE_TEST_{name.upper()}", "")
-        if len(value.encode("utf-8")) > limit:
-            reporter.warning(f"requested test {name} exceeds {limit} UTF-8 bytes")
+        value = selection.get("paths" if name == "suite" else name, "")
+        if not isinstance(value, str) or len(value.encode("utf-8")) > limit:
+            reporter.warning(f"requested test {name} must be a string of at most {limit} UTF-8 bytes")
             return 0
         attributes[f"ci_test_{name}"] = value
     payload = {
@@ -538,8 +542,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    post_request = commands.add_parser("post-request", help="record requested selection before provisioning")
-    post_request.add_argument("--suite", choices=("vmaas", "caas", "bmaas"), required=True)
+    post_request = commands.add_parser("post-request", help="record requested selection during diagnostics")
     post_request.add_argument("--endpoint", default=os.environ.get("CI_OBSERVE_INFO_ENDPOINT", INFO_ENDPOINT))
     post_request.set_defaults(handler=_post_request_command)
 

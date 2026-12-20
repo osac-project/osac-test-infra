@@ -408,7 +408,6 @@ _STEP_PHASE = {
     "checkout repository": "prepare",
     "overlay tests from osac mono-repo": "prepare",
     "validate and bootstrap": "prepare",
-    "record requested test selection": "prepare",
     "resolve and validate components input": "prepare",
     "reject stamped-image overrides in oci mode": "prepare",
     "authorize fork pr": "prepare",

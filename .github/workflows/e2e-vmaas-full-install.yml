@@ -383,16 +383,6 @@ jobs:
           fork-pr-author: ${{ inputs.fork-pr-author }}
           pr-number: ${{ inputs.pr-number }}
 
-      - name: Record requested test selection
-        if: inputs.ci-observe
-        continue-on-error: true
-        env:
-          CI_OBSERVE_OTLP_PASSWORD: ${{ secrets.ci-observe-otlp-password }}
-          CI_OBSERVE_TEST_SUITE: ${{ inputs.test-paths || inputs.test-suite }}
-          CI_OBSERVE_TEST_FILTER: ${{ inputs.test-filter }}
-          CI_OBSERVE_TEST_MARKER: ${{ inputs.test-marker }}
-        run: python3 monitoring/scripts/ci_observe_verify.py post-request --suite vmaas
-
       - name: Fetch and write secrets
         id: secrets
         uses: ./.github/actions/fetch-and-write-secrets
@@ -1717,6 +1707,12 @@ jobs:
       - name: Gather cluster logs
         id: gather
         if: always() && !cancelled()
+        env: &requested-selection
+          CI_OBSERVE_OTLP_PASSWORD: ${{ inputs.ci-observe && steps.secrets.outcome == 'success' && secrets.ci-observe-otlp-password || '' }}
+          CI_OBSERVE_TEST_SELECTION: >-
+            {"suite": "vmaas", "paths": ${{ toJSON(inputs.test-paths || inputs.test-suite) }},
+             "filter": ${{ toJSON(inputs.test-filter) }},
+             "marker": ${{ toJSON(inputs.test-marker) }}}
         uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}
@@ -1730,6 +1726,7 @@ jobs:
       # (OSAC-9028/9030/9031).
       - name: Gather cluster logs (job cancelled)
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
+        env: *requested-selection
         uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}
