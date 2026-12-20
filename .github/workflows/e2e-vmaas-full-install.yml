@@ -107,8 +107,8 @@ on:
         default: ""
       chart-oci-repo:
         description: >-
-          OCI repository holding a published osac-chart umbrella chart to
-          install (e.g. registry.stage.redhat.io/cloud-extensions/osac-chart)
+          OCI repository holding a published rhce-chart umbrella chart to
+          install (e.g. registry.stage.redhat.io/cloud-extensions/rhce-chart)
           instead of building charts/osac from this checkout. When set, the
           newest semver-tagged version on that repo is resolved and installed
           at run time -- every image it references is already stamped to its

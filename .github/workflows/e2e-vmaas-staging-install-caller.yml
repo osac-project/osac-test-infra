@@ -22,9 +22,9 @@ on:
         required: false
         default: ""
       chart-oci-repo:
-        description: "OCI repository holding the published osac-chart umbrella chart"
+        description: "OCI repository holding the published rhce-chart umbrella chart"
         required: false
-        default: "registry.stage.redhat.io/cloud-extensions/osac-chart"
+        default: "registry.stage.redhat.io/cloud-extensions/rhce-chart"
       test-ref:
         description: "Git ref of the OSAC monorepo to take the e2e tests from. auto (default) picks release-X.Y for a chart X.Y.Z or X.Y.Z-rc.N, else main."
         required: false
@@ -83,7 +83,7 @@ jobs:
       # with either dependency unless an explicit workflow-dispatch marker is
       # supplied. Matches e2e-vmaas-full-install-caller.yml's own reasoning.
       test-marker: ${{ inputs.test-marker || 'not requires_caas and not requires_bmaas' }}
-      chart-oci-repo: ${{ inputs.chart-oci-repo || 'registry.stage.redhat.io/cloud-extensions/osac-chart' }}
+      chart-oci-repo: ${{ inputs.chart-oci-repo || 'registry.stage.redhat.io/cloud-extensions/rhce-chart' }}
       test-ref: ${{ inputs.test-ref || 'auto' }}
       installer-ref: ${{ inputs.installer-ref || 'auto' }}
       installer-repo: ${{ inputs.installer-repo || 'osac-project/osac' }}
