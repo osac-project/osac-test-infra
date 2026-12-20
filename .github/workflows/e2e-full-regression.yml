@@ -212,7 +212,7 @@ jobs:
           OSAC_CLONE_DIR="$RUNNER_TEMP/osac-test-source"
           git init "$OSAC_CLONE_DIR"
           git -C "$OSAC_CLONE_DIR" sparse-checkout init --cone
-          git -C "$OSAC_CLONE_DIR" sparse-checkout set tests
+          git -C "$OSAC_CLONE_DIR" sparse-checkout set tests .github/scripts
           git -C "$OSAC_CLONE_DIR" fetch --depth 1 \
             "https://github.com/${TEST_REPOSITORY}.git" "${TEST_REF}"
           git -C "$OSAC_CLONE_DIR" checkout FETCH_HEAD
@@ -220,6 +220,12 @@ jobs:
           # osac-e2e and has no uv.lock, which breaks uv sync --frozen.
           rm -rf tests/
           cp -r "$OSAC_CLONE_DIR/tests" ./tests
+          # The quarantine of the E2E tests (tests/e2e/core/quarantine.py) needs the script that reads the list: with
+          # tests/ alone nothing is quarantined. A release branch that has no such script has nothing to bring.
+          if [ -f "$OSAC_CLONE_DIR/.github/scripts/quarantine_gate.py" ]; then
+            mkdir -p .github/scripts
+            cp "$OSAC_CLONE_DIR/.github/scripts/quarantine_gate.py" .github/scripts/quarantine_gate.py
+          fi
 
       - name: Validate and bootstrap
         id: setup
