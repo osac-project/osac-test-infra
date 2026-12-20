@@ -244,7 +244,7 @@ jobs:
     outputs:
       # Considers both test steps: the plain one (ci-observe off) and the
       # ci-observe-capture wrapper (ci-observe on); exactly one of them runs.
-      result: ${{ (steps.test.outcome == 'success' || steps.test-observed.outcome == 'success') && 'PASSED' || 'FAILED' }}
+      result: ${{ (steps.test.outcome == 'success' || (steps.test-observed.outcome == 'success' && env.CI_OBSERVE_TEST_EXIT_CODE == '0')) && 'PASSED' || 'FAILED' }}
 
     env:
       FLAVOR_LOCK: "/tmp/cluster-tool-flavor-${{ inputs.flavor-name }}.lock"
@@ -1581,7 +1581,7 @@ jobs:
       # step's outcome; telemetry problems surface as warnings only.
       - name: Run E2E tests (ci-observe capture)
         id: test-observed
-        if: ${{ inputs.ci-observe }}
+        if: ${{ !cancelled() && inputs.ci-observe && steps.secrets.outcome == 'success' }}
         uses: ./.github/actions/ci-observe-capture
         # The suite inputs reach the generated script as environment
         # variables, never as interpolated script text -- the same data-only
@@ -1613,7 +1613,7 @@ jobs:
           test-sha: ${{ steps.line-refs.outputs.test-sha || steps.overlay-tests.outputs.test-sha }}
           test-infra-ref: ${{ inputs.test-infra-ref }}
           test-infra-workflow-sha: ${{ job.workflow_sha }}
-          test-suite: ${{ steps.resolve-test-suite.outputs.test-selection }}
+          test-suite: ${{ steps.resolve-test-suite.outputs.test-selection || inputs.test-paths || inputs.test-suite }}
           test-filter: ${{ inputs.test-filter }}
           test-marker: ${{ inputs.test-marker }}
           # The central ingest password reaches the action as a secret, the
@@ -1707,12 +1707,6 @@ jobs:
       - name: Gather cluster logs
         id: gather
         if: always() && !cancelled()
-        env: &requested-selection
-          CI_OBSERVE_OTLP_PASSWORD: ${{ inputs.ci-observe && steps.secrets.outcome == 'success' && secrets.ci-observe-otlp-password || '' }}
-          CI_OBSERVE_TEST_SELECTION: >-
-            {"suite": "vmaas", "paths": ${{ toJSON(inputs.test-paths || inputs.test-suite) }},
-             "filter": ${{ toJSON(inputs.test-filter) }},
-             "marker": ${{ toJSON(inputs.test-marker) }}}
         uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}
@@ -1726,7 +1720,6 @@ jobs:
       # (OSAC-9028/9030/9031).
       - name: Gather cluster logs (job cancelled)
         if: cancelled() && (steps.gather.outcome == 'skipped' || steps.gather.outcome == 'cancelled')
-        env: *requested-selection
         uses: ./.github/actions/collect-artifacts
         with:
           namespace: ${{ inputs.namespace }}

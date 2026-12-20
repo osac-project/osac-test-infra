@@ -13,13 +13,6 @@
 #               gather-osac-logs.sh), COLLECT_TIMEOUT_SECONDS (default 900)
 set -eo pipefail
 
-# Selection metadata remains available when setup failed before test capture.
-if [[ -n "${CI_OBSERVE_TEST_SELECTION:-}" && -n "${CI_OBSERVE_OTLP_PASSWORD:-}" ]]; then
-  python3 "${GITHUB_WORKSPACE}/monitoring/scripts/ci_observe_verify.py" post-request \
-    || echo "::warning::ci-observe: requested selection was not recorded"
-fi
-unset CI_OBSERVE_OTLP_PASSWORD
-
 ARTIFACT_DIR="${RUNNER_TEMP}/osac-artifacts"
 COLLECTION_DIR="${ARTIFACT_DIR}"
 COLLECT_TIMEOUT_SECONDS="${COLLECT_TIMEOUT_SECONDS:-900}"
