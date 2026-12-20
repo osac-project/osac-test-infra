@@ -1404,9 +1404,11 @@ class WorkflowExporter:
                 duration_s = max(0.0, (t1 - t0).total_seconds())
             except (ValueError, TypeError):
                 pass
+        timeline = self._extract_timeline(group)
         row = {k: v for k, v in record.items() if k != "zombie"}
         row.update({
             "id": main["id"],
+            "job_name": timeline[0].get("name") if len(timeline) == 1 else None,
             "workflow": workflow,
             "display_name": f"{record['repo']} / {workflow}",
             "category": "e2e",
@@ -1418,7 +1420,7 @@ class WorkflowExporter:
             "url": main.get("html_url") or record.get("url", ""),
             "runner_name": self._extract_runner_names(group),
             "steps": self._extract_step_durations(group),
-            "timeline_json": json.dumps(self._extract_timeline(group), separators=(",", ":")),
+            "timeline_json": json.dumps(timeline, separators=(",", ":")),
             "failure_reason": "",
             "failed_step": "",
             "suite": True,
@@ -4679,7 +4681,8 @@ class WorkflowExporter:
         # The per-job timeline is for the ci-observe pages, which read it
         # with their own SQL. /api/jobs serves up to the whole history, so it
         # stays out of every job document here.
-        job.pop("timeline_json", None)
+        timeline = ci_observe_phases.load_timeline(job.pop("timeline_json", None))
+        job["job_name"] = timeline[0].get("name") if len(timeline) == 1 else None
         return job
 
     def get_jobs_json(self, params):
