@@ -65,6 +65,7 @@ jobs:
           python3 -I .github/scripts/netris_storage_tier_scope_test.py
           python3 -I .github/scripts/load_image_onto_node_test.py
           python3 -I .github/scripts/quarantine_list_test.py
+          python3 -I .github/scripts/pytest_filter_argument_test.py
           python3 -I .github/scripts/quarantine_overlay_test.py
       - name: Shell script tests
         run: |

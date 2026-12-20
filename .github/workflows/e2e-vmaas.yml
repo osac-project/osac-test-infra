@@ -491,9 +491,9 @@ jobs:
             TEST_ARGS="tests/${TEST_SUITE}/"
           fi
 
-          FILTER_ARGS=""
+          FILTER_ARGS=()
           if [ -n "${TEST_FILTER}" ]; then
-            FILTER_ARGS="-k ${TEST_FILTER}"
+            FILTER_ARGS=(-k "${TEST_FILTER}")  # one argument: the expression has spaces
           fi
 
           mkdir -p "$RUNNER_TEMP/test-output"
@@ -510,7 +510,7 @@ jobs:
             -e OSAC_CLUSTER_TEMPLATE="${OSAC_CLUSTER_TEMPLATE}" \
             -e OSAC_PULL_SECRET_PATH=/root/pull-secret \
             "${E2E_IMAGE}" \
-            pytest ${TEST_ARGS} ${FILTER_ARGS} \
+            pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" \
               --junitxml=/tmp/test-output/junit.xml -v
 
       # Teardown comes right after the collection, ahead of the slow scan and
