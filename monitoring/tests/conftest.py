@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -63,11 +64,9 @@ def prs():
 
 
 @pytest.fixture(scope="session")
-def runs():
-    """The E2E runs + capture verdict module (a plain module, no metrics).
-    Loaded once and shared with workflow-exporter.py, which imports it by
-    the same name."""
-    return _load("ci_observe_runs", "ci_observe_runs.py")
+def runs(wfe: ModuleType) -> ModuleType:
+    """The E2E runs module loaded with the exporter and its sibling modules."""
+    return sys.modules[wfe.CIObserveRuns.__module__]
 
 
 @pytest.fixture

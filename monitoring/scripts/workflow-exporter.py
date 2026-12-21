@@ -45,7 +45,7 @@ import ci_observe_selection
 from ci_observe_capture_view import CIObserveCaptureView
 from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, FilterRefused, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
-from ci_observe_runs import CIObserveRuns
+from ci_observe_runs import CIObserveRuns, attach_tracked_failures
 import github_credentials
 
 logging.basicConfig(
@@ -6187,7 +6187,7 @@ class WorkflowExporter:
 
     def get_ci_observe_run_page(
         self, days, limit, before="", run_id="", repo="", suite="", result="",
-        failed_step: str = "", end=None,
+        failed_step: str = "", end=None, *, start: datetime | None = None, failure_tests: tuple[str, ...] = (),
     ):
         """One page of run-level E2E rows, joined to their captures.
 
@@ -6202,7 +6202,7 @@ class WorkflowExporter:
         of the week the pass rate fell" -- is one call.
         """
         now = end if isinstance(end, datetime) else datetime.now(timezone.utc)
-        window_from = now - timedelta(days=days)
+        window_from = start if start is not None else now - timedelta(days=days)
         where_sql, args = self._ci_observe_run_where(
             window_from, now, before, run_id, repo=repo, suite=suite,
             failed_step=failed_step,
@@ -6213,7 +6213,27 @@ class WorkflowExporter:
             args["result"] = result
         args["fetch"] = limit + 1
         args["org"] = ORG
+        source = "jobs j"
+        attempts = capture_join = captured_selection = ""
+        if start is not None:
+            attempts = f"""
+                WITH suite_jobs AS (
+                    SELECT j.id, MAX(COALESCE(j.run_attempt, 1)) OVER (PARTITION BY j.run_id) AS latest_attempt
+                    FROM jobs j WHERE {where_sql}
+                )
+            """
+            source = "suite_jobs s JOIN jobs j ON j.id = s.id"
+            where_sql = "COALESCE(j.run_attempt, 1) = s.latest_attempt"
+            args["capture_suite"] = suite
+            capture_join = " AND c.suite = :capture_suite AND c.run_attempt = CAST(s.latest_attempt AS TEXT)"
+            captured_selection = """
+                MAX(s.latest_attempt) AS run_attempt,
+                json_group_array(DISTINCT json_object('suite', c.suite, 'test_filter', c.test_filter,
+                    'test_suite', c.test_suite, 'test_marker', c.test_marker))
+                    FILTER (WHERE c.identity_source = 'info') AS _captured_selections,
+            """
         sql = f"""
+            {attempts}
             SELECT j.run_id AS id,
                    j.run_id AS run_id,
                    {self.CI_OBSERVE_RUN_WORKFLOW} AS workflow,
@@ -6240,11 +6260,12 @@ class WorkflowExporter:
                    COUNT(*) OVER () AS matched,
                    GROUP_CONCAT(DISTINCT c.capture_id) AS capture_ids,
                    GROUP_CONCAT(DISTINCT NULLIF(j.runner_name, '')) AS runners,
-                   json_group_array(json_object('workflow', j.workflow,
+                   json_group_array(DISTINCT json_object('workflow', j.workflow,
                        'attempt', COALESCE(j.run_attempt, 1))) AS _selection_jobs,
+                   {captured_selection}
                    MAX(CASE WHEN c.identity_source = 'info' THEN 1 ELSE 0 END) AS identity_info
-            FROM jobs j
-            LEFT JOIN captures c ON c.run_id = j.run_id
+            FROM {source}
+            LEFT JOIN captures c ON c.run_id = j.run_id {capture_join}
             WHERE {where_sql}
             GROUP BY j.run_id
             {having}
@@ -6323,10 +6344,12 @@ class WorkflowExporter:
                     })),
                 }
             )
-        selection_note = ci_observe_selection.read_selections(os.path.join(CACHE_DIR, "trends.db"), page)
+        trends_db = os.path.join(CACHE_DIR, "trends.db")
+        selection_note = ci_observe_selection.read_selections(trends_db, page)
         return {
             "rows": page,
             "selection_note": selection_note,
+            "tracked_failures_available": attach_tracked_failures(trends_db, page, suite, failure_tests),
             "matched": matched,
             "truncated": truncated,
             "window_from": window_from.strftime("%Y-%m-%dT%H:%M:%SZ"),

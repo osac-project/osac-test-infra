@@ -22,8 +22,16 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from concurrent.futures import Future
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from urllib.parse import quote
+
+from ci_observe_phases import canonical_test_key
+from ci_observe_run_evidence import BoundedCache
+from ci_observe_selection import CORE_SUITES, selection_label
 
 # A GitHub repository name. The filter is read-only and parameterized, but a
 # value that cannot be a repository should not silently match everything.
@@ -67,6 +75,31 @@ FINISHED_STATUSES = {
 NO_ANSWER = "the capture registry has no complete answer yet"
 
 
+def attach_tracked_failures(db_path: str, rows: list[dict], suite: str, tests: tuple[str, ...]) -> bool:
+    """Attach stored failures for the requested test keys to this suite's run rows."""
+    if not rows or not tests:
+        return True
+    by_run = {(row["repo"], str(row["run_id"])): row for row in rows}
+    days = [row["created_at"][:10] for row in rows]
+    keys = ",".join("?" for _ in tests)
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as conn:
+            failures = conn.execute(
+                "SELECT DISTINCT repo, run_id, test_key, COALESCE(message, ''), created_at FROM test_runs"
+                f" WHERE test_key IN ({keys}) AND day BETWEEN ? AND ? AND suite_key = ? AND passed = 0"
+                " ORDER BY test_key, message",
+                (*tests, min(days), max(days), suite),
+            ).fetchall()
+    except sqlite3.Error:
+        return False
+    for repo, run_id, key, message, created_at in failures:
+        if (row := by_run.get((repo, str(run_id)))) is not None:
+            row.setdefault("tracked_failures", []).append({
+                "test_key": key, "message": message, "created_at": created_at,
+            })
+    return True
+
+
 class CIObserveRuns:
     """The /api/ci-observe/runs endpoint, held by WorkflowExporter as
     self._runs. The exporter provides the SQLite run page (joined to the
@@ -80,6 +113,9 @@ class CIObserveRuns:
 
     def __init__(self, exporter):
         self.exporter = exporter
+        self._execution_pages = BoundedCache(max_entries=12)
+        self._execution_lock = Lock()
+        self._execution_reads: dict[tuple, Future[dict]] = {}
 
     @property
     def registry(self):
@@ -117,8 +153,18 @@ class CIObserveRuns:
         step. requested_selections lists cached GitHub job-start inputs by
         suite and attempt. These describe requested tests; captured selection
         remains authoritative. An empty list supplies no requested-selection evidence.
+
+        view=executions returns the latest attempt of one core suite per
+        run. Repeated test parameters select exact test keys for the run's
+        tracked_failures, which have no attempt number. view=execution-groups
+        lists selection groups across the requested core suites. Both views
+        require ISO start and end (start inclusive, end exclusive), at
+        most 30 days apart.
         """
         now = datetime.now(UTC)
+        view = params.get("view", [""])[0]
+        if view in {"executions", "execution-groups"}:
+            return self._executions(params, now, groups=view == "execution-groups")
         days = self._int_param(params, "days", self.DEFAULT_DAYS, 1, self.MAX_DAYS)
         limit = self._int_param(params, "limit", self.DEFAULT_LIMIT, 1, self.MAX_LIMIT)
         before = (params.get("before", [""])[0] or "").strip()
@@ -278,6 +324,116 @@ class CIObserveRuns:
                 }
             )
         return doc
+
+    def _executions(self, params: dict[str, list[str]], now: datetime, *, groups: bool) -> dict:
+        start = self._parse_time(params.get("start", [""])[0])
+        end = self._parse_time(params.get("end", [""])[0])
+        repo = params.get("repo", [""])[0]
+        suites = sorted(set(params.get("suite", [])))
+        tests = params.get("test", [])
+        notes = []
+        if not start or not end or not timedelta(0) < end - start <= timedelta(days=self.MAX_DAYS):
+            notes.append("enter an ISO start and end up to 30 days apart")
+        if set(suites) - CORE_SUITES or (not groups and len(suites) != 1):
+            notes.append("choose a core E2E suite")
+        if repo and not REPO_NAME_RE.fullmatch(repo):
+            notes.append("enter a repository name or all")
+        if len(tests) > 32 or any(not test.strip() or len(test) > 512 for test in tests):
+            notes.append("enter up to 32 test keys of 512 characters each")
+        if notes:
+            return {"runs": [], "groups": [], "truncated": False, "tracked_failures_available": False, "notes": notes}
+
+        # Round up both bounds to match the job store's whole-second timestamps.
+        start, end = (
+            stamp.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=bool(stamp.microsecond))
+            for stamp in (start, end)
+        )
+        tests = tuple(sorted({canonical_test_key(test) for test in tests}))
+        repo = "" if repo == "all" else repo
+        limit = self._int_param(params, "limit", self.MAX_LIMIT, 1, self.MAX_LIMIT)
+        if not groups:
+            return self._execution_page(start, end, repo, suites[0], tests, limit, now)
+        pages = {suite: self._execution_page(start, end, repo, suite, tests, limit, now) for suite in suites}
+        return {
+            "groups": [
+                {"suite": suite, "selection": selection}
+                for suite, page in pages.items() if not page["truncated"]
+                for selection in sorted({row["selection"] for row in page["runs"]})
+            ],
+            "truncated": any(page["truncated"] for page in pages.values()),
+            "notes": sorted({note for page in pages.values() for note in page["notes"]}),
+        }
+
+    def _execution_page(
+        self, start: datetime, end: datetime, repo: str, suite: str,
+        tests: tuple[str, ...], limit: int, now: datetime,
+    ) -> dict:
+        # Group discovery and display filters share the same run snapshot.
+        cache_key = (repo, suite, tests, limit)
+        window_from, window_to = self._iso(start), self._iso(end)
+        read_key = (*cache_key, window_from, window_to)
+        with self._execution_lock:
+            cached = self._execution_pages.get(cache_key)
+            if cached and cached["window_from"] == window_from and cached["window_to"] == window_to:
+                return cached
+            if (cached and not cached["truncated"]
+                    and cached["window_from"] <= window_from and window_to <= cached["window_to"]):
+                rows = [row for row in cached["runs"] if window_from <= row["created_at"] < window_to]
+                return cached | {"runs": rows, "window_from": window_from, "window_to": window_to}
+            pending = self._execution_reads.get(read_key)
+            leader = pending is None
+            if pending is None:
+                pending = self._execution_reads[read_key] = Future()
+        if not leader:
+            return pending.result()
+
+        try:
+            doc, cacheable = self._read_execution_page(start, end, repo, suite, tests, limit, now)
+            if cacheable:
+                self._execution_pages.put(cache_key, doc, ttl=60)
+            pending.set_result(doc)
+            return doc
+        except BaseException as error:
+            pending.set_exception(error)
+            raise
+        finally:
+            with self._execution_lock:
+                del self._execution_reads[read_key]
+
+    def _read_execution_page(
+        self, start: datetime, end: datetime, repo: str, suite: str,
+        tests: tuple[str, ...], limit: int, now: datetime,
+    ) -> tuple[dict, bool]:
+        notes = []
+        page = self.exporter.get_ci_observe_run_page(
+            days=self.MAX_DAYS, limit=limit, repo=repo, suite=suite, start=start, end=end, failure_tests=tests,
+        )
+        if page["truncated"]:
+            notes.append(f"{page['matched']} executions match this window; narrow the time range to see all of them")
+        if page.get("selection_note"):
+            notes.append(page["selection_note"])
+        if not page["tracked_failures_available"]:
+            notes.append("the tracked test results could not be read")
+        fields = (
+            "id", "repo", "workflow", "conclusion", "status", "created_at", "duration_s", "url",
+            "failed_step", "failed_step_name", "trigger", "pr", "branch", "run_attempt", "tracked_failures",
+        )
+        rows = []
+        for row in page["rows"]:
+            finished = self._finished(row) if self._ended(row) else None
+            rows.append({key: row[key] for key in fields if key in row} | {
+                "selection": selection_label(row, suite),
+                "finished_at": self._iso(finished),
+                "details_url": self._details_url(
+                    row, next(iter(row["capture_ids"]), ""), self._epoch_ms(row["created_at"]),
+                    self._epoch_ms(finished) or self._epoch_ms(now),
+                ),
+            })
+        doc = {
+            "runs": rows, "window_from": self._iso(start), "window_to": self._iso(end), "notes": notes,
+            "truncated": page["truncated"], "tracked_failures_available": page["tracked_failures_available"],
+        }
+        return doc, page["tracked_failures_available"] and not page.get("selection_note")
 
     def _logs_url(self, run):
         """A Grafana Explore link to the run's indexed artifact lines, or ""

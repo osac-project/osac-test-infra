@@ -57,6 +57,45 @@ def parse_inputs(text: str) -> dict[str, str | None] | None:
     return None
 
 
+def selection_label(row: dict, suite: str) -> str:
+    """Label captured selection first, then recorded intent for the same attempt."""
+    for field in ("captured_selections", "requested_selections"):
+        labels = {
+            _label(item, requested=field == "requested_selections")
+            for item in row.get(field, []) if item["suite"] == suite
+        } - {""}
+        if labels:
+            return next(iter(labels)) if len(labels) == 1 else "Multiple selections"
+    return "Unknown selection"
+
+
+def _label(selection: dict, *, requested: bool) -> str:
+    marker = (selection.get("test_marker") or "").strip()
+    paths = (selection.get("test_paths") or "").strip()
+    suite = (selection.get("test_suite") or "").strip()
+    keyword_filter = (selection.get("test_filter") or "").strip()
+    if paths not in ("", "none", "unknown", "-") or any(path.endswith(".py") for path in suite.split()):
+        return "Selected tests"
+    if keyword_filter and (requested or keyword_filter not in ("none", "unknown", "-")):
+        return "Selected tests"
+    if marker in ("unknown", "-"):
+        marker = ""
+    if suite in ("", "none", "unknown", "-") and marker in ("", "none"):
+        return ""
+    terms = set(marker.split(" or "))
+    if {"sanity", "regression"} <= terms:
+        return "Sanity + regression + serial" if "serial" in terms else "Sanity + regression"
+    if marker in ("", "none"):
+        for term, label in (("sanity", "Sanity"), ("regression", "Regression"), ("serial", "Serial tests")):
+            if re.search(rf"/{term}(/|$)", suite):
+                return label
+        return "Suite-wide"
+    return {
+        "sanity": "Sanity", "regression": "Regression", "serial": "Serial tests",
+        "not requires_caas and not requires_bmaas": "Excludes CaaS/BMaaS",
+    }.get(marker, marker)
+
+
 def ensure_table(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS requested_selections (
@@ -87,17 +126,21 @@ def read_selections(db_path: str, rows: list[dict]) -> str:
                 attempts[suite] = max(attempts.get(suite, 0), int(job["attempt"]))
         for suite, attempt in attempts.items():
             targets[(row["repo"], str(row["run_id"]), suite, str(attempt))] = row
+        if "_captured_selections" in row:
+            row["captured_selections"] = json.loads(row.pop("_captured_selections"))
     if not targets:
         return ""
+    repos = sorted({key[0] for key in targets})
     run_ids = sorted({key[1] for key in targets})
-    placeholders = ",".join("?" for _ in run_ids)
+    repo_params = ",".join("?" for _ in repos)
+    run_params = ",".join("?" for _ in run_ids)
     try:
         with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
             conn.row_factory = sqlite3.Row
             cached = conn.execute(
                 "SELECT * FROM requested_selections WHERE state = 'recorded'"
-                f" AND run_id IN ({placeholders}) ORDER BY suite",
-                run_ids,
+                f" AND repo IN ({repo_params}) AND run_id IN ({run_params}) ORDER BY suite",
+                [*repos, *run_ids],
             ).fetchall()
     except sqlite3.Error:
         return "requested selection cache is unreadable or has not been populated; missing selection is unknown"
