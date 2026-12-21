@@ -397,13 +397,14 @@ CREATE TABLE IF NOT EXISTS rc_lane_markers (
 LANE_OUTCOMES = {
     "no_cause": "its stored facts name no failed step yet",
     "no_failed_job": "its job listing holds no failed job of its suite leg",
+    "log_unavailable": "GitHub did not provide its failed job's log",
     "truncated_log": "its failed job's log passed the read bound",
     "no_error_annotation": "its failed job's log holds no ##[error] line",
     "no_error_text": "its failing step reported no error beyond GitHub's own exit message",
 }
 # What the same log can never change: an hourly pass does not try these
 # again; a --refingerprint sweep under a new scheme does.
-FINAL_OUTCOMES = ("no_error_annotation", "no_error_text")
+FINAL_OUTCOMES = ("no_error_annotation", "no_error_text", "log_unavailable")
 
 
 def ensure_tables(conn) -> None:

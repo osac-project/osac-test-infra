@@ -68,6 +68,7 @@ Volume=%h/.monitoring-server/scripts/workflow-exporter.py:/app/workflow-exporter
 Volume=%h/.monitoring-server/scripts/github_credentials.py:/app/github_credentials.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_run_evidence.py:/app/ci_observe_run_evidence.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_runs.py:/app/ci_observe_runs.py:ro,Z
+Volume=%h/.monitoring-server/scripts/ci_observe_selection.py:/app/ci_observe_selection.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_capture_view.py:/app/ci_observe_capture_view.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_trends.py:/app/ci_observe_trends.py:ro,Z
 Volume=%h/.monitoring-server/scripts/ci_observe_history.py:/app/ci_observe_history.py:ro,Z

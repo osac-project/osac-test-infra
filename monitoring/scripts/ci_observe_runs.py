@@ -114,7 +114,9 @@ class CIObserveRuns:
         "setup", "gate" or "") and failed_step (the full stored text) say why
         a failed run has no test data. failed_step_name is the exact step the
         first failed entry names, or "" for a pass or a cancelled run with no
-        step.
+        step. requested_selections lists cached GitHub job-start inputs by
+        suite and attempt. These describe requested tests; captured selection
+        remains authoritative. An empty list supplies no requested-selection evidence.
         """
         now = datetime.now(UTC)
         days = self._int_param(params, "days", self.DEFAULT_DAYS, 1, self.MAX_DAYS)
@@ -187,6 +189,8 @@ class CIObserveRuns:
                 repo=repo, suite=suite, result=result, failed_step=failed_step,
                 end=end,
             )
+        if page.get("selection_note"):
+            notes.append(page["selection_note"])
         source = self._source(now)
         # The cards count the whole window, not the returned page. A run
         # lookup counts only the runs it returns. The window the cards count

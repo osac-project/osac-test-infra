@@ -147,6 +147,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 
 import ci_observe_phases as phases
+import ci_observe_selection as selection
 import github_credentials
 import rc_fingerprint
 from ci_observe_run_evidence import (
@@ -386,6 +387,7 @@ def open_state(db_path):
     # store (see rc_fingerprint.ensure_tables). The DDL commits inside,
     # and this is the pass's open: no half-written pass state exists yet.
     rc_fingerprint.ensure_tables(conn)
+    selection.ensure_table(conn)
     return conn
 
 
@@ -719,20 +721,12 @@ def failed_step_url(job):
     return url
 
 
-def list_failed_job(run, headers, budget=None):
-    """The run's failed job of its own suite leg, from GitHub's jobs
-    listing pinned to the run's stored attempt: the job dict, or None
-    when the run holds none. The attempt-specific listing answers the
-    attempt the exporter DB read named the candidate by; the run-level
-    endpoint serves GitHub's latest attempt, which a rerun can push past
-    the stored one after the DB read, and a newer attempt's job log
-    classified into the older attempt's row would be evidence the stored
-    attempt never produced. The leg marker picks the job (a merge-queue
-    run holds three suites' jobs, and only the failed leg's log says why
-    this suite failed) and only a job that failed holds an error worth
-    reading. GitHub refusing raises (a spent budget as
-    GitHubRateLimited), the same refusal vocabulary the bundle lookups
-    use."""
+def list_suite_jobs(run: dict, headers: dict, budget: GitHubBudget | None = None) -> tuple[list[dict], bool]:
+    """Return matching suite-leg jobs and whether the attempt's listing is complete.
+
+    Attempt-specific reads keep a concurrent rerun's logs out of older evidence.
+    GitHub refusals raise GitHubRefused or GitHubRateLimited.
+    """
     marker = SUITE_LEG_MARKERS[run["suite"]]
     url = (f"{API_URL}/repos/{ORG}/{run['repo']}/actions/runs/{run['run_id']}"
            f"/attempts/{int(run['attempt'])}/jobs?per_page=100")
@@ -753,16 +747,15 @@ def list_failed_job(run, headers, budget=None):
     jobs = listing.get("jobs") if isinstance(listing, dict) else None
     if not isinstance(jobs, list):
         raise GitHubRefused("the run's job listing answered something that is not a job listing")
-    for job in jobs:
-        if not isinstance(job, dict):
-            continue
-        if marker in (job.get("name") or "").lower() \
-                and (job.get("conclusion") or "") in phases.FAILED_CONCLUSIONS:
-            return job
-    return None
+    complete = listing.get("total_count") == len(jobs)
+    return [job for job in jobs if isinstance(job, dict) and marker in (job.get("name") or "").lower()], complete
 
 
-def fetch_job_log(job, run, headers, budget=None):
+class JobLogUnavailable(GitHubRefused):
+    """GitHub has no retained log for this job."""
+
+
+def fetch_job_log(job, run, headers, budget=None, *, max_bytes: int = RC_STEPLOG_MAX_BYTES):
     """The job's log text and whether it was read whole:
     (text, complete). The endpoint answers a 302 to a short-lived blob;
     requests follows it, and it is the redirect hop that carries the rate
@@ -772,8 +765,8 @@ def fetch_job_log(job, run, headers, budget=None):
     GitHubRateLimited), and the body is read inside that guarded path: a
     stream that dies mid-body (a ChunkedEncodingError after the headers)
     is the same refusal as a listing that never answered -- no partial
-    text, no row. A body longer than RC_STEPLOG_MAX_BYTES is cut at the
-    bound and answered complete=False -- never a log that only looks
+    text, no row. A body longer than max_bytes (default RC_STEPLOG_MAX_BYTES)
+    is cut at the bound and answered complete=False -- never a log that only looks
     whole: a truncated log's missing half may hold the only class, and
     the id it would sign is not the id the whole text signs. A text of
     exactly the bound was read to its end and is complete."""
@@ -790,24 +783,28 @@ def fetch_job_log(job, run, headers, budget=None):
         limited = rate_limit_refusal(response, "GitHub", "the job log read")
         if limited is not None:
             raise limited
+        if response.status_code in (404, 410):
+            raise JobLogUnavailable(f"the job log read answered HTTP {response.status_code}")
         if not response.ok:
             raise GitHubRefused(f"the job log read answered HTTP {response.status_code}")
         chunks = []
         read = 0
         complete = True
         try:
-            for chunk in response.iter_content(chunk_size=64 * 1024):
+            # One extra byte distinguishes a complete log from a bounded prefix.
+            for chunk in response.iter_content(chunk_size=max_bytes + 1):
                 chunks.append(chunk)
                 read += len(chunk)
-                if read > RC_STEPLOG_MAX_BYTES:
-                    logger.warning("  %s run %s: the job log passed the %d-byte bound and was cut",
-                                   run["repo"], run["run_id"], RC_STEPLOG_MAX_BYTES)
+                if read > max_bytes:
+                    if max_bytes == RC_STEPLOG_MAX_BYTES:
+                        logger.warning("  %s run %s: the job log passed the %d-byte bound and was cut",
+                                       run["repo"], run["run_id"], max_bytes)
                     complete = False
                     break
         except requests.exceptions.RequestException as error:
             raise GitHubRefused(
                 f"reading the body of run {run['run_id']}'s job log failed: {error}") from None
-        return b"".join(chunks)[:RC_STEPLOG_MAX_BYTES].decode("utf-8", "replace"), complete
+        return b"".join(chunks)[:max_bytes].decode("utf-8", "replace"), complete
     finally:
         response.close()
 
@@ -886,7 +883,8 @@ def steplog_lane(state, runs, budget, now, bound=None, markers=True):
             continue
         taken += 1
         try:
-            job = list_failed_job(run, github_headers(), budget)
+            jobs, listing_complete = list_suite_jobs(run, github_headers(), budget)
+            job = next((job for job in jobs if (job.get("conclusion") or "") in phases.FAILED_CONCLUSIONS), None)
             if job is None:
                 logger.warning("  %s run %s (%s): no failed job named %s in the run's job listing;"
                                " no fingerprint this pass",
@@ -894,10 +892,20 @@ def steplog_lane(state, runs, budget, now, bound=None, markers=True):
                 record_lane_marker(state, run, "no_failed_job", now)
                 continue
             text, complete = fetch_job_log(job, run, github_headers(), budget)
+            if markers and listing_complete and len(jobs) == 1 and run["suite"] in selection.CORE_SUITES:
+                inputs = selection.parse_inputs(text)
+                record_selection(state, run, str(job["id"]), inputs,
+                                 "recorded" if inputs is not None else "unknown", now)
         except GitHubRateLimited as error:
             logger.warning("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
             stopped = str(error)
             break
+        except JobLogUnavailable as error:
+            logger.warning("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
+            record_lane_marker(state, run, "log_unavailable", now)
+            if markers and listing_complete and len(jobs) == 1 and run["suite"] in selection.CORE_SUITES:
+                record_selection(state, run, str(job["id"]), None, "unavailable", now)
+            continue
         except GitHubRefused as error:
             logger.error("  %s run %s (%s): %s", run["repo"], run["run_id"], run["suite"], error)
             stopped = str(error)
@@ -953,6 +961,103 @@ def refingerprint(state, runs, budget, now):
     written, stopped, refused = steplog_lane(state, candidates, budget, now, bound=0, markers=False)
     left = sum(1 for run in failed if current_root_cause(state, run) is None)
     return written, stopped, refused, left
+
+
+def selection_candidates(now: datetime) -> list[dict]:
+    """Latest core-suite attempts in the exporter's retained window, newest first."""
+    since = (now - timedelta(days=ARTIFACT_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = sqlite3.connect(f"file:{EXPORTER_DB}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'captures'").fetchone():
+            logger.warning("selection catch-up requires the exporter's capture registry")
+            return []
+        rows = conn.execute(
+            "SELECT repo, run_id, workflow, run_attempt, conclusion, created_at, updated_at"
+            " FROM jobs WHERE category = 'e2e' AND created_at >= ? ORDER BY updated_at DESC", (since,)).fetchall()
+        captured = {(row["run_id"], row["suite"], row["run_attempt"]) for row in conn.execute(
+            "SELECT run_id, suite, run_attempt FROM captures WHERE identity_source = 'info'"
+            " AND test_suite NOT IN ('', 'unknown', '-')"
+            " AND test_marker NOT IN ('', 'unknown', '-') AND test_filter NOT IN ('', 'unknown', '-')")}
+    finally:
+        conn.close()
+    latest = {}
+    for row in rows:
+        suite = phases.suite_key(row["workflow"])
+        if suite not in selection.CORE_SUITES:
+            continue
+        key = (row["repo"], str(row["run_id"]), suite)
+        attempt = int(row["run_attempt"] or 1)
+        if key in latest and int(latest[key]["attempt"]) >= attempt:
+            continue
+        latest[key] = dict(row) | {"run_id": key[1], "suite": suite, "attempt": str(attempt)}
+    return [run for run in sorted(latest.values(), key=lambda run: run["updated_at"] or "", reverse=True)
+            if run["conclusion"] and (finished := phases.parse_time(run["updated_at"])) is not None
+            and now - finished >= timedelta(minutes=15)
+            and (run["run_id"], run["suite"], run["attempt"]) not in captured]
+
+
+def record_selection(
+    state: sqlite3.Connection, run: dict, job_id: str, inputs: dict | None, outcome: str, now: datetime,
+) -> None:
+    state.execute(
+        "INSERT INTO requested_selections"
+        " (repo, run_id, suite, attempt, job_id, state, inputs_json, checked_at, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT (repo, run_id, suite, attempt) DO UPDATE SET"
+        " job_id=excluded.job_id, state=excluded.state, inputs_json=excluded.inputs_json,"
+        " checked_at=excluded.checked_at, created_at=excluded.created_at"
+        " WHERE requested_selections.state != 'recorded'",
+        (run["repo"], run["run_id"], run["suite"], run["attempt"], job_id, outcome,
+         json.dumps(inputs) if inputs is not None else None, now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+         phases.parse_time(run["created_at"]).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    state.commit()
+
+
+def selection_catchup(state: sqlite3.Connection, budget: GitHubBudget, now: datetime, limit: int | None) -> str:
+    """Cache requested selection with bounded reads and daily retries for transient refusals."""
+    cutoff = (now - timedelta(days=ARTIFACT_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state.execute("DELETE FROM requested_selections WHERE created_at < ?", (cutoff,))
+    state.commit()
+    taken = recorded = 0
+    bound = min(limit or 30, 30)
+    stopped = ""
+    for run in selection_candidates(now):
+        key = (run["repo"], run["run_id"], run["suite"], run["attempt"])
+        cached = state.execute(
+            "SELECT state, checked_at FROM requested_selections WHERE repo=? AND run_id=? AND suite=? AND attempt=?",
+            key).fetchone()
+        if cached is not None and (cached["state"] != "retry"
+                or now - phases.parse_time(cached["checked_at"]) < timedelta(hours=24)):
+            continue
+        if taken >= bound or budget.low():
+            stopped = budget.describe() if budget.low() else f"{bound}-run pass bound"
+            break
+        taken += 1
+        job_id, inputs, outcome = "", None, "unknown"
+        try:
+            jobs, listing_complete = list_suite_jobs(run, github_headers(), budget)
+            if budget.low():
+                stopped = budget.describe()
+                break
+            if listing_complete and len(jobs) == 1 and str(jobs[0].get("id") or "").isdigit():
+                job_id = str(jobs[0]["id"])
+                text, _ = fetch_job_log(jobs[0], run, github_headers(), budget, max_bytes=64 * 1024)
+                inputs = selection.parse_inputs(text)
+                outcome = "recorded" if inputs is not None else "unknown"
+        except GitHubRateLimited as error:
+            stopped = str(error)
+            break
+        except JobLogUnavailable:
+            outcome = "unavailable"
+        except GitHubRefused:
+            outcome = "retry"
+            stopped = "GitHub refused a selection read; retry after 24 hours"
+        record_selection(state, run, job_id, inputs, outcome, now)
+        recorded += outcome == "recorded"
+        if stopped:
+            break
+    return f"; selection: {recorded} recorded, {taken} attempted" + (f", stopped: {stopped}" if stopped else "")
 
 
 def main(argv=None):
@@ -1136,6 +1241,8 @@ def main(argv=None):
         # records nothing, so there is nothing for it to do.
         fingerprints, lane_refused = fingerprint_catchup(state, runs, budget, now)
         summary += fingerprints
+        if not args.resign and not lane_refused:
+            summary += selection_catchup(state, budget, now, args.limit)
         if left and not looked_up:
             # It read none of what it had to read: not a pass. The pages and
             # CiObserveHourlyStoreStale say the signatures are stale.

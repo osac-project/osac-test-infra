@@ -41,6 +41,7 @@ from prometheus_client import (
 # directory is added here before importing the sibling.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases
+import ci_observe_selection
 from ci_observe_capture_view import CIObserveCaptureView
 from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, FilterRefused, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
@@ -6239,6 +6240,8 @@ class WorkflowExporter:
                    COUNT(*) OVER () AS matched,
                    GROUP_CONCAT(DISTINCT c.capture_id) AS capture_ids,
                    GROUP_CONCAT(DISTINCT NULLIF(j.runner_name, '')) AS runners,
+                   json_group_array(json_object('workflow', j.workflow,
+                       'attempt', COALESCE(j.run_attempt, 1))) AS _selection_jobs,
                    MAX(CASE WHEN c.identity_source = 'info' THEN 1 ELSE 0 END) AS identity_info
             FROM jobs j
             LEFT JOIN captures c ON c.run_id = j.run_id
@@ -6320,8 +6323,10 @@ class WorkflowExporter:
                     })),
                 }
             )
+        selection_note = ci_observe_selection.read_selections(os.path.join(CACHE_DIR, "trends.db"), page)
         return {
             "rows": page,
+            "selection_note": selection_note,
             "matched": matched,
             "truncated": truncated,
             "window_from": window_from.strftime("%Y-%m-%dT%H:%M:%SZ"),

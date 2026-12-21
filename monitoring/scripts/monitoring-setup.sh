@@ -782,6 +782,8 @@ if [[ "${MODE}" == "update-central" ]]; then
     # The E2E run list + capture verdict behind /api/ci-observe/runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
        "${MONITORING_HOME}/scripts/ci_observe_runs.py"
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_selection.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
        "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
     # The per-test rollup the ci-observe Trends dashboard reads (trends.db).
@@ -1109,6 +1111,8 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_run_evidence.py" \
    "${MONITORING_HOME}/scripts/ci_observe_run_evidence.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
    "${MONITORING_HOME}/scripts/ci_observe_runs.py"
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_selection.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
    "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
