@@ -1020,7 +1020,6 @@ def selection_catchup(state: sqlite3.Connection, budget: GitHubBudget, now: date
     state.execute("DELETE FROM requested_selections WHERE created_at < ?", (cutoff,))
     state.commit()
     taken = recorded = 0
-    bound = min(limit or 30, 30)
     stopped = ""
     for run in selection_candidates(now):
         key = (run["repo"], run["run_id"], run["suite"], run["attempt"])
@@ -1030,8 +1029,8 @@ def selection_catchup(state: sqlite3.Connection, budget: GitHubBudget, now: date
         if cached is not None and (cached["state"] != "retry"
                 or now - phases.parse_time(cached["checked_at"]) < timedelta(hours=24)):
             continue
-        if taken >= bound or budget.low():
-            stopped = budget.describe() if budget.low() else f"{bound}-run pass bound"
+        if (limit and taken >= limit) or budget.low():
+            stopped = budget.describe() if budget.low() else f"{limit}-run pass bound"
             break
         taken += 1
         job_id, inputs, outcome = "", None, "unknown"
