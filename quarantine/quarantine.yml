@@ -29,12 +29,6 @@
 # keeps reporting the real failures. If this file cannot be fetched or does not validate, nothing is quarantined.
 version: 1
 tests:
-  - suite: e2e
-    test: "tests/e2e/vmaas/sanity/test_name_uniqueness.py::TestVirtualNetworkProjectScopedUniqueness::test_duplicate_name_during_deletion_rejected"
-    ticket: OSAC-8180
-    owner: wg-vmaas
-    since: 2026-12-17
-    reason: Duplicate-name check races VirtualNetwork teardown (osac#3255).
   - suite: it-fulfillment-service
     test: "Billing delivery regressions rejects Create after provider-only deactivation without rediscovery and recovers after reactivation"
     ticket: OSAC-8705
