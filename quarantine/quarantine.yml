@@ -4,7 +4,7 @@
 # about five minutes). See osac .github/CI.md, "Quarantining a flaky test".
 #
 # Add an entry in a pull request here; remove it when the owning team has fixed the test. Every entry names a ticket and the
-# team that fixes it: the test stays quarantined until they do. A pull request that only changes this file runs no E2E suite.
+# working group team that fixes it: the test stays quarantined until they do. A pull request that only changes this file runs no E2E suite.
 #
 #   suite   which tests run it:
 #             go-unit:<dir>                      a Go unit suite of osac .github/ci-tests.yml, e.g. go-unit:fulfillment-service
@@ -17,7 +17,8 @@
 #           pytest: the node id, e.g. "tests/e2e/vmaas/sanity/test_x.py::test_y[param]".
 #           `*` matches any text. A name that no longer matches (the test was renamed) stops being quarantined.
 #   ticket  OSAC-1234, required.
-#   owner   the team that fixes it, required.
+#   owner   the working group team that fixes it, by its team name (wg-vmaas, wg-core, wg-metering; the list is OWNERS in
+#           .github/scripts/quarantine_list_test.py), required. A pull request here with another name fails its test.
 #   since   YYYY-MM-DD, required; the job summary shows the age.
 #   reason  optional, one line.
 #
@@ -28,21 +29,47 @@
 # keeps reporting the real failures. If this file cannot be fetched or does not validate, nothing is quarantined.
 version: 1
 tests:
-  - suite: e2e
-    test: "tests/e2e/vmaas/sanity/test_name_uniqueness.py::TestVirtualNetworkProjectScopedUniqueness::test_duplicate_name_during_deletion_rejected"
-    ticket: OSAC-8180
-    owner: wg-vmaas
-    since: 2026-12-17
-    reason: Duplicate-name check races VirtualNetwork teardown (osac#3255).
   - suite: it-fulfillment-service
     test: "Billing delivery regressions rejects Create after provider-only deactivation without rediscovery and recovers after reactivation"
     ticket: OSAC-8705
-    owner: Metering
+    owner: wg-metering
     since: 2026-12-17
     reason: Intermittent billing integration failure after a gRPC server rollout (osac#3241).
+  - suite: it-bare-metal-fulfillment-operator
+    test: "BareMetalInstance Secure Boot round trips policy and optional decision values through the installed CRD"
+    ticket: OSAC-9376
+    owner: wg-bmaas
+    since: 2026-12-19
+    reason: Metal3 CRD round-trip intermittently reads an unset Secure Boot status.
+  - suite: e2e
+    test: "tests/e2e/vmaas/regression/ssh_key_registry/test_ssh_key_vm_lifecycle.py::test_ssh_key_reference_cannot_be_changed"
+    ticket: OSAC-9384
+    owner: wg-vmaas
+    since: 2026-12-19
+  - suite: e2e
+    test: "tests/e2e/vmaas/regression/ssh_key_registry/test_authorization.py::test_same_key_name_in_different_projects"
+    ticket: OSAC-9385
+    owner: wg-core
+    since: 2026-12-19
+  - suite: e2e
+    test: "tests/e2e/vmaas/regression/provisioning/test_compute_instance_retry_status.py::test_compute_instance_retry_cli"
+    ticket: OSAC-9382
+    owner: wg-vmaas
+    since: 2026-12-19
+  - suite: e2e
+    test: "tests/e2e/vmaas/sanity/test_metering_billing.py::test_metering_delete_ends_billing"
+    ticket: OSAC-9383
+    owner: wg-metering
+    since: 2026-12-19
+  - suite: it-fulfillment-service
+    test: "Service-account infrastructure failure boundaries keeps failed Create credentials off the wire and out of storage cleanup retry retains finalizer until Keycloak deletion"
+    ticket: OSAC-9386
+    owner: wg-core
+    since: 2026-12-19
+    reason: The spec intermittently times out starting its PostgreSQL test fixture.
 #  - suite: it-fulfillment-service
 #    test: "Clusters create rejects a duplicate name"
 #    ticket: OSAC-1234
-#    owner: team-fulfillment
+#    owner: wg-core
 #    since: 2026-12-17
 #    reason: port already in use on kind, fails about one run in five

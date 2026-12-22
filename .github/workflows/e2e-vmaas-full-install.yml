@@ -107,8 +107,8 @@ on:
         default: ""
       chart-oci-repo:
         description: >-
-          OCI repository holding a published osac-chart umbrella chart to
-          install (e.g. registry.stage.redhat.io/cloud-extensions/osac-chart)
+          OCI repository holding a published rhce-chart umbrella chart to
+          install (e.g. registry.stage.redhat.io/cloud-extensions/rhce-chart)
           instead of building charts/osac from this checkout. When set, the
           newest semver-tagged version on that repo is resolved and installed
           at run time -- every image it references is already stamped to its
@@ -283,7 +283,7 @@ jobs:
           OSAC_CLONE_DIR="$RUNNER_TEMP/osac-test-source"
           git init "$OSAC_CLONE_DIR"
           git -C "$OSAC_CLONE_DIR" sparse-checkout init --cone
-          git -C "$OSAC_CLONE_DIR" sparse-checkout set tests
+          git -C "$OSAC_CLONE_DIR" sparse-checkout set tests .github/scripts
           git -C "$OSAC_CLONE_DIR" fetch --depth 1 \
             "https://github.com/${TEST_REPOSITORY}.git" "${TEST_REF}"
           git -C "$OSAC_CLONE_DIR" checkout FETCH_HEAD
@@ -298,6 +298,12 @@ jobs:
           # osac-e2e and has no uv.lock, which breaks uv sync --frozen.
           rm -rf tests/
           cp -r "$OSAC_CLONE_DIR/tests" ./tests
+          # The quarantine of the E2E tests (tests/e2e/core/quarantine.py) needs the script that reads the list: with
+          # tests/ alone nothing is quarantined. A release branch that has no such script has nothing to bring.
+          if [ -f "$OSAC_CLONE_DIR/.github/scripts/quarantine_gate.py" ]; then
+            mkdir -p .github/scripts
+            cp "$OSAC_CLONE_DIR/.github/scripts/quarantine_gate.py" .github/scripts/quarantine_gate.py
+          fi
 
       - name: Validate and bootstrap
         id: setup
@@ -799,6 +805,8 @@ jobs:
         env:
           CHART_OCI_REPO: ${{ inputs.chart-oci-repo }}
           CHART_VERSION: ${{ steps.chart-version.outputs.version }}
+          INSTALLER_REF: ${{ steps.line-refs.outputs.installer-ref || (inputs.installer-ref == 'auto' && 'main' || inputs.installer-ref) }}
+          INSTALLER_REPO: ${{ inputs.installer-repo }}
         run: |
           echo "::group::Pull resolved chart and read its stamped image refs"
           CHART_DIR="$RUNNER_TEMP/staged-chart"
@@ -848,6 +856,19 @@ jobs:
           add_override "aap.configAsCode.eeImage" "$(yq '.aap.configAsCode.eeImage' "${VALUES_FILE}")"
           add_override "metering.m360Adapter.image.repository" "${M360_REPO}"
           add_override "metering.m360Adapter.image.tag" "${M360_TAG}"
+
+          # The vmaas-ci/caas-ci/bmaas-ci/full-ci CI profiles hardcode AAP's
+          # config-as-code project to sync from main (see each profile's own
+          # instance.yaml) -- correct when installing main itself, wrong
+          # whenever chart-oci-repo resolves a different release line (e.g.
+          # release-0.5), since main and a release branch can define
+          # different AAP job templates/playbooks. The build-from-source
+          # path below already overrides this to the resolved commit; do
+          # the equivalent here using the installer ref/repo this run
+          # actually resolved, so AAP's project tracks the same source the
+          # installed chart was built from instead of always main.
+          add_override "aap.configAsCode.projectGitBranch" "${INSTALLER_REF}"
+          add_override "aap.configAsCode.projectGitUri" "https://github.com/${INSTALLER_REPO}"
           {
             echo "stamped-overrides<<EOF_STAMPED_OVERRIDES"
             echo "${STAMPED_OVERRIDES}"
@@ -1238,6 +1259,46 @@ jobs:
           done
 
           SET_ARGS=()
+
+          # --- Re-assert the resolved chart's own stamped image refs ---
+          # values/vmaas-ci/instance.yaml (passed as -f by install-osac for
+          # every PROFILE=vmaas-ci run) hardcodes ghcr.io/*:latest
+          # placeholders for these same components, for the git-based
+          # install path where no real image has been built/stamped yet.
+          # Applied on top of a real staged chart install, that -f file
+          # would silently replace every one of these with the wrong
+          # image -- Helm's own precedence always gives --set-string the
+          # last word over any -f file regardless of flag order, so
+          # reasserting them here (reading what the chart itself already
+          # resolved them to, via Pull resolved chart and read its stamped
+          # image refs) is what actually makes this install exercise the
+          # real staged images rather than silently falling back to GHCR
+          # latest. Reject stamped-image overrides in OCI mode already
+          # guarantees image-overrides can't collide with these keys.
+          # STAMPED_OVERRIDES is empty in dev-build mode (chart-oci-tag set):
+          # the Pull resolved chart.../Extract OSAC CLI... steps that would
+          # populate it don't run there, since nothing in a dev build is
+          # stamped -- see those steps' own comments on why.
+          #
+          # Added BEFORE the component-specific overrides below on purpose:
+          # a chart-oci-repo run can still name specific components to build
+          # fresh via the components input (e.g. to test one component
+          # against an otherwise-published baseline). When that happens,
+          # MERGED_OVERRIDES carries the more specific, intentional pin for
+          # that component -- including the resolved-commit AAP project
+          # override a locally-built aap.bootstrap.image gets below, which
+          # must survive ephemeral refs a plain branch name wouldn't. Since
+          # Helm's --set-string takes the last value for a repeated key,
+          # STAMPED_OVERRIDES has to be applied first so MERGED_OVERRIDES
+          # wins on any key both happen to set.
+          if [[ -n "${CHART_OCI_REPO}" ]] && [[ -n "${STAMPED_OVERRIDES}" ]]; then
+            for key in $(echo "${STAMPED_OVERRIDES}" | jq -r 'keys[]'); do
+              value=$(echo "${STAMPED_OVERRIDES}" | jq -r --arg k "${key}" '.[$k]')
+              SET_ARGS+=("--set-string" "${key}=${value}")
+              echo "  --set-string ${key}=${value} (resolved chart's own stamped value)"
+            done
+          fi
+
           if [[ -n "${MERGED_OVERRIDES}" ]] && [[ "${MERGED_OVERRIDES}" != "{}" ]]; then
             for key in $(echo "${MERGED_OVERRIDES}" | jq -r 'keys[]'); do
               value=$(echo "${MERGED_OVERRIDES}" | jq -r --arg k "${key}" '.[$k]')
@@ -1260,33 +1321,6 @@ jobs:
               yq -i '(.dependencies[] | select(.repository | test("^file://"))).version = "0.0.0"' charts/osac/Chart.yaml
               helm dependency update charts/osac/
             fi
-          fi
-
-          # --- Re-assert the resolved chart's own stamped image refs ---
-          # values/vmaas-ci/instance.yaml (passed as -f by install-osac for
-          # every PROFILE=vmaas-ci run) hardcodes ghcr.io/*:latest
-          # placeholders for these same components, for the git-based
-          # install path where no real image has been built/stamped yet.
-          # Applied on top of a real staged chart install, that -f file
-          # would silently replace every one of these with the wrong
-          # image -- Helm's own precedence always gives --set-string the
-          # last word over any -f file regardless of flag order, so
-          # reasserting them here (reading what the chart itself already
-          # resolved them to, via Pull resolved chart and read its stamped
-          # image refs) is what actually makes this install exercise the
-          # real staged images rather than silently falling back to GHCR
-          # latest. Reject stamped-image overrides in OCI mode already
-          # guarantees image-overrides can't collide with these keys.
-          # STAMPED_OVERRIDES is empty in dev-build mode (chart-oci-tag set):
-          # the Pull resolved chart.../Extract OSAC CLI... steps that would
-          # populate it don't run there, since nothing in a dev build is
-          # stamped -- see those steps' own comments on why.
-          if [[ -n "${CHART_OCI_REPO}" ]] && [[ -n "${STAMPED_OVERRIDES}" ]]; then
-            for key in $(echo "${STAMPED_OVERRIDES}" | jq -r 'keys[]'); do
-              value=$(echo "${STAMPED_OVERRIDES}" | jq -r --arg k "${key}" '.[$k]')
-              SET_ARGS+=("--set-string" "${key}=${value}")
-              echo "  --set-string ${key}=${value} (resolved chart's own stamped value)"
-            done
           fi
 
           # Deploy OSAC via Helm (includes publish-templates and create-hub hooks).
@@ -1502,9 +1536,9 @@ jobs:
             fi
           fi
 
-          FILTER_ARGS=""
+          FILTER_ARGS=()
           if [ -n "${TEST_FILTER}" ]; then
-            FILTER_ARGS="-k ${TEST_FILTER}"
+            FILTER_ARGS=(-k "${TEST_FILTER}")  # one argument: the expression has spaces
           fi
 
           # Array, not a plain string: TEST_MARKER can be a compound pytest
@@ -1533,7 +1567,7 @@ jobs:
             -e OSAC_PULL_SECRET_PATH=/root/pull-secret \
             -e METERING_ADAPTER_URL="${METERING_ADAPTER_URL}" \
             "${E2E_IMAGE}" \
-            pytest ${TEST_ARGS} ${FILTER_ARGS} "${MARKER_ARGS[@]}" \
+            pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
               --junitxml=/tmp/test-output/junit.xml -v
 
       # ci-observe variant of "Run E2E tests" (opt-in via the ci-observe
@@ -1610,9 +1644,9 @@ jobs:
               fi
             fi
 
-            FILTER_ARGS=""
+            FILTER_ARGS=()
             if [ -n "${TEST_FILTER}" ]; then
-              FILTER_ARGS="-k ${TEST_FILTER}"
+              FILTER_ARGS=(-k "${TEST_FILTER}")  # one argument: the expression has spaces
             fi
 
             # Array, not a plain string: TEST_MARKER can be a compound pytest
@@ -1644,7 +1678,7 @@ jobs:
               -e OTEL_EXPORTER_OTLP_TIMEOUT \
               -e PYTEST_ADDOPTS \
               "${E2E_IMAGE}" \
-              pytest ${TEST_ARGS} ${FILTER_ARGS} "${MARKER_ARGS[@]}" \
+              pytest ${TEST_ARGS} "${FILTER_ARGS[@]}" "${MARKER_ARGS[@]}" \
                 --junitxml=/tmp/test-output/junit.xml -v
       # Capture selected host-side diagnostics before teardown removes the
       # compact clone directory. This also covers boot failures without a

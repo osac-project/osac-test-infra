@@ -2,6 +2,14 @@
 
 The dated status log of the ci-observe stack, newest first: every entry speaks from its own date, and [`ci-observe.md`](ci-observe.md) is the current reference.
 
+## Status at 2026-12-19, quarantined tests
+
+Asked "can this quarantined test leave the list", the history said 100% green for a quarantined E2E test, because it only held the passes.
+
+- **A quarantined E2E test's failure is a failed run.** osac runs a quarantined E2E test as an expected failure, and pytest writes its failure into the JUnit file as `<skipped type="pytest.xfail" message="quarantined OSAC-1234 (owner)">`, which every reader up to version 4 left out of both counts. Reader version 5 stores it as a failed run (message `expected failure: quarantined ...`). Another xfail, and every other skipped test, is still not a run. Every parsed run, and every run stored as "no data" (a run whose JUnit held only quarantined failures had no test at all for version 4), is read again while its artifact exists (30 days), so older runs fill in as they are read.
+- **`/api/ci-observe/quarantine`** (`ci_observe_quarantine.py`) reads `quarantine/quarantine.yml` of this repository (main, cached five minutes) and, for each entry, its stored runs: pass rate over 3, 7, 14 and 30 days, the runs on main apart, the last failure and pass, and a verdict by a stated rule: **ready** to leave the list when it ran at least `min_runs` (20) times in the last `quiet_days` (7) days and never failed; otherwise failing, too few runs, no runs, or not tracked. For an E2E entry only runs read by reader version 5 count, and `runs_not_counted` says how many were left out, so a pass rate made of passes alone is never shown. A run counts once however many rows it has (a reference test is run by two suites), as a failure when any row failed. The list is checked before it replaces the one kept: a reply that is not a list of tests never does. Ginkgo entries match by the osac gate's own rule (`[It]` prefix and label list ignored, `*` the only wildcard); `go-unit:*` suites are not stored, so those entries are "not tracked".
+- **Autopilot — Quarantine trends** shows it: the counts by verdict, one row for each entry, and the two numbers of the rule as variables. The exporter image gains `pyyaml` to read the list.
+
 ## Status at 2026-12-16, the queue's membership
 
 Asked "what is in the merge queue right now", the tools answered about workflow runs: `ci_queue` said `queued: 0` while GitHub's queue page held nine entries, and a manual read of the running merge-group branches said five — the queue's front only, because a waiting entry has no runs at all. GitHub has no API for the queue's membership, so nothing could answer the question as asked. Now:

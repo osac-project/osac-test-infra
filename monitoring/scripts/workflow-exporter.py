@@ -41,6 +41,7 @@ from prometheus_client import (
 # directory is added here before importing the sibling.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_observe_phases
+import ci_observe_selection
 from ci_observe_capture_view import CIObserveCaptureView
 from ci_observe_insights import CIObserveInsights, DEFAULT_DAYS, FilterRefused, KEEP_DAYS as INSIGHT_KEEP_DAYS
 from ci_observe_run_evidence import CIObserveRunEvidence, EvidenceError
@@ -1404,9 +1405,11 @@ class WorkflowExporter:
                 duration_s = max(0.0, (t1 - t0).total_seconds())
             except (ValueError, TypeError):
                 pass
+        timeline = self._extract_timeline(group)
         row = {k: v for k, v in record.items() if k != "zombie"}
         row.update({
             "id": main["id"],
+            "job_name": timeline[0].get("name") if len(timeline) == 1 else None,
             "workflow": workflow,
             "display_name": f"{record['repo']} / {workflow}",
             "category": "e2e",
@@ -1418,7 +1421,7 @@ class WorkflowExporter:
             "url": main.get("html_url") or record.get("url", ""),
             "runner_name": self._extract_runner_names(group),
             "steps": self._extract_step_durations(group),
-            "timeline_json": json.dumps(self._extract_timeline(group), separators=(",", ":")),
+            "timeline_json": json.dumps(timeline, separators=(",", ":")),
             "failure_reason": "",
             "failed_step": "",
             "suite": True,
@@ -4679,7 +4682,8 @@ class WorkflowExporter:
         # The per-job timeline is for the ci-observe pages, which read it
         # with their own SQL. /api/jobs serves up to the whole history, so it
         # stays out of every job document here.
-        job.pop("timeline_json", None)
+        timeline = ci_observe_phases.load_timeline(job.pop("timeline_json", None))
+        job["job_name"] = timeline[0].get("name") if len(timeline) == 1 else None
         return job
 
     def get_jobs_json(self, params):
@@ -6236,6 +6240,8 @@ class WorkflowExporter:
                    COUNT(*) OVER () AS matched,
                    GROUP_CONCAT(DISTINCT c.capture_id) AS capture_ids,
                    GROUP_CONCAT(DISTINCT NULLIF(j.runner_name, '')) AS runners,
+                   json_group_array(json_object('workflow', j.workflow,
+                       'attempt', COALESCE(j.run_attempt, 1))) AS _selection_jobs,
                    MAX(CASE WHEN c.identity_source = 'info' THEN 1 ELSE 0 END) AS identity_info
             FROM jobs j
             LEFT JOIN captures c ON c.run_id = j.run_id
@@ -6317,8 +6323,10 @@ class WorkflowExporter:
                     })),
                 }
             )
+        selection_note = ci_observe_selection.read_selections(os.path.join(CACHE_DIR, "trends.db"), page)
         return {
             "rows": page,
+            "selection_note": selection_note,
             "matched": matched,
             "truncated": truncated,
             "window_from": window_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -6561,6 +6569,15 @@ class WorkflowExporter:
 
         return ci_observe_history.history_document(
             os.path.join(CACHE_DIR, self.CIOBS_TRENDS_FILE), DB_FILE, params
+        )
+
+    def get_ci_observe_quarantine_json(self, params):
+        """The /api/ci-observe/quarantine document: each quarantined test with its recent pass rate and whether it
+        can leave the list. The query lives in ci_observe_quarantine.py."""
+        import ci_observe_quarantine
+
+        return ci_observe_quarantine.quarantine_document(
+            os.path.join(CACHE_DIR, self.CIOBS_TRENDS_FILE), params
         )
 
     def get_ci_observe_jobs_json(self, params):
@@ -7628,6 +7645,19 @@ class ExporterHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/ci-observe/history":
             params = parse_qs(parsed.query, keep_blank_values=True)
             data = self.exporter.get_ci_observe_history_json(params)
+            payload = json.dumps(data, default=str)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        # GET /api/ci-observe/quarantine?min_runs=<n>&quiet_days=<n>
+        # Each entry of the quarantine list with its stored runs: pass rate over 7, 14 and 30 days, the last
+        # failure and a verdict (ready to leave the list, failing, too few runs, no data, not tracked).
+        elif parsed.path == "/api/ci-observe/quarantine":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            data = self.exporter.get_ci_observe_quarantine_json(params)
             payload = json.dumps(data, default=str)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

@@ -782,6 +782,8 @@ if [[ "${MODE}" == "update-central" ]]; then
     # The E2E run list + capture verdict behind /api/ci-observe/runs.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
        "${MONITORING_HOME}/scripts/ci_observe_runs.py"
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_selection.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
        "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
     # The per-test rollup the ci-observe Trends dashboard reads (trends.db).
@@ -793,6 +795,9 @@ if [[ "${MODE}" == "update-central" ]]; then
     # behind /api/ci-observe/history. workflow-exporter.py imports it.
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
        "${MONITORING_HOME}/scripts/ci_observe_history.py"
+    # Each quarantined test with its recent pass rate (/api/ci-observe/quarantine).
+    cp "${MONITORING_REPO_DIR}/scripts/ci_observe_quarantine.py" \
+       "${MONITORING_HOME}/scripts/ci_observe_quarantine.py"
     cp "${MONITORING_REPO_DIR}/scripts/ci_observe_prs.py" \
        "${MONITORING_HOME}/scripts/ci_observe_prs.py"
     chmod +x "${MONITORING_HOME}/scripts/ci_observe_prs.py"
@@ -1106,10 +1111,14 @@ cp "${MONITORING_REPO_DIR}/scripts/ci_observe_run_evidence.py" \
    "${MONITORING_HOME}/scripts/ci_observe_run_evidence.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_runs.py" \
    "${MONITORING_HOME}/scripts/ci_observe_runs.py"
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_selection.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_selection.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_capture_view.py" \
    "${MONITORING_HOME}/scripts/ci_observe_capture_view.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_history.py" \
    "${MONITORING_HOME}/scripts/ci_observe_history.py"
+cp "${MONITORING_REPO_DIR}/scripts/ci_observe_quarantine.py" \
+   "${MONITORING_HOME}/scripts/ci_observe_quarantine.py"
 cp "${MONITORING_REPO_DIR}/scripts/ci_observe_phases.py" \
    "${MONITORING_HOME}/scripts/ci_observe_phases.py"
 # The root-cause fingerprint core the trends and logs passes import.

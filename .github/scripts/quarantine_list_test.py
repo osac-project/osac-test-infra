@@ -19,6 +19,28 @@ LIST = Path(__file__).resolve().parents[2] / "quarantine" / "quarantine.yml"
 REQUIRED = ("suite", "test", "ticket", "owner", "since")
 SUITE = re.compile(r"^(go-unit:[A-Za-z0-9_./-]+|it-[a-z-]+|e2e)$")
 TICKET = re.compile(r"^OSAC-\d+$")
+# The teams that may own a quarantined test: the working groups of the organization, by team name (as in CODEOWNERS and
+# the review requests). A new team is added here in the pull request that needs it. Only this test checks it: osac's gate
+# reads the owner as text, because a list it refused would quarantine nothing.
+OWNERS = frozenset(
+    {
+        "wg-architecture",
+        "wg-bmaas",
+        "wg-caas",
+        "wg-connectivity",
+        "wg-core",
+        "wg-e2e",
+        "wg-enclave",
+        "wg-infra",
+        "wg-maas",
+        "wg-metering",
+        "wg-qe",
+        "wg-soln-eng",
+        "wg-storage",
+        "wg-ui",
+        "wg-vmaas",
+    }
+)
 
 
 class StrictLoader(yaml.SafeLoader):
@@ -87,6 +109,8 @@ def problems(document: object, today: datetime.date | None = None) -> list[str]:
             continue
         if not SUITE.match(str(item["suite"])):
             found.append(f"{where} suite {item['suite']!r} is not go-unit:<dir>, it-<suite> or e2e")
+        if str(item["owner"]) not in OWNERS:
+            found.append(f"{where} owner {item['owner']!r} is not a working group team: one of {', '.join(sorted(OWNERS))}")
         if not TICKET.match(str(item["ticket"])):
             found.append(f"{where} ticket must look like OSAC-1234, got {item['ticket']!r}")
         since = item["since"]
@@ -107,7 +131,7 @@ def problems(document: object, today: datetime.date | None = None) -> list[str]:
 
 
 def entry(**changes: object) -> dict:
-    return {"suite": "e2e", "test": "tests/e2e/a.py::test_x", "ticket": "OSAC-1", "owner": "team-a", "since": "2026-12-01", **changes}
+    return {"suite": "e2e", "test": "tests/e2e/a.py::test_x", "ticket": "OSAC-1", "owner": "wg-core", "since": "2026-12-01", **changes}
 
 
 class QuarantineList(unittest.TestCase):
@@ -128,12 +152,29 @@ class QuarantineList(unittest.TestCase):
             "suite": ({"version": 1, "tests": [entry(suite="caas")]}, "suite"),
             "date": ({"version": 1, "tests": [entry(since="12/01/2026")]}, "YYYY-MM-DD"),
             "future": ({"version": 1, "tests": [entry(since="2027-01-01")]}, "future"),
+            "owner": ({"version": 1, "tests": [entry(owner="Metering")]}, "not a working group team"),
+            "owner team": ({"version": 1, "tests": [entry(owner="team-fulfillment")]}, "not a working group team"),
             "unknown": ({"version": 1, "tests": [entry(extra=1)]}, "unknown keys"),
             "repeat": ({"version": 1, "tests": [entry(), entry()]}, "repeats"),
         }
         for name, (document, expected) in cases.items():
             with self.subTest(name):
                 self.assertTrue(any(expected in line for line in problems(document, today)), problems(document, today))
+
+    def test_every_working_group_team_is_an_owner_and_only_by_its_team_name(self) -> None:
+        for owner in sorted(OWNERS):
+            with self.subTest(owner):
+                self.assertTrue(owner.startswith("wg-"))
+                self.assertEqual(problems({"version": 1, "tests": [entry(owner=owner)]}), [])
+        for owner in ("vmaas", "WG-VMAAS", "wg-vmaas ", "metering", "wg-leads", ""):
+            with self.subTest(owner):
+                self.assertNotEqual(problems({"version": 1, "tests": [entry(owner=owner or "x")]}), [])
+
+    def test_the_owner_of_every_group_of_the_quarantine_dashboard_can_be_written(self) -> None:
+        """The dashboard (monitoring/.../autopilot-quarantine.json) counts the entries by the working group of the owner:
+        bmaas, vmaas, core, maas, networking, storage, caas, metering and infra. networking is the wg-connectivity team."""
+        teams = {f"wg-{group}" for group in ("bmaas", "vmaas", "core", "maas", "connectivity", "storage", "caas", "metering", "infra")}
+        self.assertEqual(teams - OWNERS, set())
 
     def test_a_repeated_key_is_refused(self) -> None:
         text = "version: 1\ntests:\n  - suite: e2e\n    test: narrow\n    test: '*'\n"

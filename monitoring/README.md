@@ -569,10 +569,12 @@ Observe — Test history**, **CI Observe — Pull requests**, **CI Observe — R
 and **CI Observe — E2E run**. See
 [`ci-observe/README.md`](ci-observe/README.md) for the reader guide and
 [`ci-observe/observability.md`](ci-observe/observability.md) for the design
-rules, current gaps and roadmap. **Autopilot** holds two pages for the
-Autopilot service: **Autopilot — Service** (its health, work, merges and cost)
-and **Autopilot — Resources** (the CPU and memory its task has and uses, and
-how many tasks run).
+rules, current gaps and roadmap. **Autopilot** holds four pages for the
+Autopilot service: **Autopilot — Service** (its health, work, merges and cost),
+**Autopilot — Resources** (the CPU and memory its task has and uses, and
+how many tasks run), **Autopilot — Quarantined tests** (the quarantine list by
+working group, over time) and **Autopilot — Quarantine trends** (how each
+quarantined test has been doing, and which can leave the list).
 
 While Autopilot is not released, restrict its folder by hand, once: as a
 Grafana admin open **Dashboards → Autopilot → Folder actions → Manage

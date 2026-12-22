@@ -70,6 +70,13 @@ test-bmaas:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/networking/bmaas/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-networking.xml
 
+# -n 0 keeps the BMH-consuming sanity tests serial. Every test drives a full BMI
+# lifecycle against real Ironic, so the Netris suite running this target needs a
+# much larger step timeout than the others (test-timeout-minutes).
+test-bmaas-sanity:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/bmaas/sanity/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-sanity.xml
+
 OSAC_MONO_DIR ?= /opt/osac
 
 # full-ci enables all services. Run regular E2E plus the stretched test, serially.

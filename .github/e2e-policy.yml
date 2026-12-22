@@ -48,6 +48,16 @@ jobs:
     suite: bmaas-netris
     workflow: e2e-pr-bmaas-netris.yml  # a run of its own, started by the decision
     filters: [netris-infra]  # a change to the Netris backend (it also runs in the merge queue: e2e-queue.yml)
+  # Manual-only forever: the checkbox or /test bmaas-sanity-netris starts it, it
+  # is never selected automatically and never counts in the required E2E total,
+  # so a failure cannot block a pull request. Nightly regression coverage comes
+  # from e2e-bmaas-sanity-netris-full-install-caller.yml (03:12 UTC).
+  e2e-bmaas-sanity-netris:
+    kind: e2e
+    check: "E2E / BMaaS Sanity Netris Full Install"
+    suite: bmaas-sanity-netris
+    workflow: e2e-pr-bmaas-sanity-netris.yml  # a run of its own, started by the decision
+    manual_only: true
   e2e-bmaas-agentless:
     kind: e2e
     check: "E2E / BMaaS Agentless-Net Full Install"

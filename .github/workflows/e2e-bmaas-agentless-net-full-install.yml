@@ -281,9 +281,17 @@ jobs:
   # the suite id (`.github/e2e-policy.yml`) and that id must stay in the
   # workflow's deepest job for osac-ci to attribute the run. Renaming it would
   # break the check line.
+  # "Re-run failed jobs" re-runs only the failed job; provision (which
+  # succeeded) keeps its label, naming the torn-down runner from the first
+  # attempt. Fall back to the orchestrator then; the guard step fails fast
+  # with the recovery. "Re-run all jobs" re-provisions, and the label always
+  # ends in '-<run_attempt>', so the normal path is unchanged.
   e2e:
     needs: [provision, push-secrets]
-    runs-on: ${{ needs.provision.outputs.runner-label }}
+    runs-on: >-
+      ${{ endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+          && needs.provision.outputs.runner-label
+          || inputs.orchestrator-runner-label }}
     # The JIT provisioner defaults SSH_USER to root, and start-runner uses it
     # for the Actions service. Host bridge and ledger operations therefore run
     # with root privileges on this one-shot EC2 runner.
@@ -301,6 +309,15 @@ jobs:
       DEPLOY_LOG: /tmp/agentless-net-deploy.log
 
     steps:
+      # A "Re-run failed jobs" attempt landed here on the orchestrator (see
+      # runs-on): the ephemeral runner for this attempt was never provisioned,
+      # so fail fast instead of waiting forever for the torn-down one.
+      - name: Refuse a stale failed-jobs retry
+        if: ${{ !endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt)) }}
+        run: |
+          echo "::error::'Re-run failed jobs' re-ran only this job; the suite's ephemeral lab was provisioned in an earlier attempt and was torn down afterwards."
+          echo "::error::Use 'Re-run all jobs' to provision a fresh lab and re-run the suite."
+          exit 1
       - name: Checkout the revision under test
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -682,7 +699,7 @@ jobs:
           rm -f "${RUNNER_TEMP}/agentless-config-secret-values.json"
 
       - name: Gather EC2 runner artifacts
-        if: always()
+        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-ec2-runner-artifacts
 
   teardown:

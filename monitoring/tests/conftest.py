@@ -51,6 +51,12 @@ def history():
 
 
 @pytest.fixture(scope="session")
+def quarantine():
+    """The quarantine trends of ci-observe (a plain module, no metrics)."""
+    return _load("ci_observe_quarantine", "ci_observe_quarantine.py")
+
+
+@pytest.fixture(scope="session")
 def prs():
     """The pull-request backfill module (a plain module, no metrics)."""
     return _load("ci_observe_prs", "ci_observe_prs.py")

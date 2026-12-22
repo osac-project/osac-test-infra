@@ -131,6 +131,40 @@ tests:
       - expr: 'sum(autopilot_quarantine_tests) or (vector(0) and on() (max(autopilot_quarantine_list_ok) == 1))'
         eval_time: 3m
         exp_samples: []
+  # The "Tests quarantined" stat of the quarantined tests dashboard, with every group chosen (Grafana puts .+ where
+  # the page says $group): the groups all exist at 0, so a zero is a list that was read, and nothing before that.
+  - interval: 1m
+    input_series:
+      - series: 'autopilot_quarantine_list_read_timestamp_seconds{job="autopilot", instance="a"}'
+        values: '1700000000x5'
+      - series: 'autopilot_quarantine_group_tests{job="autopilot", instance="a", group="vmaas"}'
+        values: '2x5'
+      - series: 'autopilot_quarantine_group_tests{job="autopilot", instance="a", group="bmaas"}'
+        values: '0x5'
+      - series: 'autopilot_quarantine_group_tests{job="autopilot", instance="a", group="other"}'
+        values: '1x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_group_tests{group=~".+"}) and on() (max(autopilot_quarantine_list_read_timestamp_seconds) > 0)'
+        eval_time: 3m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: 'sum(autopilot_quarantine_group_tests{group=~"bmaas"}) and on() (max(autopilot_quarantine_list_read_timestamp_seconds) > 0)'
+        eval_time: 3m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+  - interval: 1m
+    input_series:
+      # just started, the list not read yet: every group is exported at 0, and that is not a count
+      - series: 'autopilot_quarantine_list_read_timestamp_seconds{job="autopilot", instance="new"}'
+        values: '0x5'
+      - series: 'autopilot_quarantine_group_tests{job="autopilot", instance="new", group="vmaas"}'
+        values: '0x5'
+    promql_expr_test:
+      - expr: 'sum(autopilot_quarantine_group_tests{group=~".+"}) and on() (max(autopilot_quarantine_list_read_timestamp_seconds) > 0)'
+        eval_time: 3m
+        exp_samples: []
   # The Autopilot service: healthy, then not answering, then stuck, with its counters.
   - interval: 1m
     input_series:

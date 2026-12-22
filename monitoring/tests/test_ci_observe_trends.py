@@ -308,6 +308,42 @@ class TestParseJunitOutcomes:
         assert cases[0]["test_id"] == "tests/e2e/networking/vmaas/test_vm::test_pass"
         assert cases[0]["duration_s"] == 1.5
 
+    def test_a_quarantined_expected_failure_is_a_failed_run_and_an_unexpected_pass_is_a_pass(self, trends):
+        """pytest writes the failure of a quarantined test as a skipped pytest.xfail; dropping it left only the
+        passes, so a quarantined test looked 100% green. The other skipped tests stay out of both counts."""
+        quarantined = (
+            '<testcase classname="tests.e2e.vmaas.sanity.test_x.TestY" name="test_z" time="1.5">'
+            '<skipped type="pytest.xfail" message="quarantined OSAC-8180 (wg-vmaas)"/></testcase>'
+        )
+        other_xfail = (
+            '<testcase name="known" time="0.1"><skipped type="pytest.xfail" message="reason: bug 12"/></testcase>'
+        )
+        impostor = (  # not the marker of the osac quarantine: a skip that happens to say the word
+            '<testcase name="skip_q" time="0.1"><skipped type="pytest.skip" message="quarantined elsewhere"/></testcase>'
+        )
+        cases, reason = trends.parse_junit_outcomes(
+            [("junit.xml", junit(quarantined, other_xfail, impostor, passing("xpassed")))]
+        )
+        assert reason is None
+        by_name = {c["test_id"].split("::")[1]: c for c in cases}
+        assert set(by_name) == {"test_z", "xpassed"}, "another xfail and a skip are not runs"
+        failed = by_name["test_z"]
+        assert failed["passed"] is False and failed["duration_s"] == 1.5
+        assert failed["message"] == "expected failure: quarantined OSAC-8180 (wg-vmaas)"
+        assert by_name["xpassed"]["passed"] is True
+
+    def test_a_quarantined_failure_is_stored_as_a_failed_row(self, trends):
+        quarantined = (
+            '<testcase classname="tests.e2e.vmaas.sanity.test_x.TestY" name="test_z" time="1">'
+            '<skipped type="pytest.xfail" message="quarantined OSAC-8180 (wg-vmaas)"/></testcase>'
+        )
+        cases, _ = trends.parse_junit_outcomes([("junit.xml", junit(quarantined))])
+        run = {"day": "2026-12-19", "repo": "o/r", "workflow": "E2E", "source_sha": "a" * 40, "run_id": 1,
+               "created_at": "2026-12-19T10:00:00Z", "cases": cases}
+        (row,) = trends.test_run_rows([run])
+        assert row["passed"] == 0 and row["test_key"] == "tests.e2e.vmaas.sanity.test_x::TestY::test_z"
+        assert row["message"].startswith("expected failure: quarantined OSAC-8180")
+
     def test_a_skipped_test_is_neither_pass_nor_failure(self, trends):
         cases, _ = trends.parse_junit_outcomes(
             [("junit.xml", junit(passing("a"), f'<testcase name="b" time="0.1"><skipped/></testcase>'))]
