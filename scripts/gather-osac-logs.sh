@@ -520,10 +520,29 @@ while IFS= read -r ns; do
             > "$MGMT_CLUSTER_DIR/namespaces/$ns/${resource%%/*}.json" \
             2>> "$MGMT_CLUSTER_DIR/namespaces/$ns/${resource%%/*}-errors.txt" || true
     done
-done < <(jq -r '[.items[]?.status.clusterReference |
-    select(.namespace and .hostedClusterName) |
-    .namespace, (.namespace + "-" + .hostedClusterName)] | unique[]' \
-    "$MGMT_CLUSTER_DIR/clusterorders.json" 2>> "$MGMT_CLUSTER_DIR/clusterorders-errors.txt")
+done < <(
+    {
+        jq -r '.items[]?.status.clusterReference |
+            select(.namespace and .hostedClusterName) |
+            .namespace, (.namespace + "-" + .hostedClusterName)' \
+            "$MGMT_CLUSTER_DIR/clusterorders.json" 2>> "$MGMT_CLUSTER_DIR/clusterorders-errors.txt" || true
+        # OSAC names working namespaces <order-namespace>-<order-name> and labels
+        # them with the order name. The CaaS templates also use it for the HostedCluster.
+        # Keep optional namespace lookup errors out of the failure summary.
+        capture_with_timeout "CaaS namespace discovery" 5s oc get namespaces -o json --request-timeout=4s \
+            2>/dev/null \
+            | jq -r --arg parent "$E2E_NAMESPACE" '
+                [.items[]?.metadata] as $namespaces |
+                [$namespaces[] | select(.labels["hypershift.openshift.io/hosted-control-plane"] == "true") | .name]
+                    as $control_planes |
+                $namespaces[] |
+                (.labels["osac.openshift.io/cluster-order"] // "") as $order |
+                select(.labels["app.kubernetes.io/name"] == "osac-operator" and
+                    $order != "" and .name == ($parent + "-" + $order)) |
+                .name, ((.name + "-" + ($order | gsub("[.]"; "-"))) | select(IN($control_planes[])))' \
+                2>/dev/null || true
+    } | sort -u
+)
 
 echo "Collecting agent status..."
 AGENT_NAMESPACE="${OSAC_AGENT_NAMESPACE:-${E2E_NAMESPACE}}"
