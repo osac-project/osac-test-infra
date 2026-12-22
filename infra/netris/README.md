@@ -181,6 +181,7 @@ cluster roles.
 | Target | Description | Time |
 |--------|-------------|------|
 | `make setup-caas` | Prepare BMaaS worker VMs, register worker types, DiskImage, Netris ExternalIPPool, and catalog | ~30 min |
+| `make setup-caas-sanity` | Prepare at least two `ci-worker-bm` workers and export the OSAC sanity suite inputs | Not measured |
 | `make deploy-caas` | Create the CaaS catalog cluster with one `ci-worker` BareMetalInstanceType | ~60 min |
 | `make setup-maas` | Configure all three BMaaS worker VMs as 10 vCPU / 20GiB `g5` hosts; deploy-maas requests two | ~30 min |
 | `make deploy-maas` | Create the MaaS catalog cluster with two `g5` BareMetalInstanceTypes and template defaults | ~60 min |
@@ -224,6 +225,7 @@ The test-suite targets are:
 | `TEST_SUITE` | Make target | OSAC test path |
 |---|---|---|
 | `caas` | `test-caas` | `tests/e2e/caas/` |
+| `caas-sanity` | `test-caas-sanity` | `tests/e2e/caas/sanity/` |
 | `maas` | `test-maas` | Dedicated OSAC path, when it exists |
 | `vmaas` | `test-vmaas` | `tests/e2e/networking/vmaas/test_vmaas_networking.py`, then its billing files |
 | `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/` |
@@ -238,11 +240,44 @@ The PR E2E commands use the same split:
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
 | `/test bmaas-sanity-netris` | `bmaas` | `bmaas-sanity` | `bmaas-ci` | `E2E / BMaaS Sanity Netris Full Install` |
+| `/test caas-sanity-netris` | `caas` | `caas-sanity` | `caas-ci` | `E2E / CaaS Sanity Netris Full Install` |
 | `/test netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / Netris VAST Full Install` |
 
 `netris-vast` is manual-only in the policy (checkbox or `/test netris-vast`) and also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC); no pull request runs it automatically.
 
 `bmaas-sanity-netris` is manual-only in the policy (checkbox or `/test bmaas-sanity-netris`) and never blocks a pull request; it also runs nightly at 03:12 UTC from `e2e-bmaas-sanity-netris-full-install-caller.yml`.
+
+`caas-sanity-netris` is also manual-only and never joins the required `E2E`
+total or the merge queue. Use its checkbox or `/test caas-sanity-netris`; its
+nightly caller is `e2e-caas-sanity-netris-full-install-caller.yml` at 03:27 UTC.
+It reuses `e2e-bmaas-netris-full-install.yml` with `DEPLOY_SUITE=caas` and
+`TEST_SUITE=caas-sanity`. The dedicated `setup-caas-sanity` backend target
+prepares the `ci-worker-bm` instance type and two workers for the OSAC sanity
+suite, then exports the resolved cluster template and version into `.env.infra`.
+The existing `setup-caas` defaults stay available for other CaaS selections.
+At least two configured worker hosts are required so the lifecycle test can
+scale from one worker to two. Sanity uses the production
+`osac.templates.ocp_small` template and the version resolved during setup;
+it needs no separate CI VIP setting. The setup checks the pull-secret and SSH
+public-key files before preparing the workers and exports their test paths.
+
+Against an existing CaaS lab, run from the repository root:
+
+```bash
+make -C infra/netris setup-caas-sanity
+make run-tests INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas-sanity
+```
+
+The CaaS sanity test step starts with an unmeasured 180 minute trial budget.
+Its job allows 540 minutes: setup step limits total 300 minutes, tests allow
+180, diagnostics allow 30, and the remaining 30 cover other steps and artifacts.
+Including provisioning (120), secret staging (15) and teardown (10), job limits
+total 685 minutes. This leaves 35 minutes for queueing below the unchanged
+720 minute EC2 orphan age cap; the actual instance starts partway through
+provisioning. Long orchestrator queues can still consume that margin. Measure
+the first runs before changing these limits. A failed-jobs-only retry refuses
+the previous attempt's terminated runner; use **Re-run all jobs** or the slash
+command to provision a fresh lab. Only scheduled failures send Slack alerts.
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
@@ -264,7 +299,9 @@ The variables select different parts of the run:
   `DEPLOY_SUITE`; use `TEST_SUITE=stretched` with `DEPLOY_SUITE=full` to run only the
   shared-subnet VMaaS↔BMaaS test against a full-ci deployment, or
   `TEST_SUITE=bmaas-sanity` with `DEPLOY_SUITE=bmaas` to run only the BMaaS
-  sanity suite.
+  sanity suite. `TEST_SUITE=caas-sanity` selects only `tests/e2e/caas/sanity/`;
+  prepare it with `make -C infra/netris setup-caas-sanity` after deploying
+  `DEPLOY_SUITE=caas`.
 - `EXTRA_VARS=...` passes Ansible variables, such as the image overrides and
   `osac_branch` below. Common overrides are shown below; the [target reference](targets.md)
   lists all supported variables and which targets consume them.

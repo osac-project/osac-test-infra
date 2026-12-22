@@ -2,7 +2,7 @@ REPORTS_DIR ?= reports
 
 # DEPLOY_SUITE selects what is deployed; TEST_SUITE selects the OSAC tests and
 # defaults to the same name. See infra/netris/targets.md.
-.PHONY: test lint format test-vmaas test-stretched test-caas test-caas-networking \
+.PHONY: test lint format test-vmaas test-stretched test-caas test-caas-sanity test-caas-networking \
         test-caas_networking test-maas test-maas-networking test-maas_networking \
         test-storage test-vmaas-storage test-bmaas test-metering test-references test-full
 
@@ -60,6 +60,11 @@ test-stretched:
 test-caas:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/caas/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/caas.xml
+
+# A lifecycle scales from one worker to two; keep the host-consuming tests serial.
+test-caas-sanity:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/caas/sanity/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/caas-sanity.xml
 
 test-storage:
 	mkdir -p $(REPORTS_DIR)

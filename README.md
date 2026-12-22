@@ -104,6 +104,7 @@ The test targets run pytest from the OSAC mono-repo checkout. Set
 | Target | OSAC test path | Selection |
 |---|---|---|
 | `test-caas` | `tests/e2e/caas/` | CaaS E2E tests |
+| `test-caas-sanity` | `tests/e2e/caas/sanity/` | Serial CaaS sanity suite against a CaaS deployment |
 | `test-vmaas` | `tests/e2e/networking/vmaas/` | VMaaS networking tests; one ordered module, then the billing files, never filtered with `TEST` |
 | `test-bmaas` | `tests/e2e/networking/bmaas/` | BMaaS networking tests |
 | `test-bmaas-sanity` | `tests/e2e/bmaas/sanity/` | BMaaS sanity suite: BMI lifecycle, restart, metering |

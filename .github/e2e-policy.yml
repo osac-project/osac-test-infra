@@ -58,6 +58,14 @@ jobs:
     suite: bmaas-sanity-netris
     workflow: e2e-pr-bmaas-sanity-netris.yml  # a run of its own, started by the decision
     manual_only: true
+  # Opt-in PR coverage only; the nightly caller provides independent coverage.
+  # This suite never joins the required E2E total or the merge queue.
+  e2e-caas-sanity-netris:
+    kind: e2e
+    check: "E2E / CaaS Sanity Netris Full Install"
+    suite: caas-sanity-netris
+    workflow: e2e-pr-caas-sanity-netris.yml
+    manual_only: true
   e2e-bmaas-agentless:
     kind: e2e
     check: "E2E / BMaaS Agentless-Net Full Install"

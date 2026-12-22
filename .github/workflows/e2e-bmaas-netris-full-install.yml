@@ -1,5 +1,6 @@
 ---
-name: E2E BMaaS Netris Full Install
+# Shared by the BMaaS and CaaS sanity Netris callers; keep this path stable for existing callers.
+name: E2E BMaaS and CaaS Netris Full Install
 
 permissions:
   contents: read
@@ -8,7 +9,7 @@ on:
   workflow_call:
     inputs:
       deploy-suite:
-        description: "Deployment scenario to provision"
+        description: "Deployment scenario to provision: bmaas or caas (CaaS sanity only)"
         required: false
         type: string
         default: "bmaas"
@@ -163,6 +164,28 @@ jobs:
           echo "::error::pr-number and pr-sha must be supplied together."
           exit 1
 
+      - name: Validate Netris suite selection
+        shell: bash
+        env:
+          DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+          TEST_TIMEOUT_MINUTES: ${{ inputs.test-timeout-minutes }}
+        run: |
+          case "${DEPLOY_SUITE}" in
+            bmaas) ;;
+            caas)
+              [[ "${TEST_SUITE}" == caas-sanity ]] || {
+                echo "::error::The CaaS Netris workflow requires test-suite: caas-sanity."
+                exit 1
+              }
+              [[ "${TEST_TIMEOUT_MINUTES}" =~ ^[1-9][0-9]{0,2}$ ]] && (( TEST_TIMEOUT_MINUTES <= 180 )) || {
+                echo "::error::CaaS test-timeout-minutes must be an integer from 1 to 180 to stay within the runner lifetime."
+                exit 1
+              }
+              ;;
+            *) echo "::error::Unsupported Netris deployment scenario: ${DEPLOY_SUITE}"; exit 1 ;;
+          esac
+
       - name: Authorize fork PR
         if: inputs.fork-pr-author-association != ''
         uses: ./.github/actions/authorize-fork-pr
@@ -206,7 +229,7 @@ jobs:
     permissions:
       contents: read
     with:
-      run-key: bmaas-netris  # the merge queue runs both Netris suites in one run: their runners must not share a name
+      run-key: ${{ inputs.deploy-suite }}-netris  # suites in one workflow run must have separate runners
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
@@ -222,7 +245,7 @@ jobs:
     permissions:
       contents: read
     env:
-      KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-bmaas-netris-${{ github.run_attempt }}
+      KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-${{ inputs.deploy-suite }}-netris-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -309,7 +332,7 @@ jobs:
           QUAY_PASSWORD: ${{ steps.vault-secrets.outputs.QUAY_PASSWORD }}
           AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license.zip
           PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret.json
-          LAB_NAME: ci-${{ github.run_id }}-bmaas  # one lab per suite: two labs of one name collide in DNS
+          LAB_NAME: ci-${{ github.run_id }}-${{ inputs.deploy-suite }}  # deployment scenarios must not share DNS names
         run: |
           export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
           ./scripts/ec2-runner/push-netris-secrets.sh
@@ -337,7 +360,12 @@ jobs:
       ${{ endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
           && needs.provision.outputs.runner-label
           || inputs.orchestrator-runner-label }}
-    timeout-minutes: 360
+    # CaaS: setup step caps total 300m, tests 180m and diagnostics 30m, with
+    # 30m for checkout, image-build startup and artifacts. The full instance
+    # path is bounded by 120m provision + 15m secrets + 540m here + 10m teardown
+    # = 685m, below the watchdog's 720m age cap before queueing (and provision
+    # starts before the instance's LaunchTime). BMaaS keeps its existing cap.
+    timeout-minutes: ${{ inputs.deploy-suite == 'caas' && 540 || 360 }}
     permissions:
       contents: read
     env:
@@ -350,9 +378,11 @@ jobs:
       # so fail fast instead of waiting forever for the torn-down one.
       - name: Refuse a stale failed-jobs retry
         if: ${{ !endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt)) }}
+        env:
+          PR_SUITE: ${{ inputs.deploy-suite == 'caas' && 'caas-sanity-netris' || inputs.test-suite == 'bmaas-sanity' && 'bmaas-sanity-netris' || 'bmaas-netris' }}
         run: |
           echo "::error::'Re-run failed jobs' re-ran only this job; the suite's ephemeral lab was provisioned in an earlier attempt and was torn down afterwards."
-          echo "::error::Use 'Re-run all jobs' to provision a fresh lab, or comment /test bmaas-netris on the pull request."
+          echo "::error::Use 'Re-run all jobs' to provision a fresh lab, or comment /test ${PR_SUITE} on the pull request."
           exit 1
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -407,7 +437,7 @@ jobs:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
         run: |
           case "${DEPLOY_SUITE}" in
-            bmaas) ;;
+            bmaas|caas) ;;
             *) echo "::error::Unsupported Netris deployment scenario: ${DEPLOY_SUITE}"; exit 1 ;;
           esac
           if ! command -v jq >/dev/null 2>&1; then
@@ -515,7 +545,7 @@ jobs:
 
       - name: Prepare OSAC checkout
         id: prepare-osac
-        timeout-minutes: 90
+        timeout-minutes: ${{ inputs.deploy-suite == 'caas' && 15 || 90 }}
         shell: bash
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
@@ -532,7 +562,7 @@ jobs:
           installer-directory: /opt/osac/osac-installer
 
       - name: Deploy OSAC
-        timeout-minutes: 90
+        timeout-minutes: ${{ inputs.deploy-suite == 'caas' && 45 || 90 }}
         shell: bash
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
@@ -545,8 +575,14 @@ jobs:
         timeout-minutes: 60
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          TEST_SUITE: ${{ inputs.test-suite || inputs.deploy-suite }}
           EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
-        run: make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+        run: |
+          if [[ "${DEPLOY_SUITE}:${TEST_SUITE}" == caas:caas-sanity ]]; then
+            make -C infra/netris setup-caas-sanity EXTRA_VARS="${EXTRA_VARS}"
+          else
+            make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+          fi
 
       - name: Run Netris E2E tests
         id: test
@@ -556,8 +592,12 @@ jobs:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
           TEST_SUITE: ${{ inputs.test-suite || inputs.deploy-suite }}
         run: |
-          # Keep the slow, flaky cross-tenant class out of this workflow.
-          make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE="${TEST_SUITE}" TEST='not TestCrossTenantBmaasNetworking'
+          # Keep the existing BMaaS networking exclusion confined to BMaaS.
+          test_filter=()
+          if [[ "${DEPLOY_SUITE}" == bmaas ]]; then
+            test_filter=(TEST='not TestCrossTenantBmaasNetworking')
+          fi
+          make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE="${TEST_SUITE}" "${test_filter[@]}"
 
       - name: Gather infra diagnostics
         if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
@@ -616,7 +656,7 @@ jobs:
         if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
         uses: ./.github/actions/gather-ec2-runner-artifacts
         with:
-          artifact-name: bmaas-netris-ec2-runner-logs  # one per suite: the merge queue runs both in one run
+          artifact-name: ${{ inputs.deploy-suite }}-netris-ec2-runner-logs
 
   teardown:
     needs: [provision, push-secrets, e2e]
@@ -625,7 +665,7 @@ jobs:
     permissions:
       contents: read
     with:
-      run-key: bmaas-netris  # the same as provision
+      run-key: ${{ inputs.deploy-suite }}-netris  # the same as provision
       instance-id: ${{ needs.provision.outputs.instance-id }}
       runner-id: ${{ needs.provision.outputs.runner-id }}
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
@@ -706,7 +746,7 @@ jobs:
         uses: ./.github/actions/notify-slack
         with:
           status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'warning' }}
-          workflow-name: "E2E BMaaS Netris Full Install"
+          workflow-name: ${{ inputs.deploy-suite == 'caas' && 'E2E CaaS Sanity Netris Full Install' || 'E2E BMaaS Netris Full Install' }}
           slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
           slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
           slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
