@@ -1,6 +1,6 @@
 ---
-name: E2E BMaaS Sanity Netris Full Install
-run-name: "E2E BMaaS Sanity Netris Full Install${{ inputs.pr-number != '' && format(' / PR #{0} @ {1}', inputs.pr-number, inputs.pr-sha) || '' }}"
+name: E2E BMaaS Sanity and Regression Netris Full Install
+run-name: "E2E BMaaS Sanity and Regression Netris Full Install${{ inputs.pr-number != '' && format(' / PR #{0} @ {1}', inputs.pr-number, inputs.pr-sha) || '' }}"
 
 permissions:
   contents: read
@@ -9,9 +9,10 @@ permissions:
 on:
   schedule:
     # Once a night, in the early-morning window the other manual-only suites
-    # use (netbox at 03:00, agentless-net at 03:15). The sanity suite holds a
-    # Netris metal box for about 2h40m; 03:12 keeps its start slot off the
-    # plain bmaas-netris ones (currently ten a day for flake hunting).
+    # use (netbox at 03:00, agentless-net at 03:15). The sanity and regression
+    # cohort holds a Netris metal box for about 4h50m, longer than the plain
+    # bmaas-netris slots are spaced (currently ten a day for flake hunting);
+    # 03:12 keeps its start slot off them.
     - cron: "12 3 * * *"
   workflow_dispatch:
     inputs:
@@ -74,8 +75,8 @@ jobs:
     uses: ./.github/workflows/e2e-bmaas-netris-full-install.yml
     with:
       deploy-suite: bmaas
-      test-suite: bmaas-sanity
-      test-timeout-minutes: 120
+      test-suite: bmaas-sanity-regression
+      test-timeout-minutes: 240
       # Periodic failures page the on-call; a run asked for by hand does not.
       notify-on-failure: ${{ github.event_name == 'schedule' }}
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}

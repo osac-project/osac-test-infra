@@ -228,6 +228,7 @@ The test-suite targets are:
 | `vmaas` | `test-vmaas` | `tests/e2e/networking/vmaas/test_vmaas_networking.py`, then its billing files |
 | `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/` |
 | `bmaas-sanity` | `test-bmaas-sanity` | `tests/e2e/bmaas/sanity/` |
+| `bmaas-sanity-regression` | `test-bmaas-sanity-regression` | `tests/e2e/bmaas/`, `-m "sanity or regression"` |
 | `full` | `test-full` | `tests/e2e/` minus `networking/vmaas` and `networking/bmaas`, serial |
 | `stretched` | `test-stretched` | `tests/e2e/networking/stretched/` |
 
@@ -242,7 +243,7 @@ The PR E2E commands use the same split:
 
 `netris-vast` is manual-only in the policy (checkbox or `/test netris-vast`) and also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC); no pull request runs it automatically.
 
-`bmaas-sanity-netris` is manual-only in the policy (checkbox or `/test bmaas-sanity-netris`) and never blocks a pull request; it also runs nightly at 03:12 UTC from `e2e-bmaas-sanity-netris-full-install-caller.yml`.
+`bmaas-sanity-netris` is manual-only in the policy (checkbox or `/test bmaas-sanity-netris`) and never blocks a pull request; the pull-request suite runs the sanity tier only. The nightly at 03:12 UTC from `e2e-bmaas-sanity-netris-full-install-caller.yml` runs the sanity and regression tiers (`bmaas-sanity-regression`).
 
 This table describes the root orchestration targets. Later backend-only target
 examples in this guide assume the working directory is `infra/netris/`; from
