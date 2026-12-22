@@ -1,0 +1,73 @@
+---
+- name: Set up the Netris CaaS sanity worker pool
+  hosts: all
+  gather_facts: false
+  vars:
+    # Both existing sanity tests request this name. Precreate it with the
+    # Netris fabric port rather than the generic test helper's ens5 default.
+    caas_baremetal_instance_type: ci-worker-bm
+    caas_worker_count: 2
+  pre_tasks:
+    - name: Require the worker type and capacity used by CaaS sanity
+      ansible.builtin.assert:
+        that:
+          - caas_baremetal_instance_type == 'ci-worker-bm'
+          - caas_worker_count | int >= 2
+          - caas_worker_count | int <= caas_worker_vm_patterns | length
+          - caas_worker_vcpu | int >= 4
+          - caas_worker_memory_mb | int >= 16384
+        fail_msg: CaaS sanity needs ci-worker-bm and at least two hosts with 4 vCPU and 16 GiB each.
+
+    - name: Include the CaaS sanity worker profile
+      ansible.builtin.set_fact:
+        caas_baremetal_instance_type_profiles: >-
+          {{ (caas_baremetal_instance_type_profiles
+              | rejectattr('name', 'equalto', 'ci-worker-bm') | list)
+             + [{'name': 'ci-worker-bm', 'title': 'CaaS Sanity Worker',
+                 'description': '4 vCPU / 16 GiB CaaS sanity worker',
+                 'cpu_cores': 4, 'memory_total_gb': 16}] }}
+
+    - name: Inspect CaaS test input files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - "{{ pull_secret_path }}"
+        - "{{ ssh_public_key_path }}"
+      register: _caas_sanity_input_files
+
+    - name: Require readable CaaS test input files
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - item.stat.size | default(0) | int > 0
+        fail_msg: "CaaS sanity input file is missing or empty: {{ item.item }}"
+      loop: "{{ _caas_sanity_input_files.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+  roles:
+    - prepare-caas-network
+    - prepare-caas-bmaas
+    - setup-caas
+  post_tasks:
+    # setup-caas has resolved this resource and verified its disk-image link.
+    # Passing the ID keeps the fixture from registering a different default.
+    - name: Publish prepared CaaS sanity configuration
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value | quote }}"
+        create: true
+        mode: "0644"
+      loop:
+        - key: OSAC_CLUSTER_VERSION
+          value: "{{ _caas_cluster_version_resource.id }}"
+        - key: OSAC_CLUSTER_TEMPLATE
+          value: "{{ caas_cluster_template }}"
+        - key: OSAC_PULL_SECRET_PATH
+          value: "{{ pull_secret_path }}"
+        - key: OSAC_SSH_PUBLIC_KEY_PATH
+          value: "{{ ssh_public_key_path }}"

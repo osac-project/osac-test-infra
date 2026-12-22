@@ -148,6 +148,7 @@ the root `make e2e` does not wire up.
 | `stretched` | `tests/e2e/networking/stretched/` | `full` |
 | `full` | `tests/e2e/` minus `networking/vmaas` and `networking/bmaas`, serial | `full` |
 | `caas` | `tests/e2e/caas/` | `caas`, `full` |
+| `caas-sanity` | `tests/e2e/caas/sanity/`, serial | `caas`; prepare with `setup-caas-sanity` |
 
 `maas`, `caas_networking`, `maas_networking`, `storage`, `metering` and
 `references` also exist as `test-<suite>` targets. `tests/e2e/networking/vmaas/`
@@ -167,6 +168,25 @@ The PR E2E commands use the same split:
 |---|---|---|---|---|
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
+| `/test caas-sanity-netris` | `caas` | `caas-sanity` | `caas-ci` | `E2E / CaaS Sanity Netris Full Install` |
+
+`caas-sanity-netris` is manual-only in PR policy and also runs nightly at
+03:27 UTC. Its CaaS deployment uses `setup-caas-sanity` to prepare the
+`ci-worker-bm` instance type, two workers, and the resolved cluster template
+and version consumed by sanity tests. The shared Netris workflow preserves
+the standard `setup-caas` path for other selections. The initial test timeout
+is 180 minutes and runtime on Netris has not been measured; the job is capped
+at 540 minutes and the full job limits total 685 minutes including provisioning,
+secret staging and teardown, below the existing 720 minute orphan age cap.
+At least two configured worker hosts are required for the scale-out scenario.
+The target retains `osac.templates.ocp_small`, uses the cluster version resolved
+by setup and checks the pull-secret and SSH public-key files; no CI-specific
+VIP setting is needed. From the repository root against an existing CaaS lab:
+
+```bash
+make -C infra/netris setup-caas-sanity
+make run-tests INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas-sanity
+```
 
 ## Make variables
 

@@ -308,6 +308,17 @@ setup-caas:
 	  -e 'osac_test_tenant_name=$(OSAC_TEST_TENANT_NAME)' \
 	  $(ANSIBLE_EXTRA)
 
+# CaaS sanity requests ci-worker-bm and scales to two workers. Its playbook
+# prepares that pool without changing the defaults for persistent lab clusters.
+setup-caas-sanity:
+	ansible-playbook playbooks/setup-caas-sanity.yml \
+	  -e 'caas_disk_image_name=$(CAAS_DISK_IMAGE_NAME)' \
+	  -e 'caas_disk_image_source_ref=$(CAAS_DISK_IMAGE_SOURCE_REF)' \
+	  -e 'caas_worker_vcpu=$(CAAS_WORKER_VCPU)' \
+	  -e 'caas_worker_memory_mb=$(CAAS_WORKER_MEMORY_MB)' \
+	  -e 'osac_test_tenant_name=$(OSAC_TEST_TENANT_NAME)' \
+	  $(ANSIBLE_EXTRA)
+
 deploy-caas:
 	ansible-playbook playbooks/deploy-caas.yml \
 	  -e 'caas_baremetal_instance_type=$(CAAS_BAREMETAL_INSTANCE_TYPE)' \
@@ -530,3 +541,5 @@ health-check:
         install-osac prep-osac run-osac-setup ingress-forward \
         connectivity vendor-update lint cleanup-dns \
         redeploy-fresh redeploy-continue deploy-jump disk-setup access-doc post-install health-check
+
+.PHONY: setup-caas-sanity
