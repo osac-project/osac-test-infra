@@ -643,7 +643,7 @@ host_bridge_state_is_pending() {
     owner="$(stat -c '%u' "$STATE_DIR")"
     mode="$(stat -c '%a' "$STATE_DIR")"
     if [[ "$owner" != "0" || ( "$mode" != "711" && ( "$EUID" -ne 0 || "$mode" != "700" ) ) ]]; then
-        echo "ERROR: cannot safely inspect bridge state in ${STATE_DIR}; rerun machine-init.sh runner-user." >&2
+        echo "ERROR: cannot safely inspect bridge state in ${STATE_DIR}; ensure it is root-owned mode 711 (or run teardown as root)." >&2
         return 2
     fi
     if [[ -e "$STATE_FILE" || -L "$STATE_FILE" || -s "$BRIDGE_STATE_FILE" || -L "$BRIDGE_STATE_FILE" ]]; then

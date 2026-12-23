@@ -42,7 +42,7 @@ acquire_agentless_host_lock() {
                 fi
             fi
         else
-            echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is missing; rerun machine-init.sh runner-user to initialize the shared lock." >&2
+            echo "ERROR: ${HOST_BRIDGE_LOCK_FILE} is missing; create it as root (mode 666, root-owned) before a non-root AgentlessNet deploy." >&2
             return 1
         fi
     fi
