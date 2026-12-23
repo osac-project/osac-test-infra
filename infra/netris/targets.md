@@ -327,7 +327,11 @@ The playbook shown is the direct backend Makefile entry point.
 | `destroy-infra` / `destroy-setup` | `playbooks/destroy-infra.yml` / `destroy-setup.yml` | `EXTRA_VARS`; teardown variables from the matching playbook/role. |
 | `destroy-caas` / `force-destroy-caas` | CaaS destroy playbooks | `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; `destroy-caas` deletes the named OSAC cluster and retains reusable BMaaS hosts, `force-destroy-caas` force-cleans stuck orders, removes worker BMHs, wipes worker VMs, and sweeps Netris orphans. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `destroy-bmaas` | `playbooks/destroy-bmaas.yml` | `EXTRA_VARS`; uses BMaaS and BMC variables. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
+<<<<<<< Updated upstream
 | `prepare-suite` | Runs `setup-<DEPLOY_SUITE>`, then `setup-storage` when the VAST appliance runs | `DEPLOY_SUITE`, `EXTRA_VARS`; the suite preparation that `make e2e` runs before pytest. Tenants are created by the pytest fixtures. The storage endpoint itself is not part of `make e2e`: deploy it between `deploy-osac` and `prepare-suite`. |
+=======
+| `prepare-suite` | Runs `setup-<DEPLOY_SUITE>`, then `setup-storage` and `setup-storage-csp` when the VAST appliance runs and `.env.infra` has `OSAC_E2E_STORAGE_ENABLED=true` | `DEPLOY_SUITE`, `EXTRA_VARS`; the suite preparation that `make e2e` runs before pytest. Tenants are created by the pytest fixtures. The storage endpoint itself is not part of `make e2e`: deploy it between `deploy-osac` and `prepare-suite`. |
+>>>>>>> Stashed changes
 | `deploy-suite` | `prepare-suite`, then the persistent deploy playbook | `DEPLOY_SUITE` (`caas`, `maas` or `bmaas`), `SUITE_STAGE`, `EXTRA_VARS`; prepares pytest tenants, Netris tenant networking and the persistent workloads on an installed lab. Unrelated to the `DEPLOY_SUITE` variable. |
 | `test-caas-networking`, `test-maas-networking` | Root `run-tests` with `TEST_SUITE=caas_networking` or `maas_networking` | Run dedicated OSAC suites when the OSAC path exists; fail otherwise. |
 | `gather-infra` | `playbooks/gather-infra.yml` | `DEPLOY_SUITE`, `KUBECONFIG`, `EXTRA_VARS`; collects backend and cluster diagnostics. |
@@ -345,7 +349,12 @@ The playbook shown is the direct backend Makefile entry point.
 | `push-golden` | `oras push` of the golden qcow2 and its `.meta` | `LAB_VAST_GOLDEN_REF` (required), `LAB_VAST_GOLDEN_IMAGE`; publishes the artifact `deploy-storage` pulls. |
 | `vast-ui-forward` | `deploy-storage.yml --tags lab_vast_ui` | `EXTRA_VARS`; reinstalls the `:9445` socat forward to the appliance UI on the lab host. |
 | `vast-vip-routes` | `deploy-storage.yml --tags lab_vast_vip_routes` | `EXTRA_VARS`; re-aligns the VIP policy routes once; the host timer repeats it every 60 s. |
+<<<<<<< Updated upstream
 | `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; registers the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and appends `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER` (only `test-vmaas-storage` maps them onto `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`). Needs the running appliance and an installed OSAC; `prepare-suite` runs it when the VM is up. |
+=======
+| `setup-storage` | `playbooks/setup-storage.yml` | `KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; checks the appliance runs and appends `OSAC_STORAGE_BACKEND_{NAME,PROVIDER,ENDPOINT,USERNAME,PASSWORD}` and `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER` (0600) for osac's E2E fixtures; it makes no osac calls. Only `test-vmaas-storage` maps the tier names onto `OSAC_STORAGE_TIER`/`OSAC_STORAGE_BLOCK_TIER`, so the fixtures create the tiers in that suite only. Needs the running appliance; `prepare-suite` runs it when the VM is up, with no check of the install.
+| `setup-storage-csp` | `playbooks/setup-storage-csp.yml` | `EXTRA_VARS`; prepares the CSP-side VAST objects the storage-tier suite's csp-managed tests consume: the pinned tenant (`lab_vast_csp_tenant`), its VIP pool, a BLOCK view and a tenant-scoped TENANT_ADMIN manager, then appends the suite's `OSAC_STORAGE_*` variables (0600). Idempotent: reuses a manager whose published password still authenticates; the array-side objects survive the suite's tenant teardown. `prepare-suite` runs it right after `setup-storage` under the same conditions. |
+>>>>>>> Stashed changes
 | `clean-netris` | `scripts/netris-orphan-sweep.py --preserve-external-ip-pool` | `config` (`netris_password`) or `NETRIS_PASSWORD`, `NETRIS_K3S_KUBECONFIG`; deletes tenant `osac-*` Netris objects and keeps `osac-pool-*`, so the installed cluster stays usable. |
 | `netris-orphan-sweep` | `scripts/netris-orphan-sweep.py` | Same inputs; also deletes `osac-pool-*`. `destroy-ocp` runs it, because a fresh install otherwise collides with the previous ExternalIPPool CIDR. |
 | `clean-vast` | `scripts/vast-orphan-sweep.py` | `LAB_VAST_DOMAIN`, `LAB_VAST_MGMT_IP`, `LAB_VAST_ADMIN_USER`, `LAB_VAST_ADMIN_PASSWORD`, `DRY_RUN`; deletes the OSAC-owned VAST objects and keeps the lab's own. Skipped when the appliance is not running. `destroy-ocp` runs the same script. |
@@ -588,6 +597,37 @@ The VMaaS and stretched tests reach guests through a helper Pod, not `virtctl`. 
 `stretched`, `full`; `vmaas` needs only `KUBECONFIG`, `OSAC_NAMESPACE`, `OSAC_VM_KUBECONFIG`). `setup-vmaas` adds `OSAC_NETRIS_VM_EXTERNAL_PATH_ENABLED=true` only when the `172.27.0.0/16`
 return path is acknowledged; only older osac checkouts read it.
 
+<<<<<<< Updated upstream
+=======
+### Lab facts exported for osac's E2E fixtures
+
+The setup roles export lab facts and do not call osac. osac's E2E session fixtures create the objects from these keys, and each fixture does nothing when its key is unset. Test-infra's Netris CI setup requires an osac checkout that contains these fixtures (osac#3057): older osac refs, such as release-0.5 until the backport lands and branches not rebased onto it, no longer get the pool, BMaaS catalog items, BMI type or VAST storage registration.
+
+| `.env.infra` key | Value | Written by | osac object created |
+|---|---|---|---|
+| `OSAC_EXTERNAL_IP_POOL` | `osac_external_ip_pool_name` (`netris-lab-public`) | `lab-external-ip-pool` (`setup-caas`, `setup-bmaas`, `setup-vmaas`) | routed ExternalIPPool, adopted when one with the same CIDR exists |
+| `OSAC_EXTERNAL_IP_POOL_CIDR` | `osac_external_ip_pool_cidr` (`198.51.100.24/29`) | `lab-external-ip-pool` | same pool |
+| `OSAC_BMI_INSTANCE_TYPE` | `bmaas_bmit_name` (`default`) | `setup-bmaas` | BMI type name (the root `shared_bmi_instance_type` fixture creates it in every suite, with the keys below) |
+| `OSAC_BMI_INSTANCE_TYPE_HOST_LABEL` | `osac.openshift.io/host-type=<bmaas_bmit_name>` | `setup-bmaas` | BMI type host label selector |
+| `OSAC_BMI_INSTANCE_TYPE_CORES` | `bmaas_vm_vcpu` (`4`) | `setup-bmaas` | BMI type CPU cores |
+| `OSAC_BMI_INSTANCE_TYPE_MEMORY_GB` | `bmaas_vm_memory_mb` in GiB (`8`) | `setup-bmaas` | BMI type memory |
+| `OSAC_BMI_NETWORK_INTERFACE` | `bmaas_provisioning_fabric_iface` (`eth9`) | `setup-bmaas` | BMI type network port |
+| `OSAC_STORAGE_BACKEND_NAME` | `osac_storage_backend_name` (`vast-lab`) | `setup-storage` | StorageBackend name |
+| `OSAC_STORAGE_BACKEND_PROVIDER` | `vast` | `setup-storage` | StorageBackend provider |
+| `OSAC_STORAGE_BACKEND_ENDPOINT` | `lab_vast_mgmt_ip` | `setup-storage` | StorageBackend endpoint (bare host) |
+| `OSAC_STORAGE_BACKEND_USERNAME` | `lab_vast_admin_user` | `setup-storage` | StorageBackend credentials |
+| `OSAC_STORAGE_BACKEND_PASSWORD` | `lab_vast_admin_password` | `setup-storage` (`no_log`, file mode 0600) | StorageBackend credentials |
+| `OSAC_VAST_NFS_TIER` / `OSAC_VAST_BLOCK_TIER` | `vast-nfs` / `vast-block` | `setup-storage` | NFS and BLOCK StorageTiers; only `test-vmaas-storage` maps them onto the `OSAC_STORAGE_TIER` / `OSAC_STORAGE_BLOCK_TIER` the fixtures read |
+| `OSAC_STORAGE_PROVIDERS` | `vast` | `setup-storage-csp` | providers the csp-managed tier tests run; empty (unset) makes the suite skip them |
+| `OSAC_STORAGE_TENANT_NAME` | `lab_vast_csp_tenant` (`tenant3`) | `setup-storage-csp` | pinned OSAC/VAST tenant the array-side objects are keyed to |
+| `OSAC_STORAGE_VAST_ENDPOINT` | `lab_vast_mgmt_ip` | `setup-storage-csp` | VMS API and CSI Secret endpoint (bare host) |
+| `OSAC_STORAGE_VAST_CSI_USERNAME` | `lab_vast_csi_manager_name` (`osac-<tenant>-csp`) | `setup-storage-csp` (`no_log`, file mode 0600) | tenant-scoped TENANT_ADMIN manager the CSI Secret authenticates with |
+| `OSAC_STORAGE_VAST_CSI_PASSWORD` | generated (32 chars, shell-safe) | `setup-storage-csp` (`no_log`, file mode 0600) | manager password; re-runs reuse it when it still authenticates |
+| `OSAC_STORAGE_VAST_SC_SUBSYSTEM` | the BLOCK view's API-reported name | `setup-storage-csp` | subsystem parameter of the suite's block StorageClass |
+
+osac's E2E fixtures also create the `ci-bm-default` and `ci-bm-auto-eip` catalog items, after waiting for the BMaaS template, and check the Netris EVPN ConfigMaps and the NetworkClass. These need no env var. The BMI type is created once by the root `shared_bmi_instance_type` session fixture, in every suite that resolves it (bmaas, references, networking), and only when both `OSAC_BMI_INSTANCE_TYPE` and `OSAC_BMI_INSTANCE_TYPE_HOST_LABEL` are set. The CaaS suites make their own `ci-worker-bm` type; the `ci-worker`/`g5` types and the `netris-ocp-small` catalog item exist only after the manual `deploy-caas` flow. `setup-bmaas`, `lab-external-ip-pool`, `setup-vmaas`, `setup-caas` and `setup-storage` no longer call the osac API or CLI, and the fixtures also wait for the CaaS cluster template. The manual `deploy-bmaas` flow still creates the CLI config, catalog items, shared DiskImage and BMI type through `setup-bmaas` `tasks/osac-objects.yml`; the manual `deploy-caas` flow does the same for the CaaS DiskImage, ClusterVersion link, `ci-worker`/`g5` BMI types, template publish and `netris-ocp-small` catalog item through `create-caas` `tasks/osac-catalog.yml`. `prepare-osac-e2e-tenant` passes the pool env vars so the fixtures create the pool for both manual flows. `.github/scripts/ci-setup-no-osac-calls-test.sh` (CI shell tests) fails when the setup path regains an osac call.
+
+>>>>>>> Stashed changes
 ## Old names
 
 | Old | New |

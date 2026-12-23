@@ -4,7 +4,7 @@ REPORTS_DIR ?= reports
 # defaults to the same name. See infra/netris/targets.md.
 .PHONY: test lint format test-vmaas test-stretched test-caas test-caas-networking \
         test-caas_networking test-maas test-maas-networking test-maas_networking \
-        test-storage test-vmaas-storage test-bmaas test-metering test-references test-full
+        test-storage test-vmaas-storage test-storage-csp test-bmaas test-metering test-references test-full
 
 test:
 	mkdir -p $(REPORTS_DIR)
@@ -64,6 +64,20 @@ test-caas:
 test-storage:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/storage/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/storage.xml
+
+# CSP- and osac-managed storage-tier lifecycle. Runs the regression module
+# that setup-storage-csp provisions for: it consumes OSAC_STORAGE_PROVIDERS
+# plus the OSAC_STORAGE_VAST_* variables the setup_storage_csp role publishes
+# to .env.infra (source it before invoking, like the storage-over-SNAT step in
+# the netris full-install workflow does), and skips the csp-managed tests when
+# they are absent. Keep serial (-n 0): both ownership modes share one tenant.
+STORAGE_CSP_TEST ?= tests/e2e/storage/regression/test_storage_tier_lifecycle.py
+test-storage-csp:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) || exit 2; \
+	OSAC_STORAGE_PROVIDERS="$${OSAC_STORAGE_PROVIDERS:?OSAC_STORAGE_PROVIDERS unset: run make setup-storage-csp and load .env.infra}" \
+	uv run pytest $(STORAGE_CSP_TEST) -x -n 0 -v --tb=short \
+		--junitxml=$(abspath $(REPORTS_DIR))/storage-csp.xml
 
 # -n 0 keeps the BMH-consuming networking tests serial.
 test-bmaas:
@@ -137,7 +151,7 @@ _FWD_DEPLOY_SUITE   = DEPLOY_SUITE=$(DEPLOY_SUITE)
 
 .PHONY: e2e deploy-suite deploy-setup setup-infra deploy-infra deploy-ocp deploy-osac setup-suite prepare-suite run-tests \
         destroy-ocp destroy-infra destroy-setup destroy-suite gather-infra gather-suite \
-        deploy-storage verify-storage setup-storage \
+        deploy-storage verify-storage setup-storage setup-storage-csp \
         _require-backend _validate-backend _validate-suite-contract
 
 _require-backend:
@@ -209,6 +223,9 @@ verify-storage: _require-backend
 
 setup-storage: _require-backend
 	$(MAKE) -C $(INFRA_DIR) setup-storage EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
+
+setup-storage-csp: _require-backend
+	$(MAKE) -C $(INFRA_DIR) setup-storage-csp EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE)
 
 setup-suite: _validate-backend
 	$(MAKE) -C $(INFRA_DIR) setup-$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)' $(_FWD_DEPLOY_SUITE) $(_FWD_PULL_SECRET) $(_FWD_KUBECONFIG) $(_FWD_VM_KUBECONFIG)

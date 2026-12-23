@@ -1,0 +1,62 @@
+---
+# CSP-managed VAST prerequisites for the storage-tier E2E suite
+# (tests/e2e/storage/regression/test_storage_tier_lifecycle.py in the mono-repo).
+#
+# The csp-managed test models a service provider that prepared storage
+# out-of-band: OSAC never runs AAP against the array for the pinned tenant.
+# This role creates what the CSP would: the tenant, its VIP pool, a view
+# policy, one BLOCK view (the subsystem the suite's StorageClass points at),
+# and a tenant-scoped TENANT_ADMIN manager whose login the suite's CSI Secret
+# authenticates with. The OSAC-side objects (StorageBackend, tiers,
+# StorageClasses, the CSI Secret itself) are created by the test from the
+# variables this role publishes to .env.infra.
+#
+# This is the AAP vast_storage role's tenant-onboarding step 1, relocated to
+# lab-setup time. It deliberately skips the local provider: the CSI path never
+# touches it (the driver authenticates as the manager with an X-Tenant-Name
+# header), and the suite has no identity provisioning.
+#
+# Everything is looked up by name first, so the role is idempotent and safe to
+# re-run every suite: the test deletes the OSAC tenant it creates, but these
+# array-side objects are the CSP's and survive.
+
+# The pinned OSAC/VAST tenant. The suite's StorageClass embeds
+# vip_pool_name=osac-<tenant>-vippool and tenant_name=<tenant>, so the
+# array-side objects must be keyed to this exact name
+# (OSAC_STORAGE_TENANT_NAME on the suite side).
+lab_vast_csp_tenant: "tenant3"
+
+lab_vast_csp_pool_name: "osac-{{ lab_vast_csp_tenant }}-vippool"
+# Dedicated VIP slice on the data bridge: outside lab-pool (.20-.23) and the
+# per-tenant slices OSAC self-creates for osac-managed tenants (tenant_id * 4
+# from the supernet base, which would collide with lab-pool at tenant_id 5).
+# Four addresses match the AAP VIP_POOL_SLICE_SIZE.
+lab_vast_csp_vip_start: "192.168.124.40"
+lab_vast_csp_vip_end: "192.168.124.43"
+
+lab_vast_csi_role_name: "osac-csi-{{ lab_vast_csp_tenant }}-csp"
+lab_vast_csi_manager_name: "osac-{{ lab_vast_csp_tenant }}-csp"
+
+# ── Where the VAST array lives ───────────────────────────────────────────
+# Default is the lab appliance: the libvirt domain on this host whose defaults
+# are loaded from lab_vast_storage (management IP on the lab's br-mgmt bridge).
+# Point this at a remote VAST to run against a real array instead — every API
+# call and the published OSAC_STORAGE_VAST_ENDPOINT follow it. Admin
+# credentials and TLS verification are separate knobs so a real array can use
+# vaulted values and a valid certificate. Both local and remote arrays are
+# treated the same: the first task authenticates against the API (retried, so
+# an appliance still booting or a remote array behind a VPN gets a graceful
+# wait), and its failure message explains both cases.
+lab_vast_csp_endpoint: "{{ lab_vast_mgmt_ip }}"
+lab_vast_csp_admin_user: "{{ lab_vast_admin_user }}"
+lab_vast_csp_admin_password: "{{ lab_vast_admin_password }}"
+lab_vast_csp_validate_certs: false
+lab_vast_csp_api_retries: 10
+lab_vast_csp_api_delay: 6
+
+lab_vast_csp_policy_name: "osac-{{ lab_vast_csp_tenant }}-csp-policy"
+# Requested view name; VAST may rewrite it (the UI auto-names subsystem views
+# subsystem-<id>), so the role reads the API-reported name back and publishes
+# that one as OSAC_STORAGE_VAST_SC_SUBSYSTEM.
+lab_vast_csp_view_name: "view-{{ lab_vast_csp_tenant }}-csp-block"
+lab_vast_csp_view_path: "/osac-{{ lab_vast_csp_tenant }}-csp/block"

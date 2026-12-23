@@ -1,0 +1,489 @@
+---
+# CSP-side VAST preparation for the storage-tier E2E suite. See the role
+# defaults for what this is and why there is no local provider.
+#
+# API-call patterns follow the AAP vast_storage role (token auth, /api/roles/,
+# /api/managers/) and the lab_vast_storage role (raw /api/latest/ objects,
+# idempotent name lookups). The manager password is generated (no vault: the
+# appliance is a lab asset with a stock admin login, like the other lab
+# credentials published to .env.infra) and kept shell-safe so the env file can
+# still be sourced by CI.
+
+- name: Read the VAST endpoint defaults
+  ansible.builtin.include_vars:
+    file: "{{ role_path }}/../lab_vast_storage/defaults/main.yml"
+
+# The virsh domain check is gone on purpose: the API probe below covers both
+# the local appliance and a remote array. It is retried, so an appliance whose
+# API is still coming up after boot, or a remote array behind a VPN, gets a
+# graceful wait instead of an instant failure.
+- name: Authenticate to the VMS API as the admin
+  block:
+    - name: Request the admin token
+      ansible.builtin.uri:
+        url: "https://{{ lab_vast_csp_endpoint }}/api/token/"
+        method: POST
+        body_format: json
+        body:
+          username: "{{ lab_vast_csp_admin_user }}"
+          password: "{{ lab_vast_csp_admin_password }}"
+        validate_certs: "{{ lab_vast_csp_validate_certs }}"
+        status_code: [200, 201]
+      register: _csp_admin_auth
+      no_log: true
+      retries: "{{ lab_vast_csp_api_retries | int }}"
+      delay: "{{ lab_vast_csp_api_delay | int }}"
+      until: _csp_admin_auth.status in [200, 201]
+  rescue:
+    - name: Explain the VAST API failure
+      ansible.builtin.fail:
+        msg: >-
+          Cannot reach or authenticate to the VAST API at
+          https://{{ lab_vast_csp_endpoint }} after
+          {{ lab_vast_csp_api_retries }} attempts. If this is the lab
+          appliance ({{ lab_vast_mgmt_ip }}), run 'make deploy-storage' first;
+          for a remote array, check the endpoint (lab_vast_csp_endpoint),
+          network/VPN reachability, and the admin credentials
+          (lab_vast_csp_admin_user/_admin_password).
+
+- name: Set the admin bearer token
+  ansible.builtin.set_fact:
+    _csp_auth_headers:
+      Authorization: "Bearer {{ _csp_admin_auth.json.access }}"
+  no_log: true
+
+# ── Tenant ──────────────────────────────────────────────────────────────
+# No local provider: the CSI path authenticates as the manager, never through
+# an identity domain (see the role defaults).
+
+- name: Look up the pinned VAST tenant
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/tenants/?name={{ lab_vast_csp_tenant }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_tenant_check
+  no_log: true
+
+- name: Create the pinned VAST tenant when missing
+  when: _csp_tenant_check.json | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/tenants/"
+    method: POST
+    body_format: json
+    body:
+      name: "{{ lab_vast_csp_tenant }}"
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_tenant_create
+  no_log: true
+
+- name: Set the tenant ID
+  ansible.builtin.set_fact:
+    _csp_tenant_id: >-
+      {{ (_csp_tenant_create.json.id | default(''))
+         if (_csp_tenant_check.json | length == 0)
+         else (_csp_tenant_check.json[0].id | default('')) }}
+  no_log: true
+
+- name: Fail if the tenant ID is not available
+  ansible.builtin.fail:
+    msg: "Could not create or find VAST tenant '{{ lab_vast_csp_tenant }}'."
+  when: _csp_tenant_id | string | length == 0
+
+# ── Cnodes ──────────────────────────────────────────────────────────────
+# The pool create must name the array's cnodes. [1, 2] is the lab appliance's
+# fixed pair; a remote array has its own IDs, so read them from the API.
+
+- name: Read the VAST cnode IDs
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/cnodes/"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_cnodes
+  no_log: true
+
+- name: Fail when the array reports no cnodes
+  when: _csp_cnodes.json | selectattr('id', 'defined') | list | length == 0
+  ansible.builtin.fail:
+    msg: >-
+      VAST at https://{{ lab_vast_csp_endpoint }} reports no cnodes. A VIP
+      pool needs at least one; check that the array is fully up.
+
+# ── VIP pool ────────────────────────────────────────────────────────────
+# A block TENANT_ADMIN can only resolve a pool owned by its tenant (or
+# All-Tenants): reject a wrong-owned pool instead of silently adopting it,
+# the OSAC-4260 failure mode the AAP role guards against too.
+
+- name: Look up the tenant VIP pool
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/vippools/?name={{ lab_vast_csp_pool_name }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_pool_check
+  no_log: true
+
+- name: Reject a pre-existing pool owned by another tenant
+  when:
+    - _csp_pool_check.json | length > 0
+    - _csp_pool_check.json[0].tenant_id is defined
+    - _csp_pool_check.json[0].tenant_id is not none
+    - (_csp_pool_check.json[0].tenant_id | int) != (_csp_tenant_id | int)
+  ansible.builtin.fail:
+    msg: >-
+      VIP pool '{{ lab_vast_csp_pool_name }}' already exists but is owned by VAST
+      tenant_id {{ _csp_pool_check.json[0].tenant_id }}, not '{{ lab_vast_csp_tenant }}'
+      ({{ _csp_tenant_id }}). A block TENANT_ADMIN cannot resolve a pool owned by
+      another tenant. Re-create the pool owned by tenant '{{ lab_vast_csp_tenant }}'.
+
+- name: Create the tenant VIP pool when missing
+  when: _csp_pool_check.json | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/vippools/"
+    method: POST
+    body_format: json
+    body:
+      name: "{{ lab_vast_csp_pool_name }}"
+      role: PROTOCOLS
+      ip_ranges: [["{{ lab_vast_csp_vip_start }}", "{{ lab_vast_csp_vip_end }}"]]
+      subnet_cidr: "{{ lab_vast_data_prefix | int }}"
+      gw_ip: "{{ lab_vast_data_gateway }}"
+      vlan: 0
+      tenant_id: "{{ _csp_tenant_id | int }}"
+      cnode_ids: "{{ _csp_cnodes.json | map(attribute='id') | list }}"
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_pool_create
+  no_log: true
+
+- name: Report the VIP pool state
+  ansible.builtin.debug:
+    msg: >-
+      VIP pool '{{ lab_vast_csp_pool_name }}'
+      {{ 'created' if (_csp_pool_check.json | length == 0) else 'already present' }}
+      for tenant '{{ lab_vast_csp_tenant }}' ({{ lab_vast_csp_vip_start }}..{{ lab_vast_csp_vip_end }}).
+
+# ── View policy ─────────────────────────────────────────────────────────
+# NFS flavor for a block view: VAST only has nfs/smb flavors and the NFS rules
+# are inert for BLOCK views (access control uses host NQN mappings). The
+# policy is still required for view creation.
+# The nfs_read_write CIDR is the lab's SNAT slice (lab_vast_nat_pool_cidr) and
+# is harmless here for that same reason; revisit if this role ever creates an
+# NFS view, where it would gate access for real.
+
+- name: Look up the CSP view policy
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/viewpolicies/?name={{ lab_vast_csp_policy_name }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_policy_check
+  no_log: true
+
+- name: Create the CSP view policy when missing
+  when: _csp_policy_check.json | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/viewpolicies/"
+    method: POST
+    body_format: json
+    body:
+      name: "{{ lab_vast_csp_policy_name }}"
+      tenant_id: "{{ _csp_tenant_id | int }}"
+      access_flavor: "NFS4"
+      nfs_read_write: ["{{ lab_vast_nat_pool_cidr }}"]
+      nfs_read_only: []
+      nfs_root_squash: ["0.0.0.0/0"]
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_policy_create
+  no_log: true
+
+- name: Set the view policy ID
+  ansible.builtin.set_fact:
+    _csp_policy_id: >-
+      {{ (_csp_policy_create.json.id | default(''))
+         if (_csp_policy_check.json | length == 0)
+         else (_csp_policy_check.json[0].id | default('')) }}
+  no_log: true
+
+- name: Fail if the view policy ID is not available
+  ansible.builtin.fail:
+    msg: "Could not create or find view policy '{{ lab_vast_csp_policy_name }}'."
+  when: _csp_policy_id | string | length == 0
+
+# ── BLOCK view (the subsystem) ──────────────────────────────────────────
+# The suite's StorageClass sets subsystem=<view name>, so the API-reported
+# name is what matters. Match existing views by path, not name: VAST may have
+# rewritten the requested name.
+
+- name: List the tenant views
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/views/?tenant_name={{ lab_vast_csp_tenant }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_views_list
+  no_log: true
+
+- name: Set the existing view for the CSP path, if any
+  ansible.builtin.set_fact:
+    _csp_existing_view: >-
+      {{ (_csp_views_list.json
+          | selectattr('path', 'defined')
+          | selectattr('path', 'equalto', lab_vast_csp_view_path)
+          | list | first) | default(none) }}
+  no_log: true
+
+- name: Create the BLOCK view when missing
+  when: _csp_existing_view is none
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/views/"
+    method: POST
+    body_format: json
+    body:
+      name: "{{ lab_vast_csp_view_name }}"
+      path: "{{ lab_vast_csp_view_path }}"
+      create_dir: true
+      policy_id: "{{ _csp_policy_id | int }}"
+      tenant_id: "{{ _csp_tenant_id | int }}"
+      protocols: ["BLOCK"]
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_view_create
+  no_log: true
+
+- name: Read back the view's API-reported name
+  when: _csp_existing_view is none
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/latest/views/?tenant_name={{ lab_vast_csp_tenant }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_views_after
+  no_log: true
+  retries: 10
+  delay: 3
+  until: >-
+    _csp_views_after.json
+    | selectattr('path', 'defined')
+    | selectattr('path', 'equalto', lab_vast_csp_view_path)
+    | list | length > 0
+
+- name: Set the subsystem (the view's API-reported name)
+  vars:
+    _csp_views: "{{ (_csp_views_after.json | default(_csp_views_list.json)) if (_csp_existing_view is none) else [_csp_existing_view] }}"
+  ansible.builtin.set_fact:
+    _csp_subsystem: >-
+      {{ (_csp_views
+          | selectattr('path', 'defined')
+          | selectattr('path', 'equalto', lab_vast_csp_view_path)
+          | map(attribute='name') | list | first) | default('') }}
+  no_log: true
+
+- name: Fail if the subsystem name is not available
+  ansible.builtin.fail:
+    msg: >-
+      The BLOCK view at '{{ lab_vast_csp_view_path }}' was not created or its
+      API-reported name could not be read. The suite's StorageClass needs it
+      as OSAC_STORAGE_VAST_SC_SUBSYSTEM.
+  when: _csp_subsystem | string | length == 0
+
+- name: Warn when VAST rewrote the requested view name
+  ansible.builtin.debug:
+    msg: >-
+      BLOCK view created as '{{ _csp_subsystem }}' (requested
+      '{{ lab_vast_csp_view_name }}'); publishing the API-reported name.
+  when:
+    - _csp_existing_view is none
+    - _csp_subsystem != lab_vast_csp_view_name
+
+# ── CSI role and TENANT_ADMIN manager ───────────────────────────────────
+# The manager is the suite's CSI login. A password is generated once and
+# published to .env.infra; on later runs the published password is verified
+# against the manager login (mirroring the CSI driver: token + X-Tenant-Name),
+# so re-running the role never loses access to an existing manager.
+
+- name: Look up the CSI role
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/roles/?name={{ lab_vast_csi_role_name }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_csi_role_check
+  no_log: true
+
+- name: Create the CSI role with logical CRUD permissions
+  when: _csp_csi_role_check.json | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/roles/"
+    method: POST
+    body_format: json
+    body:
+      name: "{{ lab_vast_csi_role_name }}"
+      tenant_id: "{{ _csp_tenant_id | int }}"
+      permissions_list:
+        - create_logical
+        - view_logical
+        - edit_logical
+        - delete_logical
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_csi_role_create
+  no_log: true
+
+- name: Set the CSI role ID
+  ansible.builtin.set_fact:
+    _csp_csi_role_id: >-
+      {{ (_csp_csi_role_create.json.id | default(''))
+         if (_csp_csi_role_check.json | length == 0)
+         else (_csp_csi_role_check.json[0].id | default('')) }}
+  no_log: true
+
+- name: Fail if the CSI role ID is not available
+  ansible.builtin.fail:
+    msg: "Could not create or find CSI role '{{ lab_vast_csi_role_name }}'."
+  when: _csp_csi_role_id | string | length == 0
+
+- name: Look up the CSP manager
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/managers/?username={{ lab_vast_csi_manager_name }}"
+    method: GET
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200]
+  register: _csp_manager_check
+  no_log: true
+
+- name: Read the published CSI password, if any
+  ansible.builtin.shell: >-
+    grep -h '^OSAC_STORAGE_VAST_CSI_PASSWORD=' "{{ inventory_dir }}/../.env.infra" 2>/dev/null
+    | tail -1 | cut -d= -f2-
+  register: _csp_env_password
+  changed_when: false
+  no_log: true
+
+- name: Set the published password, when the manager already exists
+  when:
+    - _csp_manager_check.json | length > 0
+    - _csp_env_password.stdout | trim | length > 0
+  ansible.builtin.set_fact:
+    _csp_csi_password: "{{ _csp_env_password.stdout | trim }}"
+  no_log: true
+
+- name: Try the published password against the manager login
+  when: _csp_csi_password is defined
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/token/"
+    method: POST
+    body_format: json
+    body:
+      username: "{{ lab_vast_csi_manager_name }}"
+      password: "{{ _csp_csi_password }}"
+    headers:
+      X-Tenant-Name: "{{ lab_vast_csp_tenant }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201, 400, 401, 403]
+  register: _csp_password_check
+  no_log: true
+
+- name: Fail when the manager exists but its password is unknown
+  when:
+    - _csp_manager_check.json | length > 0
+    - _csp_csi_password is not defined
+      or (_csp_password_check.status | default(0) not in [200, 201])
+  ansible.builtin.fail:
+    msg: >-
+      Manager '{{ lab_vast_csi_manager_name }}' already exists in VAST but the
+      published password does not authenticate. Delete the manager in VAST and
+      re-run 'make setup-storage-csp' to recreate it with a fresh password.
+
+- name: Generate the CSI password
+  when: _csp_manager_check.json | length == 0
+  ansible.builtin.set_fact:
+    # Shell-safe characters only: the value lands in .env.infra, which CI
+    # sources with 'set -a && . .env.infra'.
+    _csp_csi_password: >-
+      {{ lookup('ansible.builtin.password', '/dev/null',
+                length=32, chars='ascii_letters,digits,._-~') }}
+  no_log: true
+
+- name: Create the CSP manager as TENANT_ADMIN
+  when: _csp_manager_check.json | length == 0
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/managers/"
+    method: POST
+    body_format: json
+    body:
+      username: "{{ lab_vast_csi_manager_name }}"
+      password: "{{ _csp_csi_password }}"
+      user_type: TENANT_ADMIN
+      tenant_id: "{{ _csp_tenant_id | int }}"
+      roles:
+        - "{{ _csp_csi_role_id | int }}"
+      password_expiration_disabled: true
+      is_temporary_password: false
+    headers: "{{ _csp_auth_headers }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  no_log: true
+
+- name: Verify the manager login the way the CSI driver uses it
+  ansible.builtin.uri:
+    url: "https://{{ lab_vast_csp_endpoint }}/api/token/"
+    method: POST
+    body_format: json
+    body:
+      username: "{{ lab_vast_csi_manager_name }}"
+      password: "{{ _csp_csi_password }}"
+    headers:
+      X-Tenant-Name: "{{ lab_vast_csp_tenant }}"
+    validate_certs: "{{ lab_vast_csp_validate_certs }}"
+    status_code: [200, 201]
+  register: _csp_manager_verify
+  no_log: true
+
+# ── Publish to .env.infra ───────────────────────────────────────────────
+# The suite skips when OSAC_STORAGE_PROVIDERS is empty, and csp-managed VAST
+# is dropped unless every variable below is set.
+
+- name: Publish the CSP storage suite variables to .env.infra
+  ansible.builtin.lineinfile:
+    path: "{{ inventory_dir }}/../.env.infra"
+    create: true
+    mode: "0600"
+    regexp: "^{{ item.var }}="
+    line: "{{ item.var }}={{ item.value }}"
+  # no_log: the loop carries the manager password.
+  no_log: true
+  loop:
+    - {var: OSAC_STORAGE_PROVIDERS, value: "vast"}
+    - {var: OSAC_STORAGE_TENANT_NAME, value: "{{ lab_vast_csp_tenant }}"}
+    - {var: OSAC_STORAGE_VAST_ENDPOINT, value: "{{ lab_vast_csp_endpoint }}"}
+    - {var: OSAC_STORAGE_VAST_CSI_USERNAME, value: "{{ lab_vast_csi_manager_name }}"}
+    - {var: OSAC_STORAGE_VAST_CSI_PASSWORD, value: "{{ _csp_csi_password }}"}
+    - {var: OSAC_STORAGE_VAST_SC_SUBSYSTEM, value: "{{ _csp_subsystem }}"}
+  loop_control:
+    label: "{{ item.var }}"
+
+- name: Report the CSP storage preparation
+  ansible.builtin.debug:
+    msg: >-
+      csp-managed VAST ready for tenant '{{ lab_vast_csp_tenant }}':
+      pool '{{ lab_vast_csp_pool_name }}', BLOCK view '{{ _csp_subsystem }}',
+      manager '{{ lab_vast_csi_manager_name }}'.
+      OSAC_STORAGE_PROVIDERS and five OSAC_STORAGE_VAST_* variables published
+      to .env.infra.
