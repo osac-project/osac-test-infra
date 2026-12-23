@@ -341,7 +341,7 @@ if [[ "$STATE_MARKER_EXISTS" == true ]]; then
     STATE_MARKER_POOL_NAME="$(jq -r '.data["bootstrap-pool-name"] // ""' <<<"$STATE_MARKER_JSON")"
     STATE_MARKER_STATUS="$(jq -r '.data.state // ""' <<<"$STATE_MARKER_JSON")"
     [[ "$STATE_MARKER_NODE_ID" == "$NET_NODE_CONTAINER_ID" ]] \
-        || die "Refusing to reuse ${POOL_NAME} and tenant ${OSAC_TENANT}: BMaaS provider state belongs to a different net-node container. Restore the provider state or reset the tenant and pool before retrying."
+        || die "Refusing to reuse ${POOL_NAME} and tenant ${OSAC_TENANT}: BMaaS provider state belongs to a different net-node container. This disposable lab binds provider state to the live net-node; destroy the management cluster (or provision a fresh SNO) before retrying. Resetting the tenant or pool alone cannot clear the stored container-ID mismatch."
     [[ "$STATE_MARKER_TENANT" == "$OSAC_TENANT" && "$STATE_MARKER_POOL_NAME" == "$POOL_NAME" ]] \
         || die "The saved BMaaS provider-state marker belongs to a different tenant or bootstrap pool."
     [[ "$STATE_MARKER_STATUS" == preparing || "$STATE_MARKER_STATUS" == ready ]] \
@@ -363,7 +363,7 @@ if [[ "$STATE_MARKER_EXISTS" == true ]]; then
     fi
 else
     if ((POOL_COUNT > 0)) || [[ "$TENANT_PRECHECK_HTTP_CODE" == 200 ]]; then
-        die "Refusing to reuse an existing BMaaS pool or tenant without a provider-state marker; its net-node routes may have been lost. Restore provider state or reset the tenant and pool before retrying."
+        die "Refusing to reuse an existing BMaaS pool or tenant without a provider-state marker; its net-node routes may have been lost. Destroy the management cluster (or provision a fresh SNO) before retrying. Resetting the tenant or pool alone is not a confirmed recovery for this disposable lab."
     fi
     NEED_CREATE_STATE_MARKER=true
 fi
