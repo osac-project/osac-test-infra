@@ -885,9 +885,19 @@ forget_pending_bridge() {
 }
 
 rollback_pending_bridges() {
-    local bridge expected_alias current_alias members cleanup_status=0
+    local bridge expected_alias current_alias members cleanup_status=0 present_status
     for bridge in "${PENDING_CREATED_BRIDGES[@]}"; do
-        if ! ip link show "$bridge" >/dev/null 2>&1; then
+        # Distinguish a failed link listing from confirmed absence so an
+        # inspection error cannot drop the only ownership record for a bridge
+        # that create finished but alias/ledger commit never committed.
+        present_status=0
+        bridge_is_present "$bridge" || present_status=$?
+        if [[ "$present_status" -eq 1 ]]; then
+            continue
+        fi
+        if [[ "$present_status" -ne 0 ]]; then
+            echo "ERROR: could not inspect unfinished bridge ${bridge}; preserving it for manual cleanup." >&2
+            cleanup_status=1
             continue
         fi
         expected_alias="${PENDING_BRIDGE_ALIASES[$bridge]:-}"
