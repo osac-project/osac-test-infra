@@ -96,7 +96,7 @@ jobs:
       || github.event.label.name == 'e2e-bmaas-netris'
     uses: ./.github/workflows/e2e-bmaas-netris-full-install.yml
     with:
-      deploy-suite: bmaas
+      deploy-suite: caas
       test-suite: ${{ inputs.test-suite }}
       test-timeout-minutes: ${{ inputs.test-timeout-minutes != '' && fromJSON(inputs.test-timeout-minutes) || 60 }}
       # Periodic failures page the on-call; a run asked for by hand does not.
