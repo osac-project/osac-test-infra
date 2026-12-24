@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: "vmaas"
+      test-suite:
+        description: "OSAC test selection -- empty runs the deploy suite's default test target"
+        required: false
+        type: string
+        default: ""
       notify-on-failure:
         description: "Post a Slack alert when the job fails (set by the scheduled callers)"
         required: false
@@ -59,6 +64,79 @@ on:
         default: ""
       osac-profile:
         description: "Deprecated, ignored"
+        required: false
+        type: string
+        default: ""
+      # Device counts of the lab. Empty keeps the default of
+      # infra/netris/netris-lab/topology-defaults.json; the rules are in
+      # infra/netris/scripts/lab_topology.py.
+      lab-spines:
+        description: "Spine switches (1-2)"
+        required: false
+        type: string
+        default: ""
+      lab-leaves:
+        description: "Leaf switches (1, 2 or 4)"
+        required: false
+        type: string
+        default: ""
+      lab-general-softgates:
+        description: "General softgates (1-3; at most 4 softgates in total)"
+        required: false
+        type: string
+        default: ""
+      lab-snat-softgates:
+        description: "SNAT softgates (1-3; at most 4 softgates in total)"
+        required: false
+        type: string
+        default: ""
+      lab-servers:
+        description: "Servers, the OCP node included (1-16)"
+        required: false
+        type: string
+        default: ""
+      lab-oob:
+        description: "1 adds the out-of-band switches, 0 leaves them out"
+        required: false
+        type: string
+        default: ""
+      lab-switch-memory-gb:
+        description: "Memory of each switch, in GiB (2-16)"
+        required: false
+        type: string
+        default: ""
+      lab-softgate-memory-gb:
+        description: "Memory of each softgate, in GiB (2-16)"
+        required: false
+        type: string
+        default: ""
+      lab-ocp-memory-gb:
+        description: "Memory of the OCP node, in GiB (32-128)"
+        required: false
+        type: string
+        default: ""
+      lab-host-memory-gb:
+        description: "Memory of each bare metal host, in GiB (4-32); only the full deployment uses them"
+        required: false
+        type: string
+        default: ""
+      lab-switch-vcpu:
+        description: "vCPUs of each switch (1-8)"
+        required: false
+        type: string
+        default: ""
+      lab-softgate-vcpu:
+        description: "vCPUs of each softgate (1-8)"
+        required: false
+        type: string
+        default: ""
+      lab-ocp-vcpu:
+        description: "vCPUs of the OCP node (8-64)"
+        required: false
+        type: string
+        default: ""
+      lab-host-vcpu:
+        description: "vCPUs of each bare metal host (2-16)"
         required: false
         type: string
         default: ""
@@ -223,6 +301,36 @@ jobs:
             exit 1
           }
 
+      # Before a server is rented. Only for a topology that was asked for: the
+      # checkout can be a branch from before the script existed.
+      - name: Validate lab topology
+        if: >-
+          format('{0}{1}{2}{3}{4}{5}{6}{7}{8}{9}{10}{11}{12}{13}', inputs.lab-spines, inputs.lab-leaves, inputs.lab-general-softgates,
+          inputs.lab-snat-softgates, inputs.lab-servers, inputs.lab-oob,
+          inputs.lab-switch-memory-gb, inputs.lab-softgate-memory-gb, inputs.lab-ocp-memory-gb,
+          inputs.lab-host-memory-gb, inputs.lab-switch-vcpu, inputs.lab-softgate-vcpu, inputs.lab-ocp-vcpu,
+          inputs.lab-host-vcpu) != ''
+        shell: bash
+        env:
+          LAB_SPINES: ${{ inputs.lab-spines }}
+          LAB_LEAVES: ${{ inputs.lab-leaves }}
+          LAB_GENERAL_SOFTGATES: ${{ inputs.lab-general-softgates }}
+          LAB_SNAT_SOFTGATES: ${{ inputs.lab-snat-softgates }}
+          LAB_SERVERS: ${{ inputs.lab-servers }}
+          LAB_OOB: ${{ inputs.lab-oob }}
+          LAB_SWITCH_MEMORY_GB: ${{ inputs.lab-switch-memory-gb }}
+          LAB_SOFTGATE_MEMORY_GB: ${{ inputs.lab-softgate-memory-gb }}
+          LAB_OCP_MEMORY_GB: ${{ inputs.lab-ocp-memory-gb }}
+          LAB_HOST_MEMORY_GB: ${{ inputs.lab-host-memory-gb }}
+          LAB_SWITCH_VCPU: ${{ inputs.lab-switch-vcpu }}
+          LAB_SOFTGATE_VCPU: ${{ inputs.lab-softgate-vcpu }}
+          LAB_OCP_VCPU: ${{ inputs.lab-ocp-vcpu }}
+          LAB_HOST_VCPU: ${{ inputs.lab-host-vcpu }}
+          DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+        run: >-
+          python3 infra/netris/scripts/lab_topology.py --deploy-suite "${DEPLOY_SUITE}" --test-suite "${TEST_SUITE}"
+
   provision:
     needs: authorize
     uses: ./.github/workflows/ec2-runner-provision.yml
@@ -232,11 +340,14 @@ jobs:
       run-key: vmaas-netris  # the merge queue runs both Netris suites in one run: their runners must not share a name
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
-      # Every lab disk shares the root volume. At gp3's baseline the VAST
-      # appliance's clustered-DB copy outlasted VAST's 10-minute wait
-      # (NO_NFS_EXPORT) and the SNO's etcd timed out under the boot-disk imports.
-      root-volume-iops: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && '16000' || '' }}
-      root-volume-throughput: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && '1000' || '' }}
+      # Every lab disk shares the root volume. gp3's baseline (3000 IOPS,
+      # 125 MB/s) slows the snapshot restore, the K3s install and the operator
+      # installs by about 10 minutes per run. With storage it also breaks the
+      # lab: the VAST appliance's clustered-DB copy outlasted VAST's 10-minute
+      # wait (NO_NFS_EXPORT) and the SNO's etcd timed out under the boot-disk
+      # imports.
+      root-volume-iops: "16000"
+      root-volume-throughput: "1000"
       # The storage lab needs ~275 GiB, so the default fallbacks (c5.metal has
       # 192 GiB) cannot hold it: offer only 384 GiB types instead.
       fallback-instance-types: ${{ (inputs.storage-enabled || inputs.golden-build-ref != '') && 'm5.metal m5d.metal' || '' }}
@@ -377,6 +488,22 @@ jobs:
       contents: read
     env:
       ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
+      # Read by every make step of the job.
+      LAB_SPINES: ${{ inputs.lab-spines }}
+      LAB_LEAVES: ${{ inputs.lab-leaves }}
+      LAB_GENERAL_SOFTGATES: ${{ inputs.lab-general-softgates }}
+      LAB_SNAT_SOFTGATES: ${{ inputs.lab-snat-softgates }}
+      LAB_SERVERS: ${{ inputs.lab-servers }}
+      LAB_OOB: ${{ inputs.lab-oob }}
+      LAB_SWITCH_MEMORY_GB: ${{ inputs.lab-switch-memory-gb }}
+      LAB_SOFTGATE_MEMORY_GB: ${{ inputs.lab-softgate-memory-gb }}
+      LAB_OCP_MEMORY_GB: ${{ inputs.lab-ocp-memory-gb }}
+      LAB_HOST_MEMORY_GB: ${{ inputs.lab-host-memory-gb }}
+      LAB_SWITCH_VCPU: ${{ inputs.lab-switch-vcpu }}
+      LAB_SOFTGATE_VCPU: ${{ inputs.lab-softgate-vcpu }}
+      LAB_OCP_VCPU: ${{ inputs.lab-ocp-vcpu }}
+      LAB_HOST_VCPU: ${{ inputs.lab-host-vcpu }}
+      LAB_TEST_SUITE: ${{ inputs.test-suite }}
     outputs:
       result: >-
         ${{ ((inputs.golden-build-ref != '' && steps.golden.outcome == 'success')
@@ -756,7 +883,7 @@ jobs:
           STORAGE_ENABLED: ${{ inputs.storage-enabled }}
         run: |
           if [ "${STORAGE_ENABLED}" = "true" ]; then
-            # prepare-suite is setup-<suite> plus setup-storage (backend + tiers).
+            # prepare-suite is setup-<suite> plus setup-storage (exports the backend and tier facts).
             make prepare-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
           else
             make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
@@ -769,7 +896,8 @@ jobs:
         shell: bash
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
-        run: make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}"
+          TEST_SUITE: ${{ inputs.test-suite || inputs.deploy-suite }}
+        run: make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE="${TEST_SUITE}"
 
       # After the regular suite: a storage regression must not hide the VMaaS and
       # billing results. The job result includes this step's outcome.

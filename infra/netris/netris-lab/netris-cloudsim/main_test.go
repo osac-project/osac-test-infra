@@ -7,15 +7,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/netrisai/netriswebapi/v2/types/ipam"
+	"github.com/pulumi/pulumi-libvirt/sdk/go/libvirt"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
+	"github.com/pulumi/pulumi/sdk/v3/go/pulumi"
 	"gopkg.in/yaml.v3"
 )
-
-// mgmtPackages is the mgmt-server's package list in main.go.
-var mgmtPackages = []string{"apache2", "isc-dhcp-server", "iptables-persistent", "openvpn"}
 
 func sgCloudInitArgs() map[string]interface{} {
 	return map[string]interface{}{
@@ -115,7 +116,7 @@ func runMgmtRuncmd(t *testing.T, curlFails bool, missing ...string) (int, string
 	script := shellify(userData(t, prepareCloudInitForMgmt(args, false)))
 
 	root := t.TempDir()
-	for _, dir := range []string{"etc/openvpn", "etc/iptables", "etc/dhcp", "root", "tmp", "var/www/html", "bin"} {
+	for _, dir := range []string{"etc/iptables", "etc/dhcp", "root", "tmp", "var/www/html", "bin"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +134,7 @@ func runMgmtRuncmd(t *testing.T, curlFails bool, missing ...string) (int, string
 	if curlFails {
 		curl += "\nexit 22"
 	} else {
-		curl += "\n" + `[ -n "$out" ] || exit 2; echo stub > "$out" || exit 23; echo "ovpn-download: stub http=200"`
+		curl += "\n" + `[ -n "$out" ] || exit 2; echo stub > "$out" || exit 23; echo "stub http=200"`
 	}
 	installed := filepath.Join(root, "apt-installed")
 	dpkg := `[ -f "` + installed + `" ] && { printf 'install ok installed'; exit 0; }`
@@ -177,72 +178,52 @@ func runMgmtRuncmd(t *testing.T, curlFails bool, missing ...string) (int, string
 	return code, string(out), string(log), root
 }
 
-func TestMgmtRuncmdStartsOpenVPNAfterFetchingItsFiles(t *testing.T) {
-	code, out, calls, root := runMgmtRuncmd(t, false)
-	if !strings.Contains(calls, "systemctl start openvpn@server") {
-		t.Fatalf("runcmd must reach systemctl start openvpn@server (exit %d)\noutput:\n%s\ncalls:\n%s", code, out, calls)
-	}
-	for _, f := range []string{"ca.crt", "dh.pem", "myservername.crt", "myservername.key", "ta.key"} {
-		if _, err := os.Stat(filepath.Join(root, "etc", "openvpn", f)); err != nil {
-			t.Fatalf("OpenVPN file %s was not written: %v\noutput:\n%s", f, err, out)
-		}
-	}
-	if strings.Contains(out, "ovpn-download: FAILED") {
-		t.Fatalf("no download may fail on the success path, output:\n%s", out)
-	}
-}
-
-func TestMgmtRuncmdStopsAndNamesTheURLWhenADownloadFails(t *testing.T) {
-	code, out, calls, _ := runMgmtRuncmd(t, true)
-	if code == 0 {
-		t.Fatal("runcmd must fail when an OpenVPN file download fails")
-	}
-	if !strings.Contains(out, "ovpn-download: FAILED https://raw.githubusercontent.com/rawfilescloud/ovpn-config-examples/main/ca.crt") {
-		t.Fatalf("a failed download must name its URL, output:\n%s", out)
-	}
-	if strings.Contains(calls, "systemctl start openvpn@server") {
-		t.Fatal("runcmd must not start OpenVPN without its files")
-	}
-}
-
-func TestMgmtCloudInitFetchesOpenVPNFilesWithFailOnError(t *testing.T) {
+func TestMgmtServerRoutesTheControllerAddressToTheLabHost(t *testing.T) {
 	args := sgCloudInitArgs()
-	args["hostname"] = "mgmt-server"
-	args["installedPackages"] = []string{"apache2", "isc-dhcp-server", "iptables-persistent", "openvpn"}
-	subnet := ipam.IPAM{
-		DefaultGateway: "192.168.122.10",
-		IPFamily:       "ipv4",
-		Purpose:        "management",
-		Prefix:         "192.168.122.0/24",
-		Type:           "subnet",
-	}
-	subnet.Subnet.Length = 24
-	subnet.Subnet.Prefix = "192.168.122.0"
+	args["mtu"] = "9000"
+	args["labHostIP"] = "192.168.16.254"
+	subnet := ipam.IPAM{DefaultGateway: "192.168.16.1", Prefix: "192.168.16.0/20"}
+	subnet.Subnet.Length = 20
 	args["ips"] = []ipam.IPAM{subnet}
-	cloudInit := prepareCloudInitForMgmt(args, false)
-	runcmd := userData(t, cloudInit)
+	var network struct {
+		Ethernets map[string]struct {
+			Addresses []string
+			Routes    []struct{ To, Via string }
+		}
+	}
+	if err := yaml.Unmarshal([]byte(prepareCloudInitForMgmt(args, true)), &network); err != nil {
+		t.Fatal(err)
+	}
+	ens4 := network.Ethernets["ens4"]
+	if len(ens4.Addresses) != 1 || ens4.Addresses[0] != "192.168.16.1/20" {
+		t.Fatalf("ens4 must hold the gateway of each management subnet, got %v", ens4.Addresses)
+	}
+	if len(ens4.Routes) != 1 || ens4.Routes[0].To != controllerIP+"/32" || ens4.Routes[0].Via != "192.168.16.254" {
+		t.Fatalf("switches and softgates reach the controller through the lab host, got routes %v", ens4.Routes)
+	}
+}
 
-	if strings.Contains(cloudInit, "curl -sS https://raw.githubusercontent.com") {
-		t.Fatal("OpenVPN files must not be fetched without -f: an HTTP error page is saved as the certificate")
+func TestMgmtRuncmdNeedsNoDownloads(t *testing.T) {
+	code, out, calls, root := runMgmtRuncmd(t, true)
+	if code != 0 {
+		t.Fatalf("runcmd must not depend on a download (exit %d)\noutput:\n%s", code, out)
 	}
-	fetch, start := -1, -1
-	for i, entry := range runcmd {
-		text, _ := entry.(string)
-		if text == "" {
-			if list, ok := entry.([]interface{}); ok && len(list) == 3 {
-				text, _ = list[2].(string)
-			}
-		}
-		if strings.Contains(text, "for f in ca.crt dh.pem myservername.crt myservername.key ta.key") &&
-			strings.Contains(text, "curl -fsS --retry 5") {
-			fetch = i
-		}
-		if text == "systemctl start openvpn@server" {
-			start = i
-		}
+	if strings.Contains(calls, "curl ") {
+		t.Fatalf("runcmd must not download anything, calls:\n%s", calls)
 	}
-	if fetch < 0 || start < 0 || start < fetch {
-		t.Fatalf("mgmt runcmd must fetch the OpenVPN files with -f before starting the server (fetch=%d start=%d)", fetch, start)
+	if !strings.Contains(calls, "systemctl disable unattended-upgrades") {
+		t.Fatalf("runcmd must reach its last entry, calls:\n%s", calls)
+	}
+	// It forwards between hosts of one link; a redirect would teach them a path the
+	// other side does not route back.
+	conf, err := os.ReadFile(filepath.Join(root, "etc", "sysctl.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"net.ipv4.ip_forward=1", "net.ipv4.conf.all.send_redirects=0", "net.ipv4.conf.ens4.send_redirects=0"} {
+		if !strings.Contains(string(conf), want+"\n") {
+			t.Errorf("sysctl.conf lacks %s:\n%s", want, conf)
+		}
 	}
 }
 
@@ -468,26 +449,26 @@ func TestSoftgateWaitsForTheMirrorNameBeforeTheFirstAptUpdate(t *testing.T) {
 }
 
 func TestMgmtRuncmdReinstallsPackagesCloudInitFailedToInstall(t *testing.T) {
-	code, out, calls, _ := runMgmtRuncmd(t, false, "openvpn")
-	if !strings.Contains(out, "apt-retry: installing missing packages: openvpn (try 1)") {
+	code, out, calls, _ := runMgmtRuncmd(t, false, "apache2")
+	if !strings.Contains(out, "apt-retry: installing missing packages: apache2 (try 1)") {
 		t.Fatalf("a missing package must be named and reinstalled (exit %d), output:\n%s", code, out)
 	}
 	if strings.Contains(out, "(try 2)") {
 		t.Fatalf("the retry must stop once the packages are installed, output:\n%s", out)
 	}
-	install := strings.Index(calls, "apt-get install -y openvpn")
+	install := strings.Index(calls, "apt-get install -y apache2")
 	restart := strings.Index(calls, "systemctl restart isc-dhcp-server")
 	if install < 0 || restart < install {
 		t.Fatalf("missing packages must be installed before the services they provide are used, calls:\n%s", calls)
 	}
-	if !strings.Contains(calls, "systemctl start openvpn@server") {
-		t.Fatalf("runcmd must still reach systemctl start openvpn@server, calls:\n%s", calls)
+	if !strings.Contains(calls, "systemctl disable unattended-upgrades") {
+		t.Fatalf("runcmd must still reach its last entry, calls:\n%s", calls)
 	}
 }
 
 func TestMgmtRuncmdReinstallsPartlyInstalledPackages(t *testing.T) {
-	_, out, calls, _ := runMgmtRuncmd(t, false, "openvpn=install ok unpacked", "isc-dhcp-server=install ok half-configured")
-	if !strings.Contains(out, "apt-retry: installing missing packages: isc-dhcp-server openvpn (try 1)") {
+	_, out, calls, _ := runMgmtRuncmd(t, false, "apache2=install ok unpacked", "isc-dhcp-server=install ok half-configured")
+	if !strings.Contains(out, "apt-retry: installing missing packages: apache2 isc-dhcp-server (try 1)") {
 		t.Fatalf("unpacked and half-configured packages must be reinstalled, output:\n%s\ncalls:\n%s", out, calls)
 	}
 }
@@ -578,5 +559,108 @@ func TestSoftgateRetriesTheNetrisInstaller(t *testing.T) {
 	code, out = runSoftgateInstall(t, 56, 56, 56)
 	if code == 0 || strings.Contains(out, "installed") || !strings.Contains(out, "FAILED after 3 attempts") {
 		t.Fatalf("three failed installer runs must fail cloud-init, exit %d, output:\n%s", code, out)
+	}
+}
+
+func applyXslt(t *testing.T, xslt, xml string) string {
+	t.Helper()
+	if _, err := exec.LookPath("xsltproc"); err != nil {
+		t.Skip("xsltproc is not installed")
+	}
+	file := filepath.Join(t.TempDir(), "in.xslt")
+	if err := os.WriteFile(file, []byte(strings.TrimSpace(xslt)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("xsltproc", file, "-")
+	cmd.Stdin = strings.NewReader(xml)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("xsltproc: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func TestDhcpRangeXsltLimitsTheRange(t *testing.T) {
+	out := applyXslt(t, dhcpRangeXslt("10.99.0.10", "10.99.0.199"),
+		`<network><name>bmc-net</name><ip address="10.99.0.1" prefix="24"><dhcp><range start="10.99.0.2" end="10.99.0.254"/></dhcp></ip></network>`)
+	for _, want := range []string{`<range start="10.99.0.10" end="10.99.0.199"/>`, `address="10.99.0.1"`, `<name>bmc-net</name>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "10.99.0.254") {
+		t.Errorf("the old range is still there:\n%s", out)
+	}
+}
+
+func TestDomainXsltLogsTheSerialConsole(t *testing.T) {
+	out := applyXslt(t, domainXslt(ToTemplate{}),
+		`<domain><name>ns-softgate-1</name><devices><console type="pty"><target type="serial" port="0"/></console></devices></domain>`)
+	for _, want := range []string{`<console type="pty">`, `<log file="/var/log/libvirt/qemu/ns-softgate-1-serial.log" append="on"/>`, `<target type="serial" port="0"/>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+// recordedDomains registers resources without a real provider and keeps the inputs of each domain.
+type recordedDomains struct {
+	mu     sync.Mutex // Pulumi registers resources concurrently
+	inputs map[string]resource.PropertyMap
+}
+
+func (m *recordedDomains) NewResource(args pulumi.MockResourceArgs) (string, resource.PropertyMap, error) {
+	if args.TypeToken == "libvirt:index/domain:Domain" {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.inputs[args.Inputs["name"].StringValue()] = args.Inputs
+	}
+	return args.Name, args.Inputs, nil
+}
+
+func (m *recordedDomains) Call(args pulumi.MockCallArgs) (resource.PropertyMap, error) {
+	return args.Args, nil
+}
+
+func TestStoppedVMsAreCreatedWithoutBooting(t *testing.T) {
+	mocks := &recordedDomains{inputs: map[string]resource.PropertyMap{}}
+	stopped := []string{"hgx-pod00-su0-h01"}
+	err := pulumi.RunErr(func(ctx *pulumi.Context) error {
+		provider, err := libvirt.NewProvider(ctx, "p", &libvirt.ProviderArgs{})
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"hgx-pod00-su0-h00", "hgx-pod00-su0-h01"} {
+			if _, err := createVM(ctx, provider, name, "hyper", nil, nil, nil, nil, VMResources{memory: 1024, vcpu: 1}, false, stopped); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, pulumi.WithMocks("project", "stack", mocks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, start := range map[string]bool{"hgx-pod00-su0-h00": true, "hgx-pod00-su0-h01": false} {
+		for _, input := range []resource.PropertyKey{"running", "autostart"} {
+			if got := mocks.inputs[name][input]; !got.IsBool() || got.BoolValue() != start {
+				t.Errorf("%s: %s = %v, want %v", name, input, got, start)
+			}
+		}
+	}
+}
+
+func TestSoftgateDoesNotWaitForNetworkdAfterTheAgentInstall(t *testing.T) {
+	script := shellify(userData(t, prepareCloudInitSG(sgCloudInitArgs(), false)))
+	// After the failure branch: a successful install has to reach it too.
+	failure := strings.Index(script, "netris-install: FAILED after 3 attempts")
+	end := strings.Index(script[max(failure, 0):], "\nfi\n")
+	if failure < 0 || end < 0 {
+		t.Fatalf("no failure branch found after the install (failure=%d end=%d)", failure, end)
+	}
+	installed := failure + end
+	mask := strings.Index(script, "systemctl mask systemd-networkd-wait-online.service")
+	reboot := strings.LastIndex(script, "\nreboot\n")
+	if mask < installed || reboot < mask {
+		t.Fatalf("networkd's wait must be masked between the install and the reboot (install=%d mask=%d reboot=%d)", installed, mask, reboot)
 	}
 }

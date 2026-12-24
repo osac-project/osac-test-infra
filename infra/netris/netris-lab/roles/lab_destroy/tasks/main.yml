@@ -7,10 +7,22 @@
     done
   ignore_errors: true
 
-- name: Stop VPN
+- name: Stop the VPN client of a lab deployed with it
   systemd:
     name: openvpn-client@client
     state: stopped
+  ignore_errors: true
+
+- name: Remove the controller address and its routes
+  shell: |
+    ip route flush src {{ controller_agent_ip }}
+    ip addr del {{ controller_agent_ip }}/32 dev {{ mgmt_bridge_name }}
+  ignore_errors: true
+
+- name: Stop the memory recorder and forget its peaks
+  shell: |
+    systemctl stop osac-vm-memory
+    rm -rf /var/lib/osac-vm-memory
   ignore_errors: true
 
 - name: Destroy Pulumi VMs

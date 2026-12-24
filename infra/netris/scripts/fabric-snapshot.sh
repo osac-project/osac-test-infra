@@ -10,8 +10,8 @@
 #
 # A section is null when its endpoint failed. Only GET requests are made after the
 # login. The controller API says what Netris wants; "softgates" says what the data
-# plane applies at that moment (softgate-read.sh: each softgate's clock, NAT rules,
-# HTTPS conntrack and the last 15 minutes of its Netris agent journal). A rule the
+# plane applies at that moment (softgate-read.sh: each softgate's clock, BGP and
+# route state, NAT rules, HTTPS conntrack and the last 15 minutes of its Netris agent journal). A rule the
 # API has deleted but a softgate still applies shows up only there. The controller URL is found as gather-infra does (the k3s traefik "web"
 # nodePort on localhost); the credentials come from the Secret the installer
 # writes, network-fulfillment-ig, so no new credential is stored. The password
@@ -99,7 +99,9 @@ unset password
 
 # Softgates, read in the background while the API calls run.
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-timeout "$(budget 12)" bash "${SCRIPTS}/softgate-read.sh" "-15 min" 200 > "${WORK}/softgates.txt" 2>&1 &
+softgate_budget="$(budget 12)"
+SOFTGATE_READ_DEADLINE="$((softgate_budget > 3 ? softgate_budget - 2 : 1))" \
+    timeout "${softgate_budget}" bash "${SCRIPTS}/softgate-read.sh" "-15 min" 200 > "${WORK}/softgates.txt" 2>&1 &
 
 declare -A ENDPOINTS=([vpc]=/api/v2/vpc [vnet]=/api/v2/vnet [subnets]=/api/v2/ipam/subnets [nat]=/api/v2/nat)
 for key in "${!ENDPOINTS[@]}"; do

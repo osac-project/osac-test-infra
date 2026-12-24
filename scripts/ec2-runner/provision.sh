@@ -107,7 +107,7 @@
 #   QUOTA_RETRY_WAIT_SECONDS  wait between quota retries (default 60)
 #   ROOT_VOLUME_IOPS / ROOT_VOLUME_THROUGHPUT  gp3 IOPS (3000-16000) and MB/s
 #                        (125-1000); empty keeps AWS's gp3 baseline (3000 /
-#                        125). The VAST storage runs set them: every lab disk
+#                        125). The Netris runs set them: every lab disk
 #                        shares this volume, and at the baseline the
 #                        appliance's clustered-DB copy outlasted VAST's own
 #                        10-minute wait (NO_NFS_EXPORT) and the SNO's etcd

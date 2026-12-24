@@ -15,7 +15,6 @@
     - libvirt
     - k3s
     - netris
-    - openvpn
     - socat
     - dns
     - systemd
@@ -24,6 +23,20 @@
     - k3s/installer
     - libvirt/qemu
     - libvirt/domains
+
+# First: the slow collections below can use up the step's time.
+- name: Gather the peak memory of the lab VMs
+  ansible.builtin.shell: |
+    cat /var/lib/osac-vm-memory/peaks.tsv > {{ _gather_dir }}/lab/libvirt/vm-memory-peaks.tsv 2>&1
+    journalctl -u osac-vm-memory --no-pager -n 200 > {{ _gather_dir }}/lab/libvirt/vm-memory-recorder.log 2>&1
+    column -t /var/lib/osac-vm-memory/peaks.tsv
+  register: _vm_memory_peaks
+  changed_when: false
+  failed_when: false
+
+- name: Show the peak memory of the lab VMs
+  ansible.builtin.debug:
+    var: _vm_memory_peaks.stdout_lines
 
 - name: Gather comprehensive Netris lab diagnostics
   ansible.builtin.include_tasks: lab-diagnostics.yml
@@ -158,12 +171,6 @@
 # OpenShift/Netris CUDN EVPN diagnostics are read-only and tolerate absent APIs.
 - name: Gather OpenShift CUDN EVPN and Netris peer diagnostics
   ansible.builtin.include_tasks: cudn-evpn-diagnostics.yml
-
-# ── OpenVPN ──
-- name: Gather tun0 interface
-  ansible.builtin.shell: ip addr show tun0 > {{ _gather_dir }}/lab/openvpn/tun0 2>&1 || echo "tun0 not found" > {{ _gather_dir }}/lab/openvpn/tun0
-  changed_when: false
-  failed_when: false
 
 # ── DNS ──
 - name: Gather dnsmasq status

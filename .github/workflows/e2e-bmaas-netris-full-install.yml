@@ -34,6 +34,79 @@ on:
         required: false
         type: string
         default: ""
+      # Device counts of the lab. Empty keeps the default of
+      # infra/netris/netris-lab/topology-defaults.json; the rules are in
+      # infra/netris/scripts/lab_topology.py.
+      lab-spines:
+        description: "Spine switches (1-2)"
+        required: false
+        type: string
+        default: ""
+      lab-leaves:
+        description: "Leaf switches (1, 2 or 4)"
+        required: false
+        type: string
+        default: ""
+      lab-general-softgates:
+        description: "General softgates (1-3; at most 4 softgates in total)"
+        required: false
+        type: string
+        default: ""
+      lab-snat-softgates:
+        description: "SNAT softgates (1-3; at most 4 softgates in total)"
+        required: false
+        type: string
+        default: ""
+      lab-servers:
+        description: "Servers, the OCP node included (1-16)"
+        required: false
+        type: string
+        default: ""
+      lab-oob:
+        description: "1 adds the out-of-band switches, 0 leaves them out"
+        required: false
+        type: string
+        default: ""
+      lab-switch-memory-gb:
+        description: "Memory of each switch, in GiB (2-16)"
+        required: false
+        type: string
+        default: ""
+      lab-softgate-memory-gb:
+        description: "Memory of each softgate, in GiB (2-16)"
+        required: false
+        type: string
+        default: ""
+      lab-ocp-memory-gb:
+        description: "Memory of the OCP node, in GiB (32-128)"
+        required: false
+        type: string
+        default: ""
+      lab-host-memory-gb:
+        description: "Memory of each bare metal host, in GiB (4-32)"
+        required: false
+        type: string
+        default: ""
+      lab-switch-vcpu:
+        description: "vCPUs of each switch (1-8)"
+        required: false
+        type: string
+        default: ""
+      lab-softgate-vcpu:
+        description: "vCPUs of each softgate (1-8)"
+        required: false
+        type: string
+        default: ""
+      lab-ocp-vcpu:
+        description: "vCPUs of the OCP node (8-64)"
+        required: false
+        type: string
+        default: ""
+      lab-host-vcpu:
+        description: "vCPUs of each bare metal host (2-16)"
+        required: false
+        type: string
+        default: ""
       instance-type:
         description: "EC2 instance type"
         required: false
@@ -200,6 +273,36 @@ jobs:
             exit 1
           }
 
+      # Before a server is rented. Only for a topology that was asked for: the
+      # checkout can be a branch from before the script existed.
+      - name: Validate lab topology
+        if: >-
+          format('{0}{1}{2}{3}{4}{5}{6}{7}{8}{9}{10}{11}{12}{13}', inputs.lab-spines, inputs.lab-leaves, inputs.lab-general-softgates,
+          inputs.lab-snat-softgates, inputs.lab-servers, inputs.lab-oob,
+          inputs.lab-switch-memory-gb, inputs.lab-softgate-memory-gb, inputs.lab-ocp-memory-gb,
+          inputs.lab-host-memory-gb, inputs.lab-switch-vcpu, inputs.lab-softgate-vcpu, inputs.lab-ocp-vcpu,
+          inputs.lab-host-vcpu) != ''
+        shell: bash
+        env:
+          LAB_SPINES: ${{ inputs.lab-spines }}
+          LAB_LEAVES: ${{ inputs.lab-leaves }}
+          LAB_GENERAL_SOFTGATES: ${{ inputs.lab-general-softgates }}
+          LAB_SNAT_SOFTGATES: ${{ inputs.lab-snat-softgates }}
+          LAB_SERVERS: ${{ inputs.lab-servers }}
+          LAB_OOB: ${{ inputs.lab-oob }}
+          LAB_SWITCH_MEMORY_GB: ${{ inputs.lab-switch-memory-gb }}
+          LAB_SOFTGATE_MEMORY_GB: ${{ inputs.lab-softgate-memory-gb }}
+          LAB_OCP_MEMORY_GB: ${{ inputs.lab-ocp-memory-gb }}
+          LAB_HOST_MEMORY_GB: ${{ inputs.lab-host-memory-gb }}
+          LAB_SWITCH_VCPU: ${{ inputs.lab-switch-vcpu }}
+          LAB_SOFTGATE_VCPU: ${{ inputs.lab-softgate-vcpu }}
+          LAB_OCP_VCPU: ${{ inputs.lab-ocp-vcpu }}
+          LAB_HOST_VCPU: ${{ inputs.lab-host-vcpu }}
+          DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          TEST_SUITE: ${{ inputs.test-suite }}
+        run: >-
+          python3 infra/netris/scripts/lab_topology.py --deploy-suite "${DEPLOY_SUITE}" --test-suite "${TEST_SUITE}"
+
   provision:
     needs: authorize
     uses: ./.github/workflows/ec2-runner-provision.yml
@@ -209,6 +312,11 @@ jobs:
       run-key: bmaas-netris  # the merge queue runs both Netris suites in one run: their runners must not share a name
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
+      # Every lab disk shares the root volume. gp3's baseline (3000 IOPS,
+      # 125 MB/s) slows the snapshot restore, the K3s install and the operator
+      # installs by about 10 minutes per run.
+      root-volume-iops: "16000"
+      root-volume-throughput: "1000"
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds }}
       test-infra-repository: ${{ inputs.test-infra-repository }}
@@ -342,6 +450,22 @@ jobs:
       contents: read
     env:
       ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
+      # Read by every make step of the job.
+      LAB_SPINES: ${{ inputs.lab-spines }}
+      LAB_LEAVES: ${{ inputs.lab-leaves }}
+      LAB_GENERAL_SOFTGATES: ${{ inputs.lab-general-softgates }}
+      LAB_SNAT_SOFTGATES: ${{ inputs.lab-snat-softgates }}
+      LAB_SERVERS: ${{ inputs.lab-servers }}
+      LAB_OOB: ${{ inputs.lab-oob }}
+      LAB_SWITCH_MEMORY_GB: ${{ inputs.lab-switch-memory-gb }}
+      LAB_SOFTGATE_MEMORY_GB: ${{ inputs.lab-softgate-memory-gb }}
+      LAB_OCP_MEMORY_GB: ${{ inputs.lab-ocp-memory-gb }}
+      LAB_HOST_MEMORY_GB: ${{ inputs.lab-host-memory-gb }}
+      LAB_SWITCH_VCPU: ${{ inputs.lab-switch-vcpu }}
+      LAB_SOFTGATE_VCPU: ${{ inputs.lab-softgate-vcpu }}
+      LAB_OCP_VCPU: ${{ inputs.lab-ocp-vcpu }}
+      LAB_HOST_VCPU: ${{ inputs.lab-host-vcpu }}
+      LAB_TEST_SUITE: ${{ inputs.test-suite }}
     outputs:
       result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
     steps:

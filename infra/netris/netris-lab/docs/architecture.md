@@ -69,7 +69,7 @@ and `ew_fabric_enable` (default: 0). The default deployment is NS-only with
 - 32 GPU server VMs (Ubuntu -- simulated, no real GPUs)
 - 5 CPU server VMs (Ubuntu)
 - 4 softgate VMs (Ubuntu + netris-softgate agent)
-- 1 mgmt-server VM (DHCP, DNS, Apache, OpenVPN, NAT gateway)
+- 1 mgmt-server VM (DHCP, DNS, Apache, NAT gateway)
 - 1 isp-server VM (FRR BGP router)
 - ~698 Terraform resources in the controller
 - ~300 UDP tunnels simulating physical cables
@@ -119,7 +119,7 @@ Stage 4: Cloudsim (Pulumi/Go)
   |  VMs boot, ZTP provisions them, agents connect to controller
   v
 Stage 5: Connectivity (Ansible)
-       OpenVPN tunnel, socat port forwarding, ISP BGP (via cloud-init)
+       Management routes, socat port forwarding, ISP BGP (via cloud-init)
 ```
 
 Additional roles (not part of the main deploy pipeline):
@@ -153,13 +153,13 @@ Additional roles (not part of the main deploy pipeline):
 |      fwd    |               |  | Softgates |  | OOB Leaf |            |  |
 |             |               |  | (4 VMs)   |  | (1 VM)   |            |  |
 |  +----------+----------+    |  +-----+-----+  +----------+            |  |
-|  |  OpenVPN (tun0)     |    |        |                                |  |
-|  |  10.8.0.2 <---------|----|--> 10.8.0.1 (mgmt-server)              |  |
+|  |  br-mgmt            |    |        |                                |  |
+|  |  10.8.0.2 <---------|----|--> 192.168.16.1 (mgmt-server)          |  |
 |  +---------------------+    |        |                                |  |
 |                             |  +-----+------+  +----------+          |  |
 |                             |  | mgmt-server |  |isp-server|          |  |
 |                             |  | DHCP/ZTP/   |  | FRR/BGP  |          |  |
-|                             |  | Apache/VPN  |  +----------+          |  |
+|                             |  | Apache/gw   |  +----------+          |  |
 |                             |  +-------------+                        |  |
 |                             |                                         |  |
 |                             |  +----------------------------------+   |  |
@@ -247,7 +247,7 @@ controllers added via XSLT.
 ## 5. Networking Deep-Dive
 
 The networking is the most complex part of the lab. There are three Linux
-bridges, a VPN tunnel, UDP tunnels for every simulated cable, and socat
+bridges, UDP tunnels for every simulated cable, and socat
 port forwarders to bridge K3s networking gaps.
 
 ### 5.1 Linux Bridges
@@ -357,47 +357,34 @@ domain XML determines the device name inside the VM. The first NIC is ens3
 (management, on br-mgmt), and subsequent NICs map to swp1s0, swp1s1, etc.
 The ZTP script uses udev rules to rename them to match the Netris topology.
 
-### 5.3 VPN Tunnel -- Controller Connectivity
+### 5.3 Management Routes -- Controller Connectivity
 
-Switches install the Netris agent pointing to `10.8.0.2` as the controller
-address. But the controller runs in K3s on the bare-metal host, not on
-that IP. The VPN tunnel bridges this gap:
+Switches and softgates install the Netris agent with `10.8.0.2` as the
+controller address. The controller runs in K3s on the bare-metal host, which
+holds that address on `br-mgmt`, the bridge all the VMs' management NICs are on:
 
 ```
-Switch VM (on br-mgmt)                    Bare-metal Host
-      |                                        |
-      | mgmt traffic to 10.8.0.2               |
-      v                                        |
-mgmt-server VM                                 |
-  10.253.63.254 (gw for switches)              |
-  10.3.x.254   (gw for NS devices)             |
-  192.168.16.1 (gw for servers)                |
-      |                                        |
-      | OpenVPN server (tun0)                  |
-      | 10.8.0.1                               |
-      |                                        |
-      +-------- VPN tunnel (TCP 1194) -------->+
-                                               |
-                                        OpenVPN client (tun0)
-                                        10.8.0.2
-                                               |
-                                        socat forwarders
-                                               |
-                                        K3s pods (HAProxy)
+Switch VM (on br-mgmt)
+      |
+      | dst: 10.8.0.2
+      v
+mgmt-server VM (ens4, on br-mgmt)
+  10.253.63.254 (gw for switches)
+  10.3.255.254  (gw for NS devices)
+  192.168.16.1  (gw for servers)
+      |
+      | route: 10.8.0.2/32 via 192.168.16.254
+      v
+Bare-metal host (br-mgmt: 192.168.16.254, 10.8.0.2)
+      |
+socat forwarders -> K3s pods (HAProxy)
 ```
 
-The flow:
-1. A switch sends gRPC traffic to 10.8.0.2:50051.
-2. The packet arrives at mgmt-server (its default gateway).
-3. mgmt-server has iptables MASQUERADE rules that NAT traffic from the
-   management subnets toward the VPN tunnel (tun0, 10.8.0.1).
-4. The packet traverses the OpenVPN tunnel to the host (10.8.0.2).
-5. On the host, socat picks up the packet and forwards it to the K3s pod.
-
-The OpenVPN tunnel uses TCP port 1194. The server runs inside mgmt-server;
-the client runs on the bare-metal host. A route fix script removes the
-conflicting virbr0 route for 192.168.122.0/24 that would otherwise prevent
-the VPN from establishing.
+The host routes the management subnets back through `192.168.16.1`, with
+`10.8.0.2` as the source address: the softgates route only that address to the
+management network. The mgmt-server sends no ICMP redirects, because it
+forwards between hosts of one link. `roles/connectivity/tasks/mgmt_routes.yml`
+sets up the host, and the mgmt-server gets its route from cloud-init.
 
 ### 5.4 Socat Port Forwarding -- Bridging K3s Networking
 
@@ -446,8 +433,8 @@ and injected into the socat unit files.
               |            |                    |            |
               | DHCP       |                    | FRR/BGP    |
               | Apache     |                    | ASN 65401  |
-              | OpenVPN    |                    +------+-----+
-              +-----+------+                          |
+              +-----+------+                    +------+-----+
+                    |                                  |
                     |                                  |
           +---------+---------+               +--------+--------+
           |      br-mgmt      |               |    br-public    |
@@ -866,11 +853,7 @@ leaf-pod00-su0-r0
 mgmt-server
     |
     | 10.253.63.254 (gateway for 10.253.0.0/18)
-    | iptables MASQUERADE on tun0
-    v
-OpenVPN tunnel (TCP 1194)
-    |
-    | 10.8.0.1 -> 10.8.0.2
+    | route to 10.8.0.2 via 192.168.16.254
     v
 Bare-metal host
     |
@@ -884,7 +867,7 @@ K3s pod: HAProxy -> gRPC server container
 leaf-pod00-su0-r0 receives configuration update
 ```
 
-This three-hop path (switch -> mgmt-server -> VPN -> socat -> K3s) is the
+This path (switch -> mgmt-server -> socat -> K3s) is the
 price of running the controller on the same host as the VMs. In a production
 deployment, switches would reach the controller directly over the network.
 
@@ -900,7 +883,7 @@ deployment, switches would reach the controller directly over the network.
 | 10.254.0.0/16        | EW leaf-spine link /31s           | Point-to-point links       |
 | 10.2.0.0/16          | NS loopback IPs                   | NS switches + softgates    |
 | 10.3.0.0/16          | NS management IPs                 | NS switches + softgates    |
-| 10.8.0.0/24          | VPN tunnel                        | mgmt-server <-> host       |
+| 10.8.0.2/32          | Controller address for the agents | Host, on br-mgmt           |
 | 10.10.0.0/24         | BGP peering /30s                  | Softgate <-> ISP           |
 | 169.254.x.y/31       | NS leaf-spine links               | Point-to-point links       |
 | 172.16-30.x.y/31     | EW server data links (8 paths)    | Leaf <-> GPU server        |
@@ -930,7 +913,6 @@ deployment, switches would reach the controller directly over the network.
 
 | Port  | Protocol | Service            | Listener               |
 |-------|----------|--------------------|------------------------|
-| 1194  | TCP      | OpenVPN            | mgmt-server            |
 | 2003  | TCP      | Graphite           | socat -> K3s           |
 | 3033  | TCP      | Telescope          | socat -> K3s           |
 | 3034  | TCP      | Telescope TLS      | socat -> K3s           |
@@ -993,7 +975,7 @@ runs in K3s pods. K3s's LoadBalancer implementation (svclb) uses
 iptables-legacy DNAT inside containers, which is invisible to RHEL's
 nftables networking.
 
-**Solution:** Socat systemd services bind on the VPN IP (10.8.0.2) and the
+**Solution:** Socat systemd services bind on the controller address (10.8.0.2) and the
 host IP, forwarding directly to the K3s haproxy pod IP:
 
 ```
@@ -1001,7 +983,7 @@ Switch agent (10.253.0.1)
     |
     | gRPC to 10.8.0.2:50051
     v
-mgmt-server (10.253.63.254)  ──NAT via tun0──>  Host tun0 (10.8.0.2)
+mgmt-server (10.253.63.254)  ──routes──>  Host br-mgmt (10.8.0.2)
     |
     | socat on 10.8.0.2:50051
     v
@@ -1052,17 +1034,7 @@ with K3s's iptables-nft. The solution is:
 2. Flush the restrictive `libvirt_network` chains after every K3s restart
 3. Keep `virbr0`, `br-mgmt`, and `br-public` in firewalld's trusted zone
 
-### 9.5 VPN Route Conflict
-
-The OpenVPN server on the mgmt-server VM pushes a route for
-`192.168.122.0/24` to the VPN client (the host). This overrides the
-virbr0 connected route, making the mgmt-server and ISP server unreachable
-from the host.
-
-**Solution:** A systemd `ExecStartPost` script deletes the pushed route and
-re-adds the virbr0 connected route immediately after the VPN starts.
-
-### 9.6 CPU Server Link Underlay Flag
+### 9.5 CPU Server Link Underlay Flag
 
 The OpenTofu topology code (`north-south.tf`) creates links between servers
 and NS leaf switches. GPU server links explicitly set `underlay = "disabled"`,
@@ -1082,7 +1054,7 @@ the bridge -- ARP for the gateway fails.
 `north-south.tf`. This is already set for GPU server links (line 220) and
 OOB links (line 312) but was missing for CPU groups (lines 235--281).
 
-### 9.7 CPU Server VNet and SNAT Configuration
+### 9.6 CPU Server VNet and SNAT Configuration
 
 GPU servers use Server Cluster Templates that auto-generate VPCs, VNets, and
 IPAM subnets. CPU servers (COMPUTE00--04) require manual configuration to
@@ -1103,7 +1075,7 @@ port. Traffic from COMPUTE servers hits the gateway, gets routed to a General
 softgate (which injects a default route into the VPC), then redirected to an
 SNAT softgate for source NAT, and finally exits via the ISP eBGP tunnels.
 
-### 9.8 Controller API Authentication
+### 9.7 Controller API Authentication
 
 The Netris v1 auth endpoint (`POST /api/auth`) uses `user` and `password`
 fields, not `login`. The v2 endpoints require a session cookie obtained from

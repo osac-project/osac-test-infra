@@ -13,7 +13,7 @@ roles/                          # Ansible roles (executed in this order)
   k3s_controller/               # Deploy K3s + Netris controller Helm chart
   topology/                     # Terraform/OpenTofu: create ~718 topology resources in Netris API
   cloudsim/                     # Pulumi/Go: provision KVM VMs + UDP tunnel networking
-  connectivity/                 # OpenVPN, socat forwarding, ISP simulation (FRR), softgate agents
+  connectivity/                 # Management routes, socat forwarding, ISP simulation (FRR), softgate agents
   verify/                       # Health checks via Netris API
 playbooks/                      # Ansible playbooks
 group_vars/all.yml              # All configuration variables
@@ -38,7 +38,7 @@ make connectivity   # Re-run connectivity phase only
 
 All variables in `group_vars/all.yml`. Key knobs:
 
-- `gpu_server_count: 4` — number of GPU server VMs (1–32)
+- `lab_spines`, `lab_leaves`, `lab_general_softgates`, `lab_snat_softgates`, `lab_servers`, `lab_oob` — device counts, from the `LAB_*` environment variables or `topology-defaults.json`; they set `gpu_server_count` and the `ns_fabric` counts
 - `ew_fabric_enable: 0` — enable East-West leaf/spine fabric (0=NS-only, 1=full)
 - `connectivity_mode: "isolated"` — `isolated` (TEST-NET ranges, no real IPs) or `public` (real IPs, bridged interface)
 - `ns_fabric.*` — North-South fabric sizing (leaf/spine/softgate counts, port layout)
@@ -58,7 +58,7 @@ RHEL bare-metal host
 ├── 4 softgate VMs (SNAT/L4LB, eBGP peering)
 ├── 4 GPU server VMs (hgx-00..03)
 ├── 5 CPU server VMs
-├── mgmt-server (DHCP, DNS, OpenVPN)
+├── mgmt-server (DHCP, DNS)
 └── ISP-server (FRR BGP router)
 ```
 
@@ -69,7 +69,6 @@ RHEL bare-metal host
 - **K3s + Helm** — Netris controller deployment
 - **KVM/libvirt** — VM hypervisor (virsh, qemu-img)
 - **Cumulus Linux** — switch OS (ZTP provisioned)
-- **OpenVPN** — management plane tunnel (switches → mgmt-server → host)
 - **socat** — port forwarding (workaround for K3s iptables-legacy vs RHEL nftables)
 - **FRR** — ISP BGP simulation (isolated mode)
 
@@ -85,5 +84,5 @@ RHEL bare-metal host
 - Ansible roles: `tasks/main.yml`, `templates/`, `handlers/`, `defaults/`
 - Terraform files: static `.tf` in `roles/topology/files/`, templates rendered by Ansible
 - Pulumi: Go program in `netris-cloudsim/` — reads topology from Netris API, creates VMs and tunnels
-- Connectivity sub-tasks: `roles/connectivity/tasks/{vpn,socat,isp_server,softgates}.yml`
+- Connectivity sub-tasks: `roles/connectivity/tasks/{mgmt_routes,socat,isp_server,softgates}.yml`
 - Netris API interactions use `netris.controller.*` collection (auth, inventory, ebgp, license)

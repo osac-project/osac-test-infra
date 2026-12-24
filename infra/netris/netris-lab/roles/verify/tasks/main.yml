@@ -19,9 +19,9 @@
   register: vm_count
   ignore_errors: true
 
-- name: Check VPN
-  shell: ip addr show tun0 | grep -c "inet "
-  register: vpn_status
+- name: Check the route to the switches and softgates
+  shell: ip route get {{ ns_fabric.mgmt_subnet | ansible.utils.ipaddr(1) | ansible.utils.ipaddr('address') }} | grep "src {{ controller_agent_ip }}"
+  register: mgmt_route
   ignore_errors: true
 
 - name: Authenticate to controller
@@ -58,7 +58,7 @@
       K3s:              {{ 'OK' if k3s_nodes.rc == 0 else 'FAIL' }}
       Controller pods:  {{ pod_count.stdout | default('0') }} running
       VMs:              {{ vm_count.stdout | default('0') }} running
-      VPN:              {{ 'UP' if vpn_status.rc == 0 else 'DOWN' }}
+      Mgmt route:       {{ 'OK' if mgmt_route.rc == 0 else 'MISSING' }}
       API:              {{ 'OK' if netris_session_cookie is defined else 'FAIL' }}
       License:          {{ 'Valid' if netris_license_valid | default(false) else netris_license_message | default('unknown') }}
       Mode:             {{ connectivity_mode }}
@@ -89,7 +89,7 @@
       - k3s_nodes.rc == 0
       - pod_count.stdout | default('0') | int >= 10
       - vm_count.stdout | default('0') | int >= 1
-      - vpn_status.rc == 0
+      - mgmt_route.rc == 0
       - netris_session_cookie is defined
       - netris_license_valid | default(false)
       - inventory_switches_ok | int == inventory_switches_total | int

@@ -367,7 +367,24 @@
       ansible.posix.mount:
         path: /tmp/flavor-mount
         state: unmounted
-      failed_when: false
+
+    # A successful umount does not mean the filesystem is closed: another mount
+    # namespace can still hold it. Disconnecting nbd then loses the last writes, and
+    # the VM boots without snapshot-recert ("XFS (nbd0p4): log I/O error", 3 runs in
+    # 2026-12). The kernel removes this sysfs entry when the last user is gone.
+    - name: Wait until the kernel has closed the OS disk filesystem
+      ansible.builtin.shell:
+        cmd: |
+          for _ in $(seq 60); do
+            [ -e /sys/fs/xfs/nbd0p4 ] || exit 0
+            sleep 1
+          done
+          echo "/dev/nbd0p4 is still mounted 60 seconds after umount, in the mount namespace of:"
+          for pid in $(grep -l ' /dev/nbd0p4 ' /proc/[0-9]*/mountinfo 2>/dev/null | cut -d/ -f3); do
+            echo "${pid} $(cat "/proc/${pid}/comm" 2>/dev/null)"
+          done | head -40
+          exit 1
+      changed_when: false
 
     - name: Disconnect nbd device
       ansible.builtin.command:

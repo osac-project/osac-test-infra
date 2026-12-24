@@ -11,7 +11,7 @@ Automated deployment of a Netris Spectrum-X GPU cluster network simulation lab o
 - **Tools**: Ansible installed (`dnf install -y ansible-core`)
 - **License**: Netris license key at `./license.key` (gitignored)
 
-All other dependencies (EPEL, libvirt, qemu-kvm, Go, Pulumi, OpenTofu, openvpn, skopeo, etc.) are installed automatically by the `prerequisites` role.
+All other dependencies (EPEL, libvirt, qemu-kvm, Go, Pulumi, OpenTofu, skopeo, etc.) are installed automatically by the `prerequisites` role.
 
 ## Quick Start
 
@@ -44,7 +44,7 @@ All variables are in `group_vars/all.yml`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `gpu_server_count` | `4` | Number of GPU servers (minimum 1) |
+| `lab_spines`, `lab_leaves`, `lab_general_softgates`, `lab_snat_softgates`, `lab_servers`, `lab_oob` | `topology-defaults.json` | Device counts, from `LAB_SPINES`, `LAB_LEAVES`, ... They set `gpu_server_count` and the switch and softgate counts of `ns_fabric` |
 | `gpu_server_hostname` | `"hgx"` | GPU server name prefix |
 | `site_name` | `"Datacenter-1"` | Netris site name |
 | `ew_fabric_enable` | `0` | `1` to enable East-West fabric, `0` for NS-only |
@@ -72,12 +72,12 @@ All variables are in `group_vars/all.yml`.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `enable` | `1` | Enable NS fabric |
-| `leaf_count` | `2` | NS leaf switches |
-| `spine_count` | `2` | NS spine switches |
-| `softgate_count` | `4` | Softgate VMs |
+| `leaf_count` | `2` | NS leaf switches (from the `lab_*` counts) |
+| `spine_count` | `2` | NS spine switches (from the `lab_*` counts) |
+| `softgate_count` | `4` | Softgate VMs (from the `lab_*` counts) |
 | `softgate_roles` | `'["general","general","general","general"]'` | Softgate role assignment |
 | `softgate_node_type` | `"softgate_hs"` | Installer node type (dpdk disabled post-install) |
-| `oob_leaf_count` | `1` | OOB leaf switches |
+| `oob_leaf_count` | `0` | OOB leaf switches (from the `lab_*` counts) |
 | `oob_gpu_per_switch` | `4` | GPU servers per OOB leaf |
 
 ### VM Resources
@@ -116,7 +116,7 @@ make setup           # prerequisites + cache (first time)
 make deploy          # Full deployment (all roles in sequence)
 make destroy         # Tear down everything (K3s, VMs, topology)
 make verify          # Health check — asserts all switches, softgates, E-BGP healthy
-make connectivity    # Re-run connectivity only (VPN, socat, softgates, ISP)
+make connectivity    # Re-run connectivity only (management routes, socat, softgates, ISP)
 make cache           # Save K3s container + cloud images to local cache
 ```
 
@@ -175,7 +175,7 @@ netris-lab/
 │   ├── k3s_controller/                 # K3s, container image cache, Netris Helm chart, license
 │   ├── topology/                       # OpenTofu — creates switches, servers, links in controller
 │   ├── cloudsim/                       # Pulumi — creates KVM VMs simulating the topology
-│   ├── connectivity/                   # VPN, socat port forwarding, ISP FRR, softgate agents
+│   ├── connectivity/                   # management routes, socat port forwarding, ISP FRR, softgate agents
 │   ├── verify/                         # Health checks via Netris API
 │   └── lab_destroy/                    # Teardown: VMs, topology, K3s, bridges, cleanup
 ├── collections/

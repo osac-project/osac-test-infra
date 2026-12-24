@@ -34,86 +34,47 @@ resource "netris_subnet" "l4lb-pool" {
   depends_on                      = [netris_allocation.public-l4lb-allocation]
 }
 
-data "netris_network_interface" "sg0" {
-  name                            = "swp51s0@ns-leaf-0"
+# One ISP port, VLAN and /30 per softgate: 10.10.0.0/30, 10.10.0.4/30, ...
+data "netris_network_interface" "upstream" {
+  count                           = var.north-south-fabric.softgate-count
+  name                            = "swp51s${count.index}@ns-leaf-0"
   depends_on                      = [netris_switch.north-south-leaf]
 }
 
-data "netris_network_interface" "sg1" {
-  name                            = "swp51s1@ns-leaf-0"
-  depends_on                      = [netris_switch.north-south-leaf]
-}
-
-data "netris_network_interface" "sg2" {
-  name                            = "swp51s2@ns-leaf-0"
-  depends_on                      = [netris_switch.north-south-leaf]
-}
-
-data "netris_network_interface" "sg3" {
-  name                            = "swp51s3@ns-leaf-0"
-  depends_on                      = [netris_switch.north-south-leaf]
-}
-
-resource "netris_bgp" "upstream1" {
-  name                            = "upstream1"
+resource "netris_bgp" "upstream" {
+  count                           = var.north-south-fabric.softgate-count
+  name                            = "upstream${count.index + 1}"
   siteid                          = netris_site.site1.id
-  hardware                        = "ns-softgate-0"
+  hardware                        = "ns-softgate-${count.index}"
   neighboras                      = 65401
-  portid                          = data.netris_network_interface.sg0.id
-  vlanid                          = 10
+  portid                          = data.netris_network_interface.upstream[count.index].id
+  vlanid                          = 10 + count.index
   untagged                        = true
-  localip                         = "10.10.0.1/30"
-  remoteip                        = "10.10.0.2/30"
+  localip                         = "10.10.0.${4 * count.index + 1}/30"
+  remoteip                        = "10.10.0.${4 * count.index + 2}/30"
   prefixlistinbound               = null
   prefixlistoutbound              = var.north-south-fabric.bgp-prefix-list-outbound != "" ? [var.north-south-fabric.bgp-prefix-list-outbound] : null
   sendbgpcommunity                = null
   depends_on                      = [netris_softgate.north-south-softgate]
 }
 
-resource "netris_bgp" "upstream2" {
-  name                            = "upstream2"
-  siteid                          = netris_site.site1.id
-  hardware                        = "ns-softgate-1"
-  neighboras                      = 65401
-  portid                          = data.netris_network_interface.sg1.id
-  vlanid                          = 11
-  untagged                        = true
-  localip                         = "10.10.0.5/30"
-  remoteip                        = "10.10.0.6/30"
-  prefixlistinbound               = null
-  prefixlistoutbound              = var.north-south-fabric.bgp-prefix-list-outbound != "" ? [var.north-south-fabric.bgp-prefix-list-outbound] : null
-  sendbgpcommunity                = null
-  depends_on                      = [netris_softgate.north-south-softgate]
+# Labs deployed before the sessions had a count keep theirs.
+moved {
+  from = netris_bgp.upstream1
+  to   = netris_bgp.upstream[0]
 }
 
-resource "netris_bgp" "upstream3" {
-  name                            = "upstream3"
-  siteid                          = netris_site.site1.id
-  hardware                        = "ns-softgate-2"
-  neighboras                      = 65401
-  portid                          = data.netris_network_interface.sg2.id
-  vlanid                          = 12
-  untagged                        = true
-  localip                         = "10.10.0.9/30"
-  remoteip                        = "10.10.0.10/30"
-  prefixlistinbound               = null
-  prefixlistoutbound              = var.north-south-fabric.bgp-prefix-list-outbound != "" ? [var.north-south-fabric.bgp-prefix-list-outbound] : null
-  sendbgpcommunity                = null
-  depends_on                      = [netris_softgate.north-south-softgate]
+moved {
+  from = netris_bgp.upstream2
+  to   = netris_bgp.upstream[1]
 }
 
-resource "netris_bgp" "upstream4" {
-  name                            = "upstream4"
-  siteid                          = netris_site.site1.id
-  hardware                        = "ns-softgate-3"
-  neighboras                      = 65401
-  portid                          = data.netris_network_interface.sg3.id
-  vlanid                          = 13
-  untagged                        = true
-  localip                         = "10.10.0.13/30"
-  remoteip                        = "10.10.0.14/30"
-  prefixlistinbound               = null
-  prefixlistoutbound              = var.north-south-fabric.bgp-prefix-list-outbound != "" ? [var.north-south-fabric.bgp-prefix-list-outbound] : null
-  sendbgpcommunity                = null
-  depends_on                      = [netris_softgate.north-south-softgate]
+moved {
+  from = netris_bgp.upstream3
+  to   = netris_bgp.upstream[2]
+}
+
+moved {
+  from = netris_bgp.upstream4
+  to   = netris_bgp.upstream[3]
 }

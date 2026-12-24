@@ -113,6 +113,13 @@
       {{ pulumi_refresh.stderr | default('') }}
   when: pulumi_refresh.rc != 0
 
+# The provider starts a VM that is off whenever it updates it. On a lab in use,
+# Ironic decides which bare metal hosts are on.
+- name: Find the bare metal hosts that are off
+  command: virsh list --state-shutoff --name
+  register: hosts_off
+  changed_when: false
+
 - name: Deploy cloudsim VMs
   shell: |
     cd {{ cloudsim_dir }}
@@ -123,8 +130,20 @@
   register: pulumi_up
   changed_when: "'0 created' not in pulumi_up.stdout"
 
+- name: Turn off the hosts that the update started
+  command: virsh destroy {{ item }}
+  register: host_turned_off
+  changed_when: host_turned_off.rc == 0
+  failed_when: host_turned_off.rc != 0 and 'domain is not running' not in host_turned_off.stderr
+  loop: "{{ hosts_off.stdout_lines | intersect(lab_bare_metal_hosts) }}"
+
+# Every VM but the bare metal hosts, which can be off in a lab that is in use:
+# switches, softgates, the OCP node, mgmt-server and isp-server.
 - name: Verify VMs are running
-  shell: virsh list | grep -c running
-  register: vm_count
+  shell: virsh list --state-running --name
+  register: running_vms
   changed_when: false
-  failed_when: vm_count.stdout | int < 10
+  failed_when: >-
+    running_vms.stdout_lines | select | difference(lab_bare_metal_hosts) | length
+    < ns_fabric.spine_count | int + ns_fabric.leaf_count | int
+    + ns_fabric.oob_leaf_count | int + ns_fabric.softgate_count | int + 3

@@ -1,0 +1,90 @@
+---
+- name: Flush restrictive libvirt nftables chains
+  shell: |
+    nft flush chain ip filter LIBVIRT_FWI 2>/dev/null || true
+    nft flush chain ip filter LIBVIRT_FWO 2>/dev/null || true
+    nft flush chain ip filter LIBVIRT_FWX 2>/dev/null || true
+    if nft list chain ip libvirt_network guest_input &>/dev/null; then
+      nft flush chain ip libvirt_network guest_input
+      nft flush chain ip libvirt_network guest_output
+      nft add rule ip libvirt_network guest_input accept
+      nft add rule ip libvirt_network guest_output accept
+    fi
+  changed_when: false
+
+- name: Wait for mgmt-server VM to be reachable
+  wait_for:
+    host: 192.168.122.10
+    port: 22
+    timeout: 600
+    sleep: 15
+
+- name: Remove stale SSH host key for mgmt-server
+  # After destroy/redeploy the mgmt-server VM gets a new host key; clear
+  # known_hosts so the SSH check below does not fail with
+  # "REMOTE HOST IDENTIFICATION HAS CHANGED".
+  shell: ssh-keygen -R 192.168.122.10 2>/dev/null || true
+  changed_when: false
+
+# Switches and softgates get their addresses from it, so nothing after this works
+# without it. Its packages come from the internet; a slow mirror can take several
+# minutes. When it never starts, the failure shows the mgmt-server's cloud-init state.
+- name: Wait for mgmt-server DHCP server
+  block:
+    - name: Wait for mgmt-server DHCP server
+      shell: ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 root@192.168.122.10 "systemctl is-active isc-dhcp-server"
+      register: dhcp_server_check
+      until: dhcp_server_check.stdout == "active"
+      retries: 60
+      delay: 10
+      changed_when: false
+  rescue:
+    - name: Report why the DHCP server did not start on the mgmt-server
+      ansible.builtin.include_tasks: vm_boot_report.yml
+      vars:
+        vm_boot_report_reason: >-
+          isc-dhcp-server on the mgmt-server did not become active in 10 minutes
+          (last state: {{ dhcp_server_check.stdout | default('unknown') }})
+        vm_boot_report_hosts: [{name: mgmt-server, ip: 192.168.122.10}]
+        vm_boot_report_units: [isc-dhcp-server]
+
+# New labs have this from cloud-init. A lab deployed with the VPN gets it here,
+# before the VPN stops: its mgmt-server would send the agents into a dead tunnel.
+- name: Route the controller address on the mgmt-server
+  shell: |
+    ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 root@192.168.122.10 bash -s <<'REMOTE'
+    set -e
+    printf '%s\n' net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.ens4.send_redirects=0 > /etc/sysctl.d/90-lab-routes.conf
+    sysctl -qp /etc/sysctl.d/90-lab-routes.conf
+    if [ -e /etc/openvpn/server.conf ]; then  # deployed with the VPN: keep the route over a reboot
+        echo 'network: {version: 2, ethernets: {ens4: {routes: [{to: {{ controller_agent_ip }}/32, via: {{ mgmt_bridge_ip }}}]}}}' > /etc/netplan/90-controller-route.yaml
+        chmod 600 /etc/netplan/90-controller-route.yaml
+        systemctl disable openvpn@server
+    fi
+    ip route replace {{ controller_agent_ip }}/32 via {{ mgmt_bridge_ip }} dev ens4
+    REMOTE
+  changed_when: false
+
+# Labs deployed before the direct routes reached the switches through this tunnel.
+- name: Stop the VPN client of an older lab
+  systemd:
+    name: openvpn-client@client
+    state: stopped
+    enabled: false
+  failed_when: false
+
+# The agents on the switches and softgates reach the controller at this address.
+# The mgmt-server, their gateway, routes it here (netris-cloudsim templates.go).
+- name: Give the lab host the controller address
+  command: ip addr replace {{ controller_agent_ip }}/32 dev {{ mgmt_bridge_name }}
+  changed_when: false
+
+# The softgates route only the controller address back to the management network,
+# so what the host sends them must come from it. K3s pods do not get this source
+# address: they answer the agents through socat, but cannot open connections to them.
+- name: Route the switch and softgate management networks through the mgmt-server
+  command: >-
+    ip route replace {{ item }} via {{ servers_gw | ansible.utils.ipaddr('address') }}
+    dev {{ mgmt_bridge_name }} src {{ controller_agent_ip }}
+  changed_when: false
+  loop: "{{ [ns_fabric.mgmt_subnet] + ([ipam_mgmt] if ew_fabric_enable | int == 1 else []) }}"

@@ -31,6 +31,7 @@
 #   COMPONENT_POLL_SECONDS  (load) poll interval, default 10
 #
 # Files in COMPONENT_STATE_DIR:
+#   component-N.log output of a running image build, moved to build.log when all end
 #   build.log       output of "build"            build.pid  the detached builder
 #   status          exit code of "build", written last
 #   log.printed     marks that build.log already went to the job log
@@ -40,6 +41,8 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 UBI_MIRROR_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/ubi-mirror.sh"
+# shellcheck source=.github/scripts/retry.sh
+source "${SCRIPT_DIR}/../../.github/scripts/retry.sh"
 LOAD_IMAGE_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/load_image_onto_node.py"
 
 MODE="${1:-}"
@@ -111,6 +114,18 @@ ansible_builder() {
   "${venv}/bin/ansible-builder" "$@"
 }
 
+# build_image <variable> <tag> <podman build arguments>
+build_image() {
+  local var_name=$1 tag=$2 began=${SECONDS}
+  shift 2
+  # Finished layers stay cached, so a second build only repeats the step that failed.
+  if ! retry 2 podman build "$@"; then
+    echo "::error::${var_name} did not build"
+    return 1
+  fi
+  echo "Built ${var_name}=${tag} in $((SECONDS - began))s"
+}
+
 build() {
   : "${OSAC_REPO:?OSAC_REPO is required}"
   : "${OSAC_BRANCH:?OSAC_BRANCH is required}"
@@ -131,7 +146,7 @@ build() {
     fi
   done
 
-  local overrides="{}" images=()
+  local overrides="{}" images=() vars=() containerfiles=() contexts=() flags=()
   declare -A pinned_sha
   local repo ref file build_type context tag src repo_url sha
   local component_dir build_context containerfile_name var_name
@@ -156,10 +171,10 @@ build() {
     if [[ -n "${pinned_sha[$repo]:-}" ]]; then
       sha="${pinned_sha[$repo]}"
       echo "Cloning ${repo} at pinned SHA ${sha} (first clone resolved this from ref '${ref}')."
-      git -C "${src}" fetch --depth 1 "${repo_url}" "${sha}"
+      retry 3 git -C "${src}" fetch --depth 1 "${repo_url}" "${sha}"
       git -C "${src}" checkout FETCH_HEAD
     else
-      git -C "${src}" fetch --depth 1 "${repo_url}" "${ref}"
+      retry 3 git -C "${src}" fetch --depth 1 "${repo_url}" "${ref}"
       git -C "${src}" checkout FETCH_HEAD
       sha=$(git -C "${src}" rev-parse HEAD)
       pinned_sha[$repo]="${sha}"
@@ -181,18 +196,41 @@ build() {
     if [[ "${build_type}" == "ansible-builder" ]]; then
       ansible_builder create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
       prepull_ubi_bases "${component_dir}/context/Containerfile"
-      podman build -t "${tag}" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
+      containerfiles+=("${component_dir}/context/Containerfile")
+      contexts+=("${component_dir}/context")
+      flags+=("")
     else
       prepull_ubi_bases "${component_dir}/${containerfile_name}"
-      podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG -t "${tag}" -f "${component_dir}/${containerfile_name}" "${build_context}"
+      containerfiles+=("${component_dir}/${containerfile_name}")
+      contexts+=("${build_context}")
+      flags+=("--env GODEBUG=http2client=0 --unsetenv GODEBUG")
     fi
 
     var_name=$(var_name_for "${image_key}")
     overrides=$(jq -c --arg k "${var_name}" --arg v "${tag}" '. + {($k): $v}' <<<"${overrides}")
     images+=("${tag}")
-    echo "Built ${var_name}=${tag}"
+    vars+=("${var_name}")
     echo "::endgroup::"
   done
+
+  # All at once: one after another they took longer than the lab and OCP deploy.
+  local pids=() failed=0
+  for i in "${!images[@]}"; do
+    # shellcheck disable=SC2086  # flags are separate words
+    build_image "${vars[$i]}" "${images[$i]}" ${flags[$i]} -t "${images[$i]}" -f "${containerfiles[$i]}" "${contexts[$i]}" \
+      > "${COMPONENT_STATE_DIR}/component-${i}.log" 2>&1 &
+    pids+=("$!")
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || failed=1
+  done
+  for i in "${!pids[@]}"; do
+    echo "::group::Build log of ${vars[$i]}"
+    cat "${COMPONENT_STATE_DIR}/component-${i}.log"
+    rm -f "${COMPONENT_STATE_DIR}/component-${i}.log"
+    echo "::endgroup::"
+  done
+  [[ "${failed}" -eq 0 ]] || exit 1
 
   # Written only after the last build, so a reader never sees a partial result.
   printf '%s\n' "${images[@]}" > "${COMPONENT_STATE_DIR}/images.txt.tmp"
@@ -229,6 +267,8 @@ start() {
 print_build_log() {
   if [[ -f "${COMPONENT_STATE_DIR}/build.log" ]]; then
     cat "${COMPONENT_STATE_DIR}/build.log"
+    # Images that were still building.
+    cat "${COMPONENT_STATE_DIR}"/component-*.log 2> /dev/null || true
     : > "${COMPONENT_STATE_DIR}/log.printed"
   fi
 }

@@ -70,12 +70,13 @@ test-bmaas:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/networking/bmaas/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-networking.xml
 
-# -n 0 keeps the BMH-consuming sanity tests serial. Every test drives a full BMI
-# lifecycle against real Ironic, so the Netris suite running this target needs a
-# much larger step timeout than the others (test-timeout-minutes).
+# One worker per bare metal host of the lab: three of the tests each drive a full
+# BMI lifecycle on a host of their own against real Ironic. The Netris suite
+# running this target needs a larger step timeout than the others
+# (test-timeout-minutes).
 test-bmaas-sanity:
 	mkdir -p $(REPORTS_DIR)
-	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/bmaas/sanity/ -x -n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-sanity.xml
+	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/bmaas/sanity/ -x -n 3 -v --tb=short $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/bmaas-sanity.xml
 
 # -n 0 keeps the BMH-consuming sanity and regression tests serial. Like the
 # sanity cohort, every test drives full BMI lifecycles against real Ironic, so
@@ -89,16 +90,17 @@ OSAC_MONO_DIR ?= /opt/osac
 
 # full-ci enables all services. Run regular E2E plus the stretched test, serially.
 # networking/vmaas is one ordered module and must not be filtered; networking/bmaas
-# keeps PROTOCOL_ICMP rules, which the API rejects with cudn_evpn.
-FULL_TEST_IGNORE = --ignore=tests/e2e/networking/vmaas --ignore=tests/e2e/networking/bmaas
+# keeps PROTOCOL_ICMP rules, which the API rejects with cudn_evpn; networking/caas
+# has its own dedicated Netris suite.
+FULL_TEST_IGNORE = --ignore=tests/e2e/networking/vmaas --ignore=tests/e2e/networking/bmaas --ignore=tests/e2e/networking/caas
 FULL_TEST_FILTER = not test_cluster_provisioning_chain_by_name and not test_cross_tenant_cluster_template_reference and not test_create_subnet_with_virtual_network_by_name and not test_disabled_services and not external_ip
 test-full:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/ $(FULL_TEST_IGNORE) -n 0 -v --tb=short -k "$(if $(TEST),($(TEST)) and )$(FULL_TEST_FILTER)" --junitxml=$(abspath $(REPORTS_DIR))/full.xml
 
-# Dedicated Netris suites can be added to the OSAC mono-repo later. Their
-# pytest fixtures will create the shared tenants when those suites run.
-OSAC_CAAS_NETRIS_TEST_PATH ?= tests/e2e/caas/regression/netris
+# Dedicated Netris suites live in the OSAC mono-repo. Their pytest fixtures
+# create the shared tenants when those suites run.
+OSAC_CAAS_NETRIS_TEST_PATH ?= tests/e2e/networking/caas
 OSAC_MAAS_NETRIS_TEST_PATH ?= tests/e2e/maas/regression/netris
 
 test-caas-networking test-caas_networking:

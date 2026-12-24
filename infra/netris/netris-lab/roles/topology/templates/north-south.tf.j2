@@ -171,15 +171,23 @@ resource "netris_softgate" "north-south-softgate" {
 
 #### Declaration of North-South Fabric links ####
 
-{% if ocp_evpn_bgp_active_backup | default(false) | bool %}# Reserve the selected backup endpoint and relocate only the server link
-# that occupies it. Spare ports must stay below the fabric uplink ranges.
+# The leaf and port of every server link: eth9 and eth10 of each server in turn. A
+# server uses both leaves of its pair, on the same port, or two ports of the only leaf.
 locals {
-  ocp-evpn-server-links = [
-    for index in range(var.gpu-server-count * 2) : {
+  server-links = [
+    for index in range(var.gpu-server-count * 2) : var.north-south-fabric.leaf-count == 1 ? { leaf = 0, port = index } : {
       leaf = index % 2 + 2 * floor(index / (var.gpu-server-count / var.north-south-fabric.leaf-count * 4))
       port = floor(index / 2) - (var.gpu-server-count / var.north-south-fabric.leaf-count * 2) * floor(index / (var.gpu-server-count / var.north-south-fabric.leaf-count * 4))
     }
   ]
+{% if not ocp_evpn_bgp_active_backup | default(false) | bool %}
+  server-ports = local.server-links[*].port
+{% endif %}
+}
+
+{% if ocp_evpn_bgp_active_backup | default(false) | bool %}# Reserve the selected backup endpoint and relocate only the server link
+# that occupies it. Spare ports must stay below the fabric uplink ranges.
+locals {
   ocp-evpn-backup-leaf       = {{ ocp_evpn_backup_leaf_index | int }}
   ocp-evpn-backup-port-parts = regex("^swp([0-9]+)s([0-9]+)$", "{{ ocp_evpn_backup_leaf_port }}")
   ocp-evpn-backup-port       = (tonumber(local.ocp-evpn-backup-port-parts[0]) - 1) * var.north-south-fabric.leaf-port-breakout + tonumber(local.ocp-evpn-backup-port-parts[1])
@@ -189,15 +197,15 @@ locals {
     var.north-south-fabric.leaf-to-softgate-start-port
   )
   ocp-evpn-occupied-ports = [
-    for link in local.ocp-evpn-server-links : link.port
+    for link in local.server-links : link.port
     if link.leaf == local.ocp-evpn-backup-leaf
   ]
   ocp-evpn-spare-port = try([
     for port in range(local.ocp-evpn-server-port-limit) : port
     if port != local.ocp-evpn-backup-port && !contains(local.ocp-evpn-occupied-ports, port)
   ][0], -1)
-  ocp-evpn-server-ports = [
-    for link in local.ocp-evpn-server-links :
+  server-ports = [
+    for link in local.server-links :
     link.leaf == local.ocp-evpn-backup-leaf && link.port == local.ocp-evpn-backup-port ? local.ocp-evpn-spare-port : link.port
   ]
 }
@@ -206,24 +214,20 @@ locals {
 resource "netris_link" "north-south-leaf-to-gpu-server" {
   count                           = (var.north-south-fabric.enable * var.gpu-server-count * 2)
   ports                           = [
-{% if ocp_evpn_bgp_active_backup | default(false) | bool %}
-                                      "swp${floor(local.ocp-evpn-server-ports[count.index] / var.north-south-fabric.leaf-port-breakout) + 1}s${local.ocp-evpn-server-ports[count.index] % var.north-south-fabric.leaf-port-breakout}@${netris_switch.north-south-leaf[local.ocp-evpn-server-links[count.index].leaf].name}",
-{% else %}
-                                      "swp${ (  floor ( (floor(count.index/2) -  ( (var.gpu-server-count/var.north-south-fabric.leaf-count*2) * floor(count.index/(var.gpu-server-count/var.north-south-fabric.leaf-count*4)))) / var.north-south-fabric.leaf-port-breakout )+1  )}s${(floor(count.index/2) - ((var.gpu-server-count/var.north-south-fabric.leaf-count*2) * floor(count.index/(var.gpu-server-count/var.north-south-fabric.leaf-count*4)))) - var.north-south-fabric.leaf-port-breakout*floor((floor(count.index/2) - ((var.gpu-server-count/var.north-south-fabric.leaf-count*2) * floor(count.index/(var.gpu-server-count/var.north-south-fabric.leaf-count*4))))/var.north-south-fabric.leaf-port-breakout) }@${netris_switch.north-south-leaf[(count.index - (2*floor(count.index/2)) + (2*(floor(count.index/(var.gpu-server-count/var.north-south-fabric.leaf-count*4) )) ) )].name}",
-{% endif %}
+                                      "swp${floor(local.server-ports[count.index] / var.north-south-fabric.leaf-port-breakout) + 1}s${local.server-ports[count.index] % var.north-south-fabric.leaf-port-breakout}@${netris_switch.north-south-leaf[local.server-links[count.index].leaf].name}",
                                       "eth${(count.index - (2*floor(count.index/2)) + local.gpu-server-first-ns-port)}@${netris_server.hgx[(floor(count.index/2))].name}"
   ]
   ipv4                            = [
 {% if ocp_underlay_enabled | default(false) | bool %}
-                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 1)) : "${var.north-south-fabric.gpu-server-ns-nexthop}",
-                                      count.index == {{ ocp_underlay_leaf_index | int }} ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 2)) : "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"
+                                      count.index == 1 ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 1)) : "${var.north-south-fabric.gpu-server-ns-nexthop}",
+                                      count.index == 1 ? format("%s/{{ ocp_underlay_p2p_cidr.split('/')[-1] }}", cidrhost("{{ ocp_underlay_p2p_cidr }}", 2)) : "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"
 {% else %}
                                       "${var.north-south-fabric.gpu-server-ns-nexthop}",
                                       "${cidrhost(var.north-south-fabric.gpu-server-ns-subnet, (floor(count.index/2) + 1) )}/${replace(var.north-south-fabric.gpu-server-ns-subnet, "/.*//", "")}"
 {% endif %}
   ]
 {% if ocp_underlay_enabled | default(false) | bool %}
-  underlay                        = count.index == {{ ocp_underlay_leaf_index | int }} ? "enabled" : "disabled"
+  underlay                        = count.index == 1 ? "enabled" : "disabled"
 {% else %}
   underlay                        = "disabled"
 {% endif %}
@@ -242,7 +246,7 @@ resource "netris_link" "north-south-leaf-to-gpu-server" {
       error_message = "The EVPN backup port must be a valid server-facing breakout port below the fabric uplink ranges."
     }
     precondition {
-      condition     = !contains(slice(local.ocp-evpn-server-links, 0, 2), { leaf = local.ocp-evpn-backup-leaf, port = local.ocp-evpn-backup-port })
+      condition     = !contains(slice(local.server-links, 0, 2), { leaf = local.ocp-evpn-backup-leaf, port = local.ocp-evpn-backup-port })
       error_message = "The EVPN backup port must not replace h00's existing data or primary-underlay link."
     }
     precondition {
@@ -297,7 +301,7 @@ resource "netris_link" "north-south-leaf-to-spine" {
 
 #OOB: GPU Servers links
 resource "netris_link" "north-south-oob-leaf-to-server" {
-  count                           = (var.north-south-fabric.enable * var.gpu-server-count)
+  count                           = (var.north-south-fabric.enable * var.gpu-server-count * min(var.north-south-fabric.oob-leaf-count, 1))
   ports                           = [
                                       "eth${local.gpu-server-oob-port}@${netris_server.hgx[count.index].name}",
                                       "swp${( count.index - (var.north-south-fabric.oob-gpu-per-switch*floor(count.index / var.north-south-fabric.oob-gpu-per-switch) ) + var.north-south-fabric.oob-first-gpu-port +1 )}@${netris_switch.north-south-oob-leaf[floor(count.index / var.north-south-fabric.oob-gpu-per-switch)].name}"
@@ -348,11 +352,16 @@ resource "netris_link" "softgates-eth1" {
   ]
 }
 
+# With one leaf, the eth2 links follow the eth1 links on the same leaf.
+locals {
+  softgate-eth2-start-port = var.north-south-fabric.leaf-to-softgate-start-port + (var.north-south-fabric.softgate-leaf-list[0] == var.north-south-fabric.softgate-leaf-list[1] ? var.north-south-fabric.softgate-count : 0)
+}
+
 resource "netris_link" "softgates-eth2" {
   count                           = (var.north-south-fabric.enable * var.north-south-fabric.softgate-count)
   ports                           = [
                                       "eth2@${netris_softgate.north-south-softgate[count.index].name}",
-                                      "swp${ floor((var.north-south-fabric.leaf-to-softgate-start-port+count.index)/var.north-south-fabric.leaf-port-breakout)+1 }s${((var.north-south-fabric.leaf-to-softgate-start-port+count.index) - (var.north-south-fabric.leaf-port-breakout*floor((var.north-south-fabric.leaf-to-softgate-start-port+count.index)/var.north-south-fabric.leaf-port-breakout)))}@${netris_switch.north-south-leaf[var.north-south-fabric.softgate-leaf-list[1]].name}"
+                                      "swp${ floor((local.softgate-eth2-start-port+count.index)/var.north-south-fabric.leaf-port-breakout)+1 }s${((local.softgate-eth2-start-port+count.index) - (var.north-south-fabric.leaf-port-breakout*floor((local.softgate-eth2-start-port+count.index)/var.north-south-fabric.leaf-port-breakout)))}@${netris_switch.north-south-leaf[var.north-south-fabric.softgate-leaf-list[1]].name}"
   ]
   ipv4                            = [
                                       "169.254.${(count.index+129)}.${(1+(2*count.index))}/31",

@@ -1,6 +1,6 @@
 ---
-- name: Setup VPN
-  include_tasks: vpn.yml
+- name: Setup management routes
+  include_tasks: mgmt_routes.yml
 
 - name: Setup socat port forwarding
   include_tasks: socat.yml

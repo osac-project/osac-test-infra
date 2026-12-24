@@ -34,7 +34,7 @@
       argv: [systemctl, --failed, --no-pager]
     - label: systemd unit inventory
       path: systemd/lab-units.txt
-      argv: [systemctl, list-units, --all, --no-pager, 'k3s*', 'libvirt*', 'virtqemud*', 'dnsmasq*', 'openvpn*', 'socat-forwarder@*', 'NetworkManager*', 'firewalld*']
+      argv: [systemctl, list-units, --all, --no-pager, 'k3s*', 'libvirt*', 'virtqemud*', 'dnsmasq*', 'socat-forwarder@*', 'NetworkManager*', 'firewalld*']
     - label: host warning and error journal
       path: journal/warnings-errors.txt
       argv: [journalctl, -b, --no-pager, -p, warning, -n, '2000']
@@ -74,7 +74,6 @@
     - libvirtd
     - virtqemud
     - dnsmasq
-    - openvpn-client@client
     - firewalld
     - NetworkManager
   loop_control:
@@ -226,7 +225,13 @@
     _gather_lab_command:
       label: "QEMU log {{ _gather_qemu_log.path | basename }}"
       path: "libvirt/qemu/{{ _gather_qemu_log.path | basename }}"
-      argv: [tail, -n, '4000', "{{ _gather_qemu_log.path }}"]
+      argv:
+        - bash
+        - -c
+        - tail -n 4000 "$1" | bash "$2" --mask
+        - _
+        - "{{ _gather_qemu_log.path }}"
+        - "{{ role_path }}/../../scripts/lab-boot-read.sh"
 
 - name: Find K3s installer response diagnostics
   ansible.builtin.find:

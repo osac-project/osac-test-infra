@@ -32,7 +32,7 @@ type TmplMapEachDevBlock map[string]interface{}
 //     with an "apt-wait:" prefix.
 //   - "aptRetryMissingPackages" reinstalls what cloud-init's packages step failed
 //     to install: that step logs the failure and goes on, so the mgmt-server
-//     booted without openvpn. The server and softgate run it after the mirror
+//     booted without a DHCP server. The server and softgate run it after the mirror
 //     wait, since their packages step can run before the mirror resolves. Each
 //     retry is logged with an "apt-retry:" prefix.
 const aptTemplate = `
@@ -110,6 +110,33 @@ apt:
 {{- end }}
 `
 
+// controllerIP is the address the Netris agents use for the controller. The lab
+// host holds it on br-mgmt (roles/connectivity/tasks/mgmt_routes.yml).
+const controllerIP = "10.8.0.2"
+
+// mgmtPackages is what the mgmt-server installs besides the common packages.
+var mgmtPackages = []string{"apache2", "isc-dhcp-server", "iptables-persistent"}
+
+// dhcpRangeXslt limits the DHCP range of a libvirt network. The provider always hands
+// out the whole subnet, so any VM could lease an address the lab reserves later (the
+// OCP node's 10.99.0.254, which Ironic needs).
+func dhcpRangeXslt(start, end string) string {
+	return fmt.Sprintf(`<?xml version="1.0" ?>
+<xsl:stylesheet version="1.0"
+xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:output omit-xml-declaration="yes" indent="yes"/>
+<xsl:template match="node()|@*">
+<xsl:copy>
+<xsl:apply-templates select="node()|@*"/>
+</xsl:copy>
+</xsl:template>
+<xsl:template match="/network/ip/dhcp/range">
+<range start="%s" end="%s"/>
+</xsl:template>
+</xsl:stylesheet>
+`, start, end)
+}
+
 func domainXslt(vmSpecs ToTemplate) string {
 
 	// Create a function map with the 'mod' and 'div' functions
@@ -165,6 +192,15 @@ xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
 {{- end }}
 {{- end }}
 </devices>
+</xsl:template>
+<!-- Keep the serial console in a file: it is the only log of a VM that never gets on
+the network. gather-infra collects /var/log/libvirt/qemu/*.log. -->
+<xsl:template match="/domain/devices/console">
+<xsl:copy>
+<xsl:apply-templates select="@*"/>
+<log file="/var/log/libvirt/qemu/{/domain/name}-serial.log" append="on"/>
+<xsl:apply-templates select="node()"/>
+</xsl:copy>
 </xsl:template>
 </xsl:stylesheet>
 `)
@@ -373,7 +409,7 @@ write_files:{{ template "aptMirrorLists" . }}
         ethernets:
           ens4:
             routes:
-              - to: 10.8.0.0/30
+              - to: ` + controllerIP + `/32
                 via: DEFAULT_GW_HERE
 
   - path: /etc/network_nics_up.sh
@@ -674,7 +710,7 @@ runcmd:
     for attempt in 1 2 3; do
         echo 'nameserver {{ .dnsServer }}' > /etc/resolv.conf
         echo "netris-install: attempt $attempt started $(date -u +%H:%M:%S)"
-        sh /root/netris-install.sh --lo $MAINIP --controller 10.8.0.2 --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --node-type softgate_hs --apt-repo $APT_REPO --debug
+        sh /root/netris-install.sh --lo $MAINIP --controller ` + controllerIP + ` --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --node-type softgate_hs --apt-repo $APT_REPO --debug
         rc=$?
         echo "netris-install: installer exited $rc at $(date -u +%H:%M:%S) (attempt $attempt)"
         [ "$rc" -eq 0 ] && break
@@ -688,6 +724,10 @@ runcmd:
 
     # Installer hardcodes DNS to 1.1.1.1 — restore lab DNS
     echo 'nameserver {{ .dnsServer }}' > /etc/resolv.conf
+
+    # The agent takes the network over from networkd, which then never reports it
+    # online: every later boot waited for it for two minutes, and it failed.
+    systemctl mask systemd-networkd-wait-online.service
 
     reboot
 
@@ -1165,6 +1205,10 @@ ethernets:
     {{- range $item := .ips }}
       - {{ $item.DefaultGateway }}/{{ $item.Subnet.Length }}
     {{- end }}
+    # The Netris agents reach the controller at this address, which the lab host holds.
+    routes:
+      - to: ` + controllerIP + `/32
+        via: {{ .labHostIP }}
 
 `)
 		if err != nil {
@@ -1215,25 +1259,12 @@ runcmd:
   - [ sh, -c, 'chmod 644 /var/www/html/authorized_keys' ]
   - [ sh, -c, 'cp /tmp/rules.v4 /etc/iptables/rules.v4' ]
   - [ sh, -c, 'echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf' ]
+  # It forwards between hosts of one link. A redirect would teach them a direct
+  # path that the other side does not route back.
+  - [ sh, -c, 'echo "net.ipv4.conf.all.send_redirects=0" >> /etc/sysctl.conf' ]
+  - [ sh, -c, 'echo "net.ipv4.conf.ens4.send_redirects=0" >> /etc/sysctl.conf' ]
   - [ sh, -c, 'sysctl -p' ]
   - [ sh, -c, 'iptables-restore < /etc/iptables/rules.v4' ]
-  - |
-    # -f so an HTTP error is not saved as the file (OpenVPN then never starts);
-    # each result is logged to cloud-init-output.log. cloud-init joins every runcmd
-    # entry into one /bin/sh script, so an exit here ends all of runcmd: exit only
-    # on failure, when OpenVPN cannot start anyway.
-    base=https://raw.githubusercontent.com/rawfilescloud/ovpn-config-examples/main
-    rc=0
-    for f in ca.crt dh.pem myservername.crt myservername.key ta.key; do
-        curl -fsS --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 120 \
-            -w 'ovpn-download: %{url_effective} http=%{http_code} ip=%{remote_ip} time=%{time_total}s\n' \
-            -o "/etc/openvpn/$f" "$base/$f" || { echo "ovpn-download: FAILED $base/$f" >&2; rc=1; }
-    done
-    [ "$rc" -eq 0 ] || exit 1
-  - [ sh, -c, 'cp /tmp/ovpn-server.conf /etc/openvpn/server.conf' ]
-  - [ sh, -c, 'mkdir /etc/openvpn/ccd' ]
-  - [ sh, -c, 'echo "ifconfig-push 10.8.0.2 255.255.255.0" > /etc/openvpn/ccd/myclient1' ]
-  - [ sh, -c, 'systemctl start openvpn@server' ]
   - |
     #!/bin/bash
 
@@ -1243,34 +1274,6 @@ runcmd:
     apt-get purge unattended-upgrades needrestart -y || true
 
 write_files:{{ template "aptMirrorLists" . }}
-  - path: /tmp/ovpn-server.conf
-    content: |
-      port 1194
-      proto tcp
-      proto tcp6
-      dev tun
-
-      ca ca.crt
-      cert myservername.crt
-      key myservername.key
-      dh dh.pem
-      server 10.8.0.0 255.255.255.0
-      ifconfig-pool-persist /var/log/openvpn/ipp.txt
-
-      {{- range $item := .ips }}
-      push "route {{ $item.Subnet.Prefix }} {{ subnetMask $item.Prefix }}"
-      {{- end }}
-      push "route 192.168.122.0 255.255.255.0"
-
-      client-config-dir ccd
-      keepalive 10 120
-      tls-auth ta.key 0 # This file is secret
-      cipher AES-256-CBC
-      persist-key
-      persist-tun
-      status /var/log/openvpn/openvpn-status.log
-      verb 3
-      explicit-exit-notify 0
   - path: /tmp/rules.v4
     content: |
       # Generated by iptables-save v1.8.7 on Fri Mar 17 17:29:35 2023
@@ -1386,9 +1389,9 @@ write_files:{{ template "aptMirrorLists" . }}
 
       # Check if NOS is cumulus_nvue
       if [ "$NOS" == "cumulus_nvue" ]; then
-          curl -fksSL https://get.netris.io | sh -s -- --lo $MAINIP --controller 10.8.0.2 --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --hw-nos cumulus_nvue --apt-repo $APT_REPO --debug
+          curl -fksSL https://get.netris.io | sh -s -- --lo $MAINIP --controller ` + controllerIP + ` --ctl-version $VERSION --hostname $HOSTNAME --auth $AUTHKEY --hw-nos cumulus_nvue --apt-repo $APT_REPO --debug
       else
-          curl -fksSL https://get.netris.io | sh -s -- --lo $MAINIP --controller 10.8.0.2 --ctl-version $VERSION_OLD --hostname $HOSTNAME --auth $AUTHKEY --apt-repo $APT_REPO --debug
+          curl -fksSL https://get.netris.io | sh -s -- --lo $MAINIP --controller ` + controllerIP + ` --ctl-version $VERSION_OLD --hostname $HOSTNAME --auth $AUTHKEY --apt-repo $APT_REPO --debug
       fi
 
       reboot

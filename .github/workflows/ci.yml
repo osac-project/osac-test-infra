@@ -61,12 +61,25 @@ jobs:
           python3 -I .github/scripts/deploy_setup_playbook_test.py
           python3 -I .github/scripts/gather_diagnostics_test.py
           python3 -I .github/scripts/netris_lab_apt_test.py
+          python3 -I .github/scripts/netris_lab_topology_test.py
           python3 -I .github/scripts/netris_no_direct_rules_test.py
+          python3 -I .github/scripts/netris_vm_memory_test.py
+          python3 -I .github/scripts/netris_parallel_tests_test.py
           python3 -I .github/scripts/netris_storage_tier_scope_test.py
           python3 -I .github/scripts/load_image_onto_node_test.py
           python3 -I .github/scripts/quarantine_list_test.py
           python3 -I .github/scripts/pytest_filter_argument_test.py
           python3 -I .github/scripts/quarantine_overlay_test.py
+      # The EC2 runner gets ansible-core 2.15, and its template results differ
+      # from the current version's. It does not run on Python 3.14.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7
+        with:
+          python-version: "3.11"
+      - name: Netris lab variables on the runner's Ansible version
+        run: |
+          set -euo pipefail
+          python3 -m pip install 'ansible-core>=2.15,<2.16' 'PyYAML>=6.0,<7'
+          python3 -I .github/scripts/netris_lab_render_test.py
       - name: Shell script tests
         run: |
           set -euo pipefail

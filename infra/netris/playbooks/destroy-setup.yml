@@ -84,7 +84,7 @@
             - "{{ public_bridge_name }}"
             - cni0
             - flannel.1
-            - tun0
+            - tun0  # labs deployed with the VPN
           ignore_errors: true
 
         - name: Remove trusted zone CIDRs

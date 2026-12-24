@@ -25,15 +25,17 @@ and Ansible variable mapping, see the [Netris target and option reference](targe
 The [netris-lab](https://github.com/danmanor/netris-lab) deploys a full simulated Spectrum-X GPU cluster network on a single bare-metal host using KVM/libvirt:
 
 - **Netris controller** on K3s — manages all network devices via REST/gRPC API
-- **~13 switch VMs** (Cumulus Linux) — leaf/spine fabric for North-South connectivity
+- **5 switch VMs** (Cumulus Linux) — leaf/spine fabric for North-South connectivity
 - **4 softgate VMs** — provide NAT/L4LB and BGP peering for internet access
 - **4 server VMs** (hgx-00 to hgx-03) — simulated GPU servers, managed by Netris
+
+These are the default counts; a run can ask for others, see [Lab topology](#lab-topology).
 
 This repo takes the first server (hgx-00), resizes it for OCP, configures Netris networking (VPC, VNet, Subnet), and installs OpenShift SNO on it using the Assisted Installer. CaaS and MaaS use the remaining three servers as BMaaS-managed worker VMs. BMaaS provides the BareMetalHosts; the OSAC cluster order provisions and assigns only the requested worker count.
 
 ```
 Bare-metal host
-└── netris-lab (~15 VMs)
+└── netris-lab (~14 VMs)
     ├── Netris controller (K3s)
     ├── Switches (leaf/spine fabric)
     ├── Softgates (NAT → internet)
@@ -74,6 +76,53 @@ operators differ per scenario too — MCE and Metal3 add ~2 vCPU / ~8 GiB of req
 64 GiB SNO that KubeVirt already fills — and a live lab **cannot** be flipped from one scenario to
 another (the fulfillment service refuses to enable CaaS/BMaaS once VirtualNetworks exist), so size
 for the scenario before the first install.
+
+## Lab topology
+
+Each lab chooses how many devices it is built from, with one environment variable per item. A
+variable that is not set keeps its default from `netris-lab/topology-defaults.json`.
+
+- **Make:** `LAB_SPINES=1 LAB_LEAVES=1 make e2e INFRA=netris DEPLOY_SUITE=vmaas`. Every later
+  target of that lab needs the same values, so `export` them. Changing the counts of a running lab is
+  not supported: destroy it first.
+- **Workflows:** the inputs `lab-spines`, `lab-leaves`, `lab-general-softgates`, `lab-snat-softgates`,
+  `lab-servers`, `lab-oob` and `lab-{switch,softgate,ocp,host}-{memory-gb,vcpu}` of the VMaaS, BMaaS and CaaS Netris workflows. A caller sets its own, for
+  example `lab-leaves: "1"`; its manual dispatch has the same inputs.
+  The `stretched` choice of the VMaaS workflow runs only the stretched tests, on the `full` deployment.
+
+| Variable | Default | Allowed | Why |
+|---|---|---|---|
+| `LAB_SPINES` | 2 | 1-2 | A leaf has room for the uplinks of two spines; the next port belongs to the ISP |
+| `LAB_LEAVES` | 2 | 1, 2, 4 | A server uses a pair of leaves, or two ports of the only leaf |
+| `LAB_GENERAL_SOFTGATES` | 2 | 1-3 | They carry DNAT and ExternalIPs |
+| `LAB_SNAT_SOFTGATES` | 2 | 1-3 | They carry all SNAT, which the OCP node needs to pull images |
+| `LAB_SERVERS` | 4 | 1-16 | The first one is the OCP node, the others are the bare metal hosts, which stay off until the BMaaS setup |
+| `LAB_OOB` | 0 | 0-1 | `1` adds the out-of-band switches, one per four servers. No suite uses them |
+| `LAB_SWITCH_MEMORY_GB` | 8 | 2-16 | Memory of each switch |
+| `LAB_SOFTGATE_MEMORY_GB` | 8 | 2-16 | Memory of each softgate |
+| `LAB_OCP_MEMORY_GB` | 64 | 32-128 | Memory of the OCP node, with OSAC and the VMs of the VMaaS tests |
+| `LAB_HOST_MEMORY_GB` | 8; CaaS 16, MaaS 20 | 4-32 | Memory of each bare metal host and of its BMI type |
+| `LAB_SWITCH_VCPU` | 4 | 1-8 | vCPUs of each switch |
+| `LAB_SOFTGATE_VCPU` | 2 | 1-8 | vCPUs of each softgate |
+| `LAB_OCP_VCPU` | 20 | 8-64 | vCPUs of the OCP node; the VAST storage run sets 32 |
+| `LAB_HOST_VCPU` | 4; MaaS 10 | 2-16 | vCPUs of each bare metal host and of its BMI type |
+
+The allowed sizes are not all tested. Each run records the peak memory of every VM, as its guest
+sees it, in the artifact `lab/libvirt/vm-memory-peaks.tsv` and in the log of the gather step. A VM
+needs its peak, plus what its kernel reserves (`configured_mib - guest_total_mib`), plus headroom.
+
+Rules between the counts:
+
+- At most 4 softgates in total: each needs one of the four ISP ports on `ns-leaf-0`.
+- With 4 leaves, `LAB_SERVERS` must be even: servers divide evenly over the leaf pairs.
+- The suite needs enough servers, the OCP node included: `vmaas` 1, `stretched` and `caas` 2,
+  `maas` 3, `bmaas`, `bmaas-sanity` and `full` 4. A CaaS cluster with more than one worker needs one more
+  server per worker.
+- `ocp_evpn_bgp_active_backup` needs at least 2 leaves.
+
+`scripts/lab_topology.py` enforces them (the last one is checked by `deploy-infra`): in the
+workflows before a server is rented, and in `setup-infra` and `deploy-infra`. With one leaf,
+nothing tests VXLAN between leaves, and with one softgate of a role there is no failover.
 
 ## Quick Start
 
@@ -229,7 +278,7 @@ The test-suite targets are:
 | `bmaas` | `test-bmaas` | `tests/e2e/networking/bmaas/` |
 | `bmaas-sanity` | `test-bmaas-sanity` | `tests/e2e/bmaas/sanity/` |
 | `bmaas-sanity-regression` | `test-bmaas-sanity-regression` | `tests/e2e/bmaas/`, `-m "sanity or regression"` |
-| `full` | `test-full` | `tests/e2e/` minus `networking/vmaas` and `networking/bmaas`, serial |
+| `full` | `test-full` | `tests/e2e/` minus `networking/vmaas`, `networking/bmaas`, and `networking/caas`, serial |
 | `stretched` | `test-stretched` | `tests/e2e/networking/stretched/` |
 
 The PR E2E commands use the same split:
@@ -239,9 +288,11 @@ The PR E2E commands use the same split:
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
 | `/test bmaas-sanity-netris` | `bmaas` | `bmaas-sanity` | `bmaas-ci` | `E2E / BMaaS Sanity Netris Full Install` |
+| `/test caas-netris` | `caas` | `caas_networking` | `caas-ci` | `E2E / CaaS Netris Full Install` (manual-only) |
 | `/test netris-vast` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / Netris VAST Full Install` |
 
-`netris-vast` is manual-only in the policy (checkbox or `/test netris-vast`) and also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC); no pull request runs it automatically.
+`netris-vast` and `caas-netris` are manual-only in the policy (checkbox or `/test <suite>`); no pull request runs them
+automatically. `netris-vast` also runs twice a day from `e2e-vmaas-netris-vast-caller.yml` (06:12 and 18:12 UTC).
 
 `bmaas-sanity-netris` is manual-only in the policy (checkbox or `/test bmaas-sanity-netris`) and never blocks a pull request; the pull-request suite runs the sanity tier only. The nightly at 03:12 UTC from `e2e-bmaas-sanity-netris-full-install-caller.yml` runs the sanity and regression tiers (`bmaas-sanity-regression`).
 
@@ -388,9 +439,10 @@ against the `full-ci` deployment and overlay.
 `setup-full` runs `setup-caas`, `setup-bmaas`, and `setup-vmaas`. `TEST_SUITE=full`
 runs `tests/e2e/` serially. It ignores `tests/e2e/networking/vmaas` (one ordered
 module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected
-with cudn_evpn), includes the shared-subnet stretched test, and deselects the
-cases listed in `FULL_TEST_FILTER` of the root Makefile, among them the
-ExternalIP tests that need a separately provisioned return path.
+with cudn_evpn), and `tests/e2e/networking/caas` (the dedicated CaaS Netris
+suite), includes the shared-subnet stretched test, and deselects the cases
+listed in `FULL_TEST_FILTER` of the root Makefile, among them the ExternalIP
+tests that need a separately provisioned return path.
 
 ### VMaaS with the Netris Fabric Manager
 
@@ -417,7 +469,7 @@ The lab needs an osac (#2051) commit that has the DNS removal (no `CUDN_EVPN_DNS
 
 Images from the PR branch are required. The profile's operator, fulfillment-service and AAP bootstrap images are ghcr `:latest`/`:main`. For an install of `DEPLOY_SUITE=vmaas` or `full`, `deploy-setup` and `deploy-infra` fail early on a lab host (`_check-osac-images`; it is skipped under GitHub Actions, where the images are built after `deploy-ocp`) and `prep-osac` checks again, unless `fulfillment_service_image`, `osac_operator_image` and `osac_aap_image` are set to a tagged image (a tag, not a `@sha256` digest) other than `:latest` or `:main`. Konflux builds them for each PR commit as `quay.io/redhat-user-workloads/osac-tenant/{osac-operator,fulfillment-service,osac-aap}:on-pr-<full commit sha>` (expire after 5 days); take the sha from `git rev-parse origin/<branch>`. The hub pull secret (`pull_secret_path`) must be able to pull from `quay.io/redhat-user-workloads`; this repository does not configure that registry anywhere, so verify it before the run.
 
-`setup-vmaas` checks the registrations (`immutable`, `ansible_role == osac.templates.netris`, `network_types` containing `evpn`) and waits through the private API until the default NetworkClass is `NETWORK_CLASS_STATE_READY` with `fabric_manager=netris` and `k8s_manager=cudn_evpn`.
+osac's E2E session fixtures check the registrations (`immutable`, `ansible_role == osac.templates.netris`, `network_types` containing `evpn`) and wait until the default NetworkClass is `NETWORK_CLASS_STATE_READY` with `fabric_manager=netris` and `k8s_manager=cudn_evpn`; `setup-vmaas` no longer calls osac.
 
 DNS: OSAC has no per-resource DNS. VMs on the primary UDN use the cluster DNS that OVN-K DHCP hands out. Bare metal gets an installation-level resolver (`dns_server`, default `8.8.8.8`) from the Netris default DHCP option set. `configure-netris` (run by `deploy-ocp` for every deployment suite) writes it through `/api/v2/dhcp-option-set` and fails when the default option set is missing. This is the lab's copy of the provider install step; it is not OSAC code. Bare metal without internet access needs no DNS reachability.
 
@@ -456,6 +508,12 @@ The focused BMaaS Netris networking invocation is:
 
 `DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory. The standard BMaaS suite does not select that directory; it runs as its own `bmaas-sanity` test suite (`/test bmaas-sanity-netris`) against the same deployment. The networking directory is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
 
+The focused CaaS Netris networking invocation is:
+
+`make e2e INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking EXTRA_VARS="$IMG"`
+
+It runs `tests/e2e/networking/caas`, which creates a tenant network and a BMaaS-backed CaaS cluster on it.
+
 The stretched VMaaS↔BMaaS Netris invocation is:
 
 ```bash
@@ -470,7 +528,7 @@ The full-profile invocation is:
 make e2e INFRA=netris DEPLOY_SUITE=full EXTRA_VARS="$IMG"
 ```
 
-`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflows expose `bmaas-netris` and `vmaas-netris`; the stretched suite runs only by hand.
+`DEPLOY_SUITE=full` uses the `full-ci` OSAC profile and configures the same h00 underlay and CUDN EVPN prerequisites. `setup-full` prepares BMaaS-backed CaaS prerequisites, reapplies BMaaS defaults, then runs the VMaaS prerequisite check. `test-full` runs the serial OSAC mono-repo E2E set with its configured exclusions; it ignores `tests/e2e/networking/vmaas` (an ordered module) and `tests/e2e/networking/bmaas` (its `PROTOCOL_ICMP` rules are rejected with cudn_evpn) and includes the shared-subnet stretched test. The Netris PR workflows expose `bmaas-netris`, `vmaas-netris`, and the manual-only `caas-netris`; the stretched suite runs only by hand. The CaaS networking tests are also excluded from `test-full`; they run in the dedicated `caas-netris` suite.
 
 Suite fixtures create their own tenant `VirtualNetwork`, `Subnet`, `SecurityGroup`, and `ExternalIPPool` resources. Lab setup owns the cluster/fabric prerequisites and must not pre-create fixture-owned tenant resources. PodNetwork route advertisements support shared-subnet VMaaS/BMaaS traffic. Only the out-of-job `external_ip/` and `references/` tests of older osac checkouts require a separately provisioned and acknowledged route/return path for `172.27.0.0/16`; enable `ocp_vmaas_external_ip_tests_enabled` only after verifying that path. The NAT and ExternalIP tests of the main module and the billing files use the routed `198.51.100.24/29` pool and do not.
 
@@ -509,7 +567,7 @@ the selected deployment scenario has been prepared.
 
 | Target | Description |
 |--------|-------------|
-| `make connectivity` | Re-run lab connectivity (VPN, BGP, softgates) without full redeploy |
+| `make connectivity` | Re-run lab connectivity (management routes, BGP, softgates) without full redeploy |
 | `make run-osac-setup` | Run the infrastructure and application Helm installs after prep-osac |
 | `make prep-osac` | Ansible-only OSAC prep (clone, generate `netris-runtime.yaml`, copy secrets) — no Helm install |
 | `make vendor-update` | Refresh vendored Ansible collections |
@@ -562,7 +620,7 @@ make deploy-ocp     # reinstall
 
 **Fix lab connectivity issues (e.g., softgate/E-BGP):**
 ```bash
-make connectivity   # re-runs VPN, socat, ISP FRR, softgate agents
+make connectivity   # re-runs management routes, socat, ISP FRR, softgate agents
 ```
 
 **Deploy CaaS after OSAC is up:**
@@ -757,7 +815,7 @@ tenants to the appliance. In short:
 | `make capture-golden` | Re-check green, stop the VM, flatten the overlay into the golden image |
 | `make vast-ui-forward` | (Re)install the browser forward on `:9445` |
 | `make vast-vip-routes` | Re-align the appliance's VIP policy routes once; the host timer runs the same task every 60 s |
-| `make setup-storage` | Register the `vast-lab` StorageBackend and the NFS/BLOCK tiers through the private API and publish `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER`. `prepare-suite` runs it when the appliance is up; it needs an installed OSAC |
+| `make setup-storage` | Export the `vast-lab` StorageBackend and NFS/BLOCK tier facts (`OSAC_STORAGE_BACKEND_*`, `OSAC_VAST_NFS_TIER`/`OSAC_VAST_BLOCK_TIER`) to `.env.infra`; osac's E2E fixtures register them. It makes no osac calls. `prepare-suite` runs it when the appliance is up; it skips when OSAC was installed without the storage endpoint |
 | `make clean-netris` | Delete the tenant Netris objects a test run created (NAT, VNet, IPAM subnet/allocation, VPC) and keep `osac-pool-*`, so the installed cluster stays usable for the next run |
 | `make netris-orphan-sweep` | Delete every OSAC-prefixed Netris object, including `osac-pool-*`. `destroy-ocp` runs it so a fresh install does not collide with the previous ExternalIPPool CIDR |
 | `make clean-vast` | Delete the OSAC-owned objects on the appliance (tenants, VIP pools, logins, views, quotas, volumes) and keep the lab's own. `destroy-ocp` runs it too. `DRY_RUN=1` lists them. See [cleanup](vast-storage.md#cleanup-what-a-reset-leaves-on-the-appliance) |
@@ -769,8 +827,9 @@ configuration. It is an **install-time** switch, and it does three things in
 `global.networking.excludedIpv4Cidrs`, sets
 `operator.vendorControllers.vast`, and enables the `storageFulfillment` AAP
 instance group with the VIP-pool supernet and gateway. Pass it on
-`deploy-osac`; changing it later needs a reinstall. `setup-storage` refuses to
-run when the install did not have it, pointing at the flag.
+`deploy-osac`; changing it later needs a reinstall. When the install did not
+have it (`OSAC_E2E_STORAGE_ENABLED` is not `true` in `.env.infra`),
+`setup-storage` exports no storage keys and removes any an earlier run left.
 
 The default stays `false` deliberately: CI installs OSAC without an appliance,
 so enabling it there would add a vendor controller and an instance group that
@@ -788,7 +847,10 @@ OSAC_STORAGE_SSH_IDENTITY=/root/.ssh/lab-vast
 OSAC_STORAGE_LOG_PATH=/var/log/osac-vast-clients.log
 ```
 
-`setup-storage` then appends the two VAST tier names:
+`setup-storage` then appends the backend facts osac's E2E fixtures register
+(`OSAC_STORAGE_BACKEND_NAME`, `_PROVIDER`, `_ENDPOINT`, `_USERNAME`,
+`_PASSWORD`, so it leaves the file at mode 0600) and the two tier names a
+consumer selects:
 
 ```
 OSAC_VAST_NFS_TIER=vast-nfs
@@ -841,8 +903,9 @@ Why that order, and what actually constrains it:
   appliance is already running — but it puts the load on the install.
 - **`verify-storage` before anything consumes the endpoint**, and before
   `capture-golden` (which re-checks green itself).
-- **`setup-storage` runs after OSAC is up**, because it registers the backend
-  and tiers through the private API. `prepare-suite` runs `setup-<suite>` and
+- **`setup-storage` runs after OSAC is up**, because it reads the install choice
+  `deploy-osac` records; it exports the backend and tier facts that osac's E2E
+  fixtures register. `prepare-suite` runs `setup-<suite>` and
   then `setup-storage` when the appliance is running, so a `make e2e` flow that
   has already deployed the storage needs no extra step.
 - **Use `prepare-suite`, not `setup-suite`.** The root `make setup-suite` maps

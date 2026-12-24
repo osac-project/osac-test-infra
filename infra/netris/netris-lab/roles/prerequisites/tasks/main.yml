@@ -96,7 +96,6 @@
 - name: Install required packages
   dnf:
     name:
-      - openvpn
       - socat
       - rsync
       - libxslt
@@ -113,6 +112,13 @@
       - skopeo
       - nftables
     state: present
+  # dnf hung here for 30 minutes twice (2026-12-10, 2026-12-15); it normally needs one.
+  async: 600
+  poll: 5
+  register: _required_packages
+  until: _required_packages is succeeded
+  retries: 2
+  delay: 15
 
 # === Host-side E2E test tools ===
 #
@@ -330,7 +336,6 @@
         - "{{ public_bridge_name }}"
         - cni0
         - flannel.1
-        - tun0
         - lo
       ignore_errors: true
 

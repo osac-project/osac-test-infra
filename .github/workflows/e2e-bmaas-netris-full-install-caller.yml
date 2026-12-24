@@ -54,6 +54,57 @@ on:
         description: "Timeout of the Run Netris E2E tests step, in minutes"
         required: false
         default: "60"
+      # Device counts of the lab. Empty keeps the default of
+      # infra/netris/netris-lab/topology-defaults.json; the rules are in
+      # infra/netris/scripts/lab_topology.py.
+      lab-spines:
+        description: "Spine switches (1-2)"
+        required: false
+        default: ""
+      lab-leaves:
+        description: "Leaf switches (1, 2 or 4)"
+        required: false
+        default: ""
+      lab-general-softgates:
+        description: "General softgates (1-3; at most 4 softgates in total)"
+        required: false
+        default: ""
+      lab-snat-softgates:
+        description: "SNAT softgates (1-3; at most 4 softgates in total)"
+        required: false
+        default: ""
+      lab-servers:
+        description: "Servers, the OCP node included (1-16)"
+        required: false
+        default: ""
+      lab-oob:
+        description: "1 adds the out-of-band switches, 0 leaves them out"
+        required: false
+        default: ""
+      lab-switch-memory-gb:
+        description: "Memory of each switch, in GiB (2-16)"
+        required: false
+        default: ""
+      lab-softgate-memory-gb:
+        description: "Memory of each softgate, in GiB (2-16)"
+        required: false
+        default: ""
+      lab-ocp-memory-gb:
+        description: "Memory of the OCP node, in GiB (32-128)"
+        required: false
+        default: ""
+      lab-host-memory-gb:
+        description: "Memory of each bare metal host, in GiB (4-32)"
+        required: false
+        default: ""
+      lab-ocp-vcpu:
+        description: "vCPUs of the OCP node (8-64)"
+        required: false
+        default: ""
+      lab-host-vcpu:
+        description: "vCPUs of each bare metal host (2-16)"
+        required: false
+        default: ""
       instance-type:
         description: "EC2 instance type -- curated allow-list, not free text, so a dispatch can't accidentally launch an unexpectedly expensive type."
         required: false
@@ -101,6 +152,18 @@ jobs:
       test-timeout-minutes: ${{ inputs.test-timeout-minutes != '' && fromJSON(inputs.test-timeout-minutes) || 60 }}
       # Periodic failures page the on-call; a run asked for by hand does not.
       notify-on-failure: ${{ github.event_name == 'schedule' }}
+      lab-spines: ${{ inputs.lab-spines || '' }}
+      lab-leaves: ${{ inputs.lab-leaves || '' }}
+      lab-general-softgates: ${{ inputs.lab-general-softgates || '' }}
+      lab-snat-softgates: ${{ inputs.lab-snat-softgates || '' }}
+      lab-servers: ${{ inputs.lab-servers || '' }}
+      lab-oob: ${{ inputs.lab-oob || '' }}
+      lab-switch-memory-gb: ${{ inputs.lab-switch-memory-gb || '' }}
+      lab-softgate-memory-gb: ${{ inputs.lab-softgate-memory-gb || '' }}
+      lab-ocp-memory-gb: ${{ inputs.lab-ocp-memory-gb || '' }}
+      lab-host-memory-gb: ${{ inputs.lab-host-memory-gb || '' }}
+      lab-ocp-vcpu: ${{ inputs.lab-ocp-vcpu || '' }}
+      lab-host-vcpu: ${{ inputs.lab-host-vcpu || '' }}
       instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
       aws-region: ${{ inputs.aws-region || 'us-east-1' }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}

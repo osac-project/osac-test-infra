@@ -1,6 +1,14 @@
 # Netris Lab
 netris_lab_dir: "{{ inventory_dir }}/../netris-lab"
 ew_fabric_enable: 0
+# Device counts: each LAB_* environment variable, or its value in
+# topology-defaults.json. infra/netris/scripts/lab_topology.py holds the rules.
+_lab_defaults: "{{ lookup('file', netris_lab_dir ~ '/topology-defaults.json') | from_json }}"
+lab_leaves: "{{ lookup('env', 'LAB_LEAVES') | trim | default(_lab_defaults.leaves, true) | int }}"
+lab_servers: "{{ lookup('env', 'LAB_SERVERS') | trim | default(_lab_defaults.servers, true) | int }}"
+# Every server but the first, which is the OCP node: h01, h02, ...
+lab_bare_metal_hosts: >-
+  {{ range(1, lab_servers | int) | map('regex_replace', '^(.)$', '0\1') | map('regex_replace', '^', 'hgx-pod00-su0-h') | list }}
 # Installation-level resolver for bare metal: configure-netris writes it to the
 # Netris default DHCP option set (the lab's copy of the provider install step).
 # VMs do not use it. Public upstream resolver; override where public DNS is
@@ -21,8 +29,8 @@ vm_root_password: "netris"
 
 # OCP Server VM
 ocp_vm_name_pattern: "hgx-pod00-su0-h00"
-ocp_server_vcpu: 20
-ocp_server_memory_gb: 64
+ocp_server_vcpu: "{{ lookup('env', 'LAB_OCP_VCPU') | trim | default(_lab_defaults.ocp_vcpu, true) | int }}"
+ocp_server_memory_gb: "{{ lookup('env', 'LAB_OCP_MEMORY_GB') | trim | default(_lab_defaults.ocp_memory_gb, true) | int }}"
 ocp_install_disk_gb: 300
 ocp_lvm_disk_gb: 300
 
@@ -45,8 +53,9 @@ ingress_forward_port: 9444
 # Netris port identity is stable; h00 Linux interface names are resolved by MAC at runtime.
 ocp_underlay_enabled: false
 ocp_underlay_server_port: "eth10"
-ocp_underlay_leaf_index: 1
-ocp_underlay_leaf_port: "swp1s0"
+# h00 eth10 is the first server port of the second leaf, or the second one of the only leaf.
+ocp_underlay_leaf_index: "{{ [1, lab_leaves | int - 1] | min }}"
+ocp_underlay_leaf_port: "{{ 'swp1s0' if lab_leaves | int > 1 else 'swp1s1' }}"
 ocp_underlay_p2p_cidr: "192.0.2.0/30"
 ocp_underlay_ocp_asn: 4209999999
 
@@ -129,10 +138,7 @@ aws_region: "{{ lookup('ini', 'aws_region section=default file=' + config_path, 
 caas_cluster_version: "{{ ocp_version }}.0"
 
 # CaaS BMaaS worker pool and VM sizing
-caas_worker_vm_patterns:
-  - "hgx-pod00-su0-h01"
-  - "hgx-pod00-su0-h02"
-  - "hgx-pod00-su0-h03"
+caas_worker_vm_patterns: "{{ lab_bare_metal_hosts }}"
 caas_worker_vcpu: 4
 caas_worker_memory_mb: 16384
 caas_worker_disk_gb: 100
@@ -164,7 +170,7 @@ caas_baremetal_instance_type_fabric_port:
   type: "Ethernet"
   speed: "100Gbps"
 # Netris per-resource-class entry merged into cluster-fulfillment-ig
-# NETRIS_RESOURCE_CLASS_MAP when the resource-class key is missing (setup-caas / setup-maas).
+# NETRIS_RESOURCE_CLASS_MAP when the resource-class key is missing (setup-caas).
 caas_netris_server_cluster_template_id: 2
 caas_netris_mgmt_interface: "ens4"
 caas_netris_vpc_interfaces:
@@ -183,8 +189,6 @@ bare_metal_services: false
 
 # ── BMC network (shared infrastructure) ──────────────────────────────
 # Dedicated libvirt network for Ironic ↔ sushy-tools communication.
-# Avoids the br-mgmt VPN route conflict (OpenVPN pushes a route for
-# 192.168.16.0/20 via tun0 that breaks direct L2 to the host).
 bmc_net_name: "bmc-net"
 bmc_net_bridge: "br-bmc"
 bmc_net_host_ip: "10.99.0.1"
@@ -193,7 +197,7 @@ bmc_net_host_ip: "10.99.0.1"
 bmc_net_ocp_ip: "10.99.0.254"
 bmc_net_cidr: "10.99.0.0/24"
 bmc_net_dhcp_start: "10.99.0.10"
-bmc_net_dhcp_end: "10.99.0.50"
+bmc_net_dhcp_end: "10.99.0.199"
 
 # ── sushy-tools (shared infrastructure) ──────────────────────────────
 sushy_tools_ip: "{{ bmc_net_host_ip }}"
@@ -203,18 +207,14 @@ sushy_tools_disk_dir: "/tmp/virtual-bmh-disks"
 sushy_tools_storage_pool: "bmh-disks"
 
 # ── BMaaS ────────────────────────────────────────────────────────────
-bmaas_vm_patterns:
-  - "hgx-pod00-su0-h01"
-  - "hgx-pod00-su0-h02"
-  - "hgx-pod00-su0-h03"
+bmaas_vm_patterns: "{{ lab_bare_metal_hosts }}"
 # Stable management-network addresses used by the host-side BMaaS networking
 # tests. These are deliberately independent of the bmc-net DHCP leases.
-bmaas_ssh_hosts:
-  hgx-pod00-su0-h01: "192.168.16.3"
-  hgx-pod00-su0-h02: "192.168.16.4"
-  hgx-pod00-su0-h03: "192.168.16.5"
-bmaas_vm_vcpu: 4
-bmaas_vm_memory_mb: 8192
+# Cloudsim numbers the servers from 192.168.16.2 (the OCP node).
+bmaas_ssh_hosts: >-
+  {{ dict(lab_bare_metal_hosts | zip(range(3, lab_servers | int + 2) | map('regex_replace', '^', '192.168.16.'))) }}
+bmaas_vm_vcpu: "{{ lookup('env', 'LAB_HOST_VCPU') | trim | default(_lab_defaults.host_vcpu, true) | int }}"
+bmaas_vm_memory_mb: "{{ lookup('env', 'LAB_HOST_MEMORY_GB') | trim | default(_lab_defaults.host_memory_gb, true) | int * 1024 }}"
 bmaas_vm_disk_gb: 50
 bmaas_bmh_namespace: "host-inventory"
 # Stable BMH profile label; the default BMIT selects hosts with this value.
@@ -265,10 +265,10 @@ bmaas_provisioning_vpc_name: "bm-provisioning"
 bmaas_provisioning_cidr: "10.98.0.0/24"
 bmaas_provisioning_gateway: "10.98.0.1/24"
 bmaas_provisioning_dhcp_start: "10.98.0.2"
-# Exactly bmaas_vm_patterns-count addresses (3) — keeps VMs on .2/.3/.4 so the
+# Exactly bmaas_vm_patterns-count addresses — keeps VMs on .2/.3/.4 so the
 # per-host 1:1 DNATs (sequential from dhcp_start) always match. A wider range
 # lets stale leases push new VMs past the DNAT targets after destroy/recreate.
-bmaas_provisioning_dhcp_end: "10.98.0.4"
+bmaas_provisioning_dhcp_end: "10.98.0.{{ [2, lab_servers | int] | max }}"
 bmaas_provisioning_fabric_iface: "eth9"   # must match bmaas_vm_interfaces fabric NIC
 # External IP the provisioning SNAT maps egress to. Must be host-routed to the
 # ISP (see deploy-infra) and not overlap the other 198.51.100.0/24 pools

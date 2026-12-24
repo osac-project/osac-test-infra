@@ -37,6 +37,14 @@ LAB_VAST_SSH_HOST ?= centos@$(LAB_VAST_MGMT_IP)
 LAB_VAST_SSH_IDENTITY ?= /root/.ssh/lab-vast
 LAB_VAST_LOG_PATH ?= /var/log/osac-vast-clients.log
 
+# Device counts of the lab: LAB_SPINES, LAB_LEAVES, LAB_GENERAL_SOFTGATES,
+# LAB_SNAT_SOFTGATES, LAB_SERVERS and LAB_OOB, and the size of the VMs:
+# LAB_{SWITCH,SOFTGATE,OCP,HOST}_{MEMORY_GB,VCPU}, from the environment or the make
+# command line. Make passes both on to Ansible and to scripts/lab_topology.py,
+# which has the rules. Use the same values for every target of one lab.
+# LAB_TEST_SUITE names the suite that will run when it is not the deploy suite.
+LAB_TEST_SUITE ?=
+
 # Public Make inputs are translated here into Ansible variables. User
 # EXTRA_VARS comes first; backend-owned deployment context and path mappings
 # follow so each value has one canonical public input.
@@ -66,8 +74,9 @@ CAAS_DISK_IMAGE_NAME ?= rhcos-4-22-amd64
 CAAS_DISK_IMAGE_SOURCE_REF ?= oci://quay.io/osac-project/rhcos:4.22.0
 CAAS_WORKER_COUNT ?= 1
 # CaaS and MaaS always provision workers through BMaaS.
-CAAS_WORKER_VCPU ?= 4
-CAAS_WORKER_MEMORY_MB ?= 16384
+# LAB_HOST_VCPU and LAB_HOST_MEMORY_GB size them, as for BMaaS.
+CAAS_WORKER_VCPU ?= $(or $(LAB_HOST_VCPU),4)
+CAAS_WORKER_MEMORY_MB ?= $(if $(LAB_HOST_MEMORY_GB),$(shell expr $(LAB_HOST_MEMORY_GB) \* 1024),16384)
 # BMaaS, CaaS, MaaS and full need the BMC service infrastructure.
 BARE_METAL_SERVICES ?= $(if $(filter caas maas bmaas full,$(DEPLOY_SUITE)),true,false)
 
@@ -88,13 +97,16 @@ _check-osac-images:
 # Called by the root Makefile (make -C infra/netris <target>).
 # See infra/contract.md for the interface spec.
 
-deploy-setup: _check-osac-images
+_check-lab-topology:
+	@python3 scripts/lab_topology.py --deploy-suite '$(DEPLOY_SUITE)' --test-suite '$(LAB_TEST_SUITE)'
+
+deploy-setup: _check-lab-topology _check-osac-images
 	ansible-playbook playbooks/deploy-setup.yml $(ANSIBLE_EXTRA)
 
 # Backward compatibility alias
 setup-infra: deploy-setup
 
-deploy-infra: _check-osac-images
+deploy-infra: _check-lab-topology _check-osac-images
 	ansible-playbook playbooks/deploy-infra.yml $(ANSIBLE_EXTRA) $(VMAAS_UNDERLAY_EXTRA)
 
 # Additive lab storage endpoint (OSAC-8073). Safe to run against a live lab.
@@ -207,8 +219,9 @@ vast-vip-routes:
 netris-orphan-sweep:
 	$(abspath scripts/netris-orphan-sweep.py) --config $(abspath config)
 
-# Register the VAST backend and the NFS/BLOCK tiers the E2E storage suite
-# selects, and publish the tier names to .env.infra. Run after deploy-osac.
+# Export the VAST backend and NFS/BLOCK tier facts to .env.infra; osac's E2E
+# fixtures register them. Makes no osac calls and skips when OSAC was installed
+# without the storage endpoint. Run after deploy-osac.
 setup-storage:
 	ansible-playbook playbooks/setup-storage.yml $(ANSIBLE_EXTRA)
 
@@ -244,6 +257,7 @@ deploy-osac:
 		'OSAC_PULL_SECRET_PATH=$(OSAC_PULL_SECRET_PATH)' \
 		'OSAC_E2E_FABRIC_SNAPSHOT_CMD=$(abspath scripts/fabric-snapshot.sh)' \
 		> $(ENV_INFRA)
+	ansible-playbook playbooks/record-storage-choice.yml $(ANSIBLE_EXTRA)
 	@if virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then $(MAKE) --no-print-directory _storage-env; fi
 
 # VMaaS setup/gather is read-only: tenant resources remain owned by the suite fixtures.
@@ -280,8 +294,8 @@ test-maas-networking test-maas_networking:
 prepare-suite:
 	@case "$(DEPLOY_SUITE)" in caas|maas|bmaas|vmaas|full) ;; *) echo "Unsupported deployment suite: $(DEPLOY_SUITE)" >&2; exit 2;; esac
 	$(MAKE) setup-$(DEPLOY_SUITE) DEPLOY_SUITE=$(DEPLOY_SUITE)
-	@if virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running && \
-	    KUBECONFIG=$(KUBECONFIG_ABS) kubectl -n $(OSAC_NAMESPACE) get configmap storage-operations-ig >/dev/null 2>&1; then \
+	@if grep -qx 'OSAC_E2E_STORAGE_ENABLED=true' $(ENV_INFRA) 2>/dev/null && \
+	    virsh domstate $(LAB_VAST_DOMAIN) 2>/dev/null | grep -q running; then \
 		$(MAKE) --no-print-directory setup-storage DEPLOY_SUITE=$(DEPLOY_SUITE) EXTRA_VARS='$(EXTRA_VARS)'; \
 	fi
 
@@ -312,6 +326,7 @@ deploy-caas:
 	ansible-playbook playbooks/deploy-caas.yml \
 	  -e 'caas_baremetal_instance_type=$(CAAS_BAREMETAL_INSTANCE_TYPE)' \
 	  -e 'caas_disk_image_name=$(CAAS_DISK_IMAGE_NAME)' \
+	  -e 'caas_disk_image_source_ref=$(CAAS_DISK_IMAGE_SOURCE_REF)' \
 	  -e 'caas_worker_count=$(CAAS_WORKER_COUNT)' \
 	  -e 'osac_test_tenant_name=$(OSAC_TEST_TENANT_NAME)' \
 	  $(ANSIBLE_EXTRA)
@@ -388,8 +403,8 @@ MAAS_CATALOG_ITEM     ?= maas-ocp
 MAAS_DISK_IMAGE_NAME ?= $(CAAS_DISK_IMAGE_NAME)
 MAAS_DISK_IMAGE_SOURCE_REF ?= $(CAAS_DISK_IMAGE_SOURCE_REF)
 # All three MaaS BMaaS worker VMs use the same size; MAAS_WORKER_COUNT controls the initial cluster size.
-MAAS_WORKER_VCPU      ?= 10
-MAAS_WORKER_MEMORY_MB ?= 20480
+MAAS_WORKER_VCPU      ?= $(or $(LAB_HOST_VCPU),10)
+MAAS_WORKER_MEMORY_MB ?= $(if $(LAB_HOST_MEMORY_GB),$(shell expr $(LAB_HOST_MEMORY_GB) \* 1024),20480)
 
 MAAS_EXTRA = \
   -e 'caas_cluster_name=$(MAAS_CLUSTER_NAME)' \
@@ -411,7 +426,9 @@ setup-maas:
 	  $(ANSIBLE_EXTRA)
 
 deploy-maas:
-	ansible-playbook playbooks/deploy-caas.yml $(MAAS_EXTRA) $(ANSIBLE_EXTRA)
+	ansible-playbook playbooks/deploy-caas.yml $(MAAS_EXTRA) \
+	  -e 'caas_disk_image_source_ref=$(MAAS_DISK_IMAGE_SOURCE_REF)' \
+	  $(ANSIBLE_EXTRA)
 
 destroy-maas:
 	ansible-playbook playbooks/destroy-caas.yml $(MAAS_EXTRA) $(ANSIBLE_EXTRA)
@@ -515,6 +532,7 @@ health-check:
 # ─── .PHONY ────────────────────────────────────────────────────────
 
 .PHONY: deploy \
+        _check-lab-topology \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
         vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
         golden-info build-golden push-golden \

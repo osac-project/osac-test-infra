@@ -43,19 +43,7 @@ If DNS is still broken after this, restart K3s:
 systemctl restart k3s
 ```
 
-## 4. Can't Reach VMs on virbr0 (Ping/SSH to 192.168.122.10 Fails)
-
-**Symptom:** ARP works but ICMP and TCP connections to VMs on 192.168.122.0/24 fail.
-
-**Root Cause:** The VPN pushes a route for 192.168.122.0/24 via tun0, overriding the virbr0 connected route.
-
-**Fix:** Delete the conflicting VPN route:
-```bash
-ip route del 192.168.122.0/24 via 255.255.255.0 dev tun0
-```
-The automation handles this with an ExecStartPost script in the OpenVPN systemd service.
-
-## 5. SPICE Graphics Not Supported on RHEL QEMU
+## 4. SPICE Graphics Not Supported on RHEL QEMU
 
 **Symptom:** VM creation fails with error `unsupported configuration: spice graphics are not supported with this QEMU`.
 
@@ -70,7 +58,7 @@ Instead of:
 Type: pulumi.String("spice")
 ```
 
-## 6. Mandatory Password Change Blocks API Authentication
+## 5. Mandatory Password Change Blocks API Authentication
 
 **Symptom:** API login returns `mandatoryPasswordChange: true` and no token. Terraform provider authentication fails.
 
@@ -86,7 +74,7 @@ kubectl exec -n netris-controller deploy/mariadb -- mysql -u netris -pnetris net
   "UPDATE users SET salt='<generated-salt>', password='<generated-hash>' WHERE id=1"
 ```
 
-## 7. br-public Bridge Doesn't Exist
+## 6. br-public Bridge Doesn't Exist
 
 **Symptom:** `Cannot get interface MTU on 'br-public': No such device` when creating isp-server VM.
 
@@ -98,37 +86,20 @@ ip link add name br-public type bridge
 ip link set dev br-public up
 ```
 
-## 8. VPN Service Name Differs on RHEL
-
-**Symptom:** `Unit openvpn@client.service not found` when trying to start the VPN.
-
-**Root Cause:** RHEL uses `openvpn-client@client` not `openvpn@client`. Config files go in `/etc/openvpn/client/` not `/etc/openvpn/`.
-
-**Fix:** Copy configs to the correct location:
-```bash
-cp client.conf /etc/openvpn/client/
-cp client.ovpn /etc/openvpn/client/
-```
-Then use the correct service name:
-```bash
-systemctl start openvpn-client@client
-systemctl enable openvpn-client@client
-```
-
-## 9. K3s svclb DNAT Doesn't Work on RHEL
+## 7. K3s svclb DNAT Doesn't Work on RHEL
 
 **Symptom:** LoadBalancer services get external IP but connections timeout. Ports show as listening via `ss` but curl hangs.
 
 **Root Cause:** The svclb container creates iptables-legacy rules, but RHEL uses iptables-nft. The legacy rules are invisible to nftables.
 
-**Fix:** Use socat to forward ports on the VPN IP (10.8.0.2) and host IP to the haproxy pod IP directly:
+**Fix:** Use socat to forward ports on the controller address (10.8.0.2) and host IP to the haproxy pod IP directly:
 ```bash
 socat TCP-LISTEN:80,fork,reuseaddr TCP:10.43.x.x:80 &
 socat TCP-LISTEN:443,fork,reuseaddr TCP:10.43.x.x:443 &
 ```
 Or use systemd services to manage the socat processes persistently.
 
-## 10. Softgate DPDK Takes Over Management NIC
+## 8. Softgate DPDK Takes Over Management NIC
 
 **Symptom:** After reboot, softgate VMs have no ARP response and are completely unreachable.
 
@@ -136,7 +107,7 @@ Or use systemd services to manage the socat processes persistently.
 
 **Fix:** Use `--node-type softgate` (non-DPDK version) when provisioning softgates. The existing lab also uses non-DPDK softgates (`dpdk = no` in netris.conf).
 
-## 11. `virsh net-destroy default` Detaches VM Ports from virbr0
+## 9. `virsh net-destroy default` Detaches VM Ports from virbr0
 
 **Symptom:** After restarting the libvirt default network, mgmt-server and isp-server lose virbr0 connectivity.
 
@@ -148,7 +119,7 @@ ip link set vnetXX master virbr0
 ```
 where `vnetXX` is the tap device for each VM (check with `virsh domiflist <vm-name>`).
 
-## 12. Firewalld Restart Breaks K3s Networking
+## 10. Firewalld Restart Breaks K3s Networking
 
 **Symptom:** After `systemctl restart firewalld`, cluster DNS fails and pods can't communicate.
 
@@ -160,7 +131,7 @@ systemctl restart k3s
 ```
 Or avoid restarting firewalld — use `firewall-cmd --permanent` to stage changes, then `firewall-cmd --reload` instead of `systemctl restart firewalld`.
 
-## 13. Softgate Installer Uses Wrong Package Name with --node-type softgate
+## 11. Softgate Installer Uses Wrong Package Name with --node-type softgate
 
 **Symptom:** `curl -fsSL https://get.netris.io | sh -s -- --node-type softgate` runs but the package is never installed. `apt` says "0 newly installed".
 
@@ -168,7 +139,7 @@ Or avoid restarting firewalld — use `firewall-cmd --permanent` to stage change
 
 **Fix:** Use `--node-type softgate_hs` instead. This maps to the correct package `netris-sg-hs`. Then set `dpdk = no` in `/opt/netris/etc/netris.conf` before starting the agent (VMs can't use DPDK).
 
-## 14. libvirt_network nftables Table Blocks Host-to-VM Traffic
+## 12. libvirt_network nftables Table Blocks Host-to-VM Traffic
 
 **Symptom:** ARP works to VMs on virbr0 but ICMP/TCP fails. Happens after K3s install or libvirt network restart.
 
@@ -182,7 +153,7 @@ nft add rule ip libvirt_network guest_input accept
 nft add rule ip libvirt_network guest_output accept
 ```
 
-## 15. libvirt Fails to Start Default Network — iptables Conflict
+## 13. libvirt Fails to Start Default Network — iptables Conflict
 
 **Symptom:** `virsh net-start default` fails with "table nat is incompatible, use nft tool".
 
@@ -194,7 +165,7 @@ echo 'firewall_backend = "nftables"' >> /etc/libvirt/network.conf
 systemctl restart libvirtd
 ```
 
-## 16. ISP Server Can't Reach Internet in Isolated Mode
+## 14. ISP Server Can't Reach Internet in Isolated Mode
 
 **Symptom:** FRR fails to install on ISP server. `apt-get` can't resolve or connect to repositories.
 
@@ -206,7 +177,7 @@ ip addr add 198.51.100.9/29 dev br-public
 iptables -t nat -A POSTROUTING -s 198.51.100.0/29 -o eno3 -j MASQUERADE
 ```
 
-## 17. Softgate Cloud-Init Skips Agent Install — Hostname Mismatch
+## 15. Softgate Cloud-Init Skips Agent Install — Hostname Mismatch
 
 **Symptom:** Softgate VMs boot but the netris agent is never installed by cloud-init.
 

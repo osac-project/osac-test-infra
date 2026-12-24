@@ -38,7 +38,7 @@ make setup-infra            # Install prerequisites, cache images + snapshot fla
 make deploy-infra           # Deploy netris-lab
 make deploy-ocp             # Configure Netris networking + restore OCP SNO from snapshot
 make deploy-osac            # Deploy OSAC (fresh Helm install)
-make connectivity           # Re-run lab connectivity (VPN, BGP, softgate agents)
+make connectivity           # Re-run lab connectivity (management routes, BGP, softgate agents)
 make setup-caas             # Prepare BMaaS workers and register CaaS prerequisites
 make deploy-caas            # CaaS: create cluster
 make setup-maas             # Prepare BMaaS workers and MaaS prerequisites (three g5 hosts)

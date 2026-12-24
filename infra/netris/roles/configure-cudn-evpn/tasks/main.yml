@@ -226,7 +226,7 @@
           - ocp_underlay_enabled | bool
         fail_msg: >-
           ocp_underlay_enabled is false. Enable and verify h00's existing eth10 to
-          ns-leaf-1 swp1s0 link and its single-node /30 contract before configuring CUDN EVPN.
+          leaf link (ns-leaf-1 swp1s0, or ns-leaf-0 swp1s1 with one leaf) and its single-node /30 contract before configuring CUDN EVPN.
           No cluster configuration was changed.
       tags: [cudn_evpn]
 

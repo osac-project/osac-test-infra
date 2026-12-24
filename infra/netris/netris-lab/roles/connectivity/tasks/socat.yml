@@ -28,7 +28,7 @@
       PORT={{ item.1.port }}
       TARGET_IP={{ haproxy_pod_ip.stdout }}
       TARGET_PORT={{ item.1.port }}
-  loop: "{{ ['10.8.0.2', ansible_default_ipv4.address] | product(controller_service_ports) | list }}"
+  loop: "{{ [controller_agent_ip, ansible_default_ipv4.address] | product(controller_service_ports) | list }}"
   notify: Restart socat forwarders
 
 - name: Enable and start socat forwarders
@@ -37,7 +37,7 @@
     state: started
     enabled: true
     daemon_reload: true
-  loop: "{{ ['10.8.0.2', ansible_default_ipv4.address] | product(controller_service_ports) | list }}"
+  loop: "{{ [controller_agent_ip, ansible_default_ipv4.address] | product(controller_service_ports) | list }}"
 
 - name: Get traefik NodePort for web API forwarding
   shell: kubectl get svc traefik -n kube-system -o jsonpath='{.spec.ports[?(@.name=="web")].nodePort}'
@@ -55,7 +55,7 @@
       TARGET_IP=127.0.0.1
       TARGET_PORT={{ traefik_np.stdout }}
   loop:
-    - "10.8.0.2"
+    - "{{ controller_agent_ip }}"
     - "{{ ansible_default_ipv4.address }}"
 
 - name: Enable web API socat forwarders
@@ -65,7 +65,7 @@
     enabled: true
     daemon_reload: true
   loop:
-    - "10.8.0.2"
+    - "{{ controller_agent_ip }}"
     - "{{ ansible_default_ipv4.address }}"
 
 - name: Print controller UI URL
