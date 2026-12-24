@@ -60,7 +60,8 @@
               'SERVER_SSH_BASTION_USER': 'root',
               'SERVER_SSH_USER': 'root',
               'DNS_CLASS': 'dns.route53.dns',
-              'DNS_ZONE': dns_hosted_zone
+              'DNS_ZONE': dns_hosted_zone,
+              'CI_GUEST_INGRESS_IP_RANGE': caas_guest_ingress_ip_range
             }, 'secret': {
               'AWS_ACCESS_KEY_ID': aws_access_key_id,
               'AWS_SECRET_ACCESS_KEY': aws_secret_access_key,

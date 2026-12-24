@@ -235,7 +235,7 @@ cluster roles.
 | `make deploy-maas` | Create the MaaS catalog cluster with two `g5` BareMetalInstanceTypes and template defaults | ~60 min |
 | `make deploy-suite DEPLOY_SUITE=caas` or `DEPLOY_SUITE=maas` | Run setup, shared pytest tenant fixtures, tenant Netris networking, and persistent cluster deployment | setup + deploy |
 | `make deploy-suite DEPLOY_SUITE=bmaas` | Run BMaaS setup, shared pytest tenant fixtures, and create one persistent BMI in each tenant | setup + provisioning |
-| `make e2e INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking` (or `maas`) from the repo root | Run setup and then the OSAC pytest suite when it exists; the suite fixtures will create tenants | varies |
+| `OSAC_CLUSTER_TEMPLATE=ocp-small make e2e INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking EXTRA_VARS="$IMG caas_guest_ingress_ip_range=172.22.1.240-172.22.1.243"` (or `maas`) from the repo root | Run setup and then the OSAC pytest suite when it exists; the suite fixtures will create tenants | varies |
 
 CaaS and MaaS setup do not add a router to worker management DHCP leases.
 A full `redeploy-fresh` recreates the management VM and its DHCP file; a partial
@@ -321,7 +321,7 @@ The variables select different parts of the run:
   `osac_branch` below. Common overrides are shown below; the [target reference](targets.md)
   lists all supported variables and which targets consume them.
 
-The commands below run from the repository root of a checkout of this branch on the lab host. `IMG` holds the branch-built images (the same value in all three commands); the guard in `check_images.yml` requires them for `vmaas` and `full`, and the PR branch needs its own images for `bmaas` too.
+The commands below run from the repository root of a checkout of this branch on the lab host. `IMG` holds the branch-built images (the same value in all three commands); the guard in `check_images.yml` requires them for `vmaas`, `caas` and `full`, and the PR branch needs its own images for `bmaas` too.
 
 ```bash
 IMG='osac_branch=<branch> fulfillment_service_image=<reg>/fulfillment-service:<tag> osac_operator_image=<reg>/osac-operator:<tag> osac_aap_image=<reg>/osac-aap:<tag>'
@@ -352,7 +352,7 @@ This loads the environment saved by `deploy-osac` and invokes `test-vmaas`.
 For stretched tests against a full-ci deployment, use
 `make run-tests INFRA=netris DEPLOY_SUITE=full TEST_SUITE=stretched`.
 
-The Netris VMaaS and full paths use the single-node OCP 4.22 OVNKubernetes cluster with the `None` platform type. For `DEPLOY_SUITE=vmaas` or `DEPLOY_SUITE=full`, `deploy-infra` reuses h00's Netris-managed leaf-1 link (`eth10` ↔ `swp1s0`) for the `/30` underlay and enables underlay on that link; leaf-0's `eth9` link remains the `br-ex` data path. h00's Linux interface names are resolved from the MAC addresses correlated across Netris, the leaf interface, and the libvirt tunnel, so the guest NIC enumeration may change without changing which path carries data or underlay. It sets h00's server ASN and keeps its Netris server role at `generic`; the server ASN and the underlay-enabled link are unchanged, so the role is the only rendered Terraform difference and the fabric-side BGP inputs stay the same. `deploy-ocp` validates the OpenShift inputs and writes an ignored, site-specific `infra/netris/.evpn-values.yaml`; the fresh `deploy-osac` path passes those values to `osac-installer` `install-infra`, which configures OVN route advertisements, NMState, the unmanaged VTEP, node uplink addresses, and OCP-side FRR. The separate Netris deployment configures the fabric side; this flow does not install or rely on the Netris host agent. No standalone VLAN-backed BGP object is created for the routed `/30`. `vmaas-ci` enables VMaaS only; `full-ci` enables every service, so VM and bare-metal instances can attach to one subnet. BMaaS continues to use the Netris server-port names and its separate per-BMH MAC mapping for `eth9`/`eth10`; assigning h00's `eth10` to the underlay does not change h01–h03 provisioning NIC selection. `setup-bmaas` publishes the configured BMI guest interface name as `OSAC_BMI_NETWORK_INTERFACE`; BMaaS and stretched networking tests consume that value instead of embedding a server-port name in the test code.
+The Netris VMaaS, CaaS and full paths use the single-node OCP 4.22 OVNKubernetes cluster with the `None` platform type. For `DEPLOY_SUITE=vmaas`, `DEPLOY_SUITE=caas` or `DEPLOY_SUITE=full`, `deploy-infra` reuses h00's Netris-managed leaf-1 link (`eth10` ↔ `swp1s0`) for the `/30` underlay and enables underlay on that link; leaf-0's `eth9` link remains the `br-ex` data path. h00's Linux interface names are resolved from the MAC addresses correlated across Netris, the leaf interface, and the libvirt tunnel, so the guest NIC enumeration may change without changing which path carries data or underlay. It sets h00's server ASN and keeps its Netris server role at `generic`; the server ASN and the underlay-enabled link are unchanged, so the role is the only rendered Terraform difference and the fabric-side BGP inputs stay the same. `deploy-ocp` validates the OpenShift inputs and writes an ignored, site-specific `infra/netris/.evpn-values.yaml`; the fresh `deploy-osac` path passes those values to `osac-installer` `install-infra`, which configures OVN route advertisements, NMState, the unmanaged VTEP, node uplink addresses, and OCP-side FRR. The separate Netris deployment configures the fabric side; this flow does not install or rely on the Netris host agent. No standalone VLAN-backed BGP object is created for the routed `/30`. `vmaas-ci` enables VMaaS only; `full-ci` enables every service, so VM and bare-metal instances can attach to one subnet. BMaaS continues to use the Netris server-port names and its separate per-BMH MAC mapping for `eth9`/`eth10`; assigning h00's `eth10` to the underlay does not change h01–h03 provisioning NIC selection. `setup-bmaas` publishes the configured BMI guest interface name as `OSAC_BMI_NETWORK_INTERFACE`; BMaaS and stretched networking tests consume that value instead of embedding a server-port name in the test code.
 
 The lab pins the Netris controller at 4.16.0 (chart `2.8.1`). Netris documents the explicit unmanaged-VTEP contract — Role `Generic` plus at least one underlay-enabled switch link, with the server AS Number defining the BGP session toward the device — starting with 4.21.0 ([Unmanaged EVPN VTEP](https://www.netris.io/docs/en/latest/unmanaged-evpn-vtep.html)). The 4.16.x inventory documentation instead calls `Generic` the agentless generic-node role and documents automatic EVPN/BGP configuration for `EVPN-VTEP` servers that run the Netris EVPN-on-Host agent; this lab installs no host agent under either role, so `generic` is the correct server role, and `evpn_vtep` applies only when Netris manages the host VTEP. This change leaves the server AS Number (`ocp_underlay_ocp_asn`) and the underlay-enabled `eth10` link in place, so the rendered Terraform differs only in the role and the fabric-side BGP inputs are unchanged. A live 4.16.x controller was not available while preparing this change, so verify the `ocp-evpn-underlay` E-BGP session after apply; the pre-OCP E-BGP wait already excludes that session from its required set.
 
@@ -454,7 +454,7 @@ VMaaS EVPN runs the OSAC Netris Fabric Manager (`osac.templates.netris`) and the
 |-------|--------|
 | `global.networking.provisioningEnabled` | `networking_provisioning_enabled` in inventory/EXTRA_VARS (default: `true`) |
 | `fabricManager: netris` | `netris-runtime.yaml`, generated after the optional profile overlay for all deployment suites |
-| `global.networking.k8sManager` | `netris.yaml`: `cudn_evpn` for vmaas and full, `""` for bmaas; caas-ci's profile value otherwise (prep-osac asserts vmaas, full and bmaas) |
+| `global.networking.k8sManager` | `netris.yaml`: `cudn_evpn` for vmaas and full, `""` for bmaas; caas-ci sets `cudn_evpn` in `instance.yaml` (prep-osac asserts vmaas, caas, full and bmaas) |
 | `global.networking.networkClass.defaults` | `virtualNetworkIPv4CIDR` and `subnetIPv4CIDR` from `netris_tenant_network_cidr` / `netris_tenant_subnet_cidr` (`192.168.101.0/24`, the CaaS tenant default network) |
 | `global.networking.excludedIpv4Cidrs` | computed: all of `10.0.0.0/8` (the Netris private allocation; tenant networks must not use 10.x, the E2E suites use 172.16-172.31 except 172.27 and 172.30), the bare-metal resolver `/32` (`dns_server`, handed to bare metal by the Netris default DHCP option set), OCP SNAT/DNAT `/32`, node subnet, `192.168.16.0/20`, BMC network, provisioning SNAT range, then from `.evpn-values.yaml` the VTEP CIDR, the Netris loopbacks (`acceptPrefixes`) and the node uplink networks, plus `netris_extra_excluded_cidrs` |
 | `aap.instanceGroups.networkFulfillment.config` | `NETRIS_CONTROLLER_URL` (HTTP NodePort), `NETRIS_USERNAME`, `NETRIS_VALIDATE_CERTS: "false"`, `NETRIS_SITE_ID`, `NETRIS_TENANT_ID: "1"`, `NETRIS_TENANT_NAME`, `NETRIS_MGMT_VPC_ID`, `NETRIS_MGMT_VPC_NAME`, `NETRIS_BM_PROVISIONING_VNET`, `NETRIS_RESOURCE_CLASS_MAP` (the FabricDomain needs it). There is no DNS key: OSAC has no per-resource DNS |
@@ -508,9 +508,8 @@ The focused BMaaS Netris networking invocation is:
 
 `DEPLOY_SUITE=bmaas` (profile `bmaas-ci`, `k8sManager: ""`) runs `tests/e2e/networking/bmaas` by directory. The standard BMaaS suite does not select that directory; it runs as its own `bmaas-sanity` test suite (`/test bmaas-sanity-netris`) against the same deployment. The networking directory is valid only with `DEPLOY_SUITE=bmaas`: its `PROTOCOL_ICMP` rules are rejected with cudn_evpn.
 
-The focused CaaS Netris networking invocation is:
-
-`make e2e INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking EXTRA_VARS="$IMG"`
+`OSAC_CLUSTER_TEMPLATE=ocp-small make e2e INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking \
+  EXTRA_VARS="$IMG caas_guest_ingress_ip_range=172.22.1.240-172.22.1.243"`
 
 It runs `tests/e2e/networking/caas`, which creates a tenant network and a BMaaS-backed CaaS cluster on it.
 
@@ -1199,6 +1198,18 @@ ingress `192.168.101.28` by setting the tenant V-Net DHCP range to
 `192.168.101.100`–`192.168.101.254`, before workers are attached. The settings
 are `caas_netris_ingress_ip`, `caas_tenant_dhcp_start`, and
 `caas_tenant_dhcp_end`. It refuses to change DHCP on an already populated V-Net.
+
+The CaaS Netris E2E suite (`TEST_SUITE=caas_networking`) does not use that
+default tenant network: it creates its own `172.22.1.0/24` subnet. Its guest
+ingress VIPs come from `caas_guest_ingress_ip_range`, which the
+`e2e-caas-netris-full-install.yml` workflow sets to
+`172.22.1.240-172.22.1.243`. That range is inside the subnet's
+`172.22.1.192/26` load-balancer VIP block and outside its
+`172.22.1.129-172.22.1.190` DHCP range. Keep the range in sync with the
+subnet CIDR in `tests/e2e/networking/caas/test_caas_netris_networking.py`.
+For a manual run, select the automatic-endpoint template and pass the range
+through the root Makefile, for example
+`OSAC_CLUSTER_TEMPLATE=ocp-small EXTRA_VARS="$IMG caas_guest_ingress_ip_range=172.22.1.240-172.22.1.243"`.
 
 The CaaS/MaaS deploy playbook resolves the tenant Subnet and VirtualNetwork to
 the Netris V-Net `osac-sn-<Subnet id>` and VPC `osac-vn-<VirtualNetwork id>`

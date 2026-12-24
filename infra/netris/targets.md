@@ -20,7 +20,7 @@ make e2e INFRA=netris DEPLOY_SUITE=bmaas EXTRA_VARS="$IMG"                      
 make e2e INFRA=netris DEPLOY_SUITE=full TEST_SUITE=stretched EXTRA_VARS="$IMG"     # stretched VM/BM
 ```
 
-The image overrides are required for `vmaas` and `full` (the guard in
+The image overrides are required for `vmaas`, `caas` and `full` (the guard in
 `check_images.yml`); pass them for `bmaas` too, since the PR branch needs its
 own images. `DEPLOY_SUITE=bmaas` runs the slow cross-tenant class unless
 `TEST='not TestCrossTenantBmaasNetworking'` is added, as CI does. Every OSAC
@@ -42,7 +42,7 @@ test suite or run pytest.
   to all three deployment steps.
 - The backend adds deployment context and path mappings to Ansible-backed
   targets. OCP targets additionally receive the underlay setting for
-  `DEPLOY_SUITE=vmaas` and `DEPLOY_SUITE=full`.
+  `DEPLOY_SUITE=vmaas`, `DEPLOY_SUITE=caas` and `DEPLOY_SUITE=full`.
 - The backend's inventory defaults are in
   [`inventory/group_vars/all.yml`](inventory/group_vars/all.yml). `EXTRA_VARS`
   can override those defaults for a target that consumes them. Values defined
@@ -129,7 +129,7 @@ OSAC mono-repo and is selected by directory, never by markers.
 
 | `DEPLOY_SUITE` | Base profile and Netris overlay | k8s manager | EVPN underlay | `BARE_METAL_SERVICES` | Setup target | Default `TEST_SUITE` |
 |---|---|---|---|---|---|---|
-| `caas` (default) | `caas-ci`, no overlay | `cudn_evpn` (profile) | no | true | `setup-caas` | `caas` |
+| `caas` (default) | `caas-ci`, no overlay | `cudn_evpn` (profile) | yes | true | `setup-caas` | `caas` |
 | `maas` | `caas-ci`, no overlay | `cudn_evpn` (profile) | no | true | `setup-maas` | `maas` |
 | `bmaas` | `bmaas-ci` + `values/bmaas-ci/netris.yaml` | none (`""`) | no | true | `setup-bmaas` | `bmaas` |
 | `vmaas` | `vmaas-ci` + `values/vmaas-ci/netris.yaml` | `cudn_evpn` | yes | false | `setup-vmaas` | `vmaas` |
@@ -305,8 +305,8 @@ The playbook shown is the direct backend Makefile entry point.
 |---|---|---|
 | `deploy` | Composite: `deploy-infra`, `deploy-ocp`, `deploy-osac` | `DEPLOY_SUITE`, `EXTRA_VARS`; same extra vars reach each phase. |
 | `deploy-setup` / `setup-infra` | `playbooks/deploy-setup.yml` | `EXTRA_VARS`; `disk_setup_enabled` opts into automatic data-disk setup. Snapshot registry credentials are read from config/environment while caching the OCP image. |
-| `deploy-infra` | `playbooks/deploy-infra.yml` | `DEPLOY_SUITE`, `EXTRA_VARS`; `vmaas` and `full` automatically enable the OCP underlay. Uses the infrastructure/network variables below and variables from the Netris lab submodule. |
-| `deploy-ocp` | `playbooks/deploy-ocp.yml` | `DEPLOY_SUITE`, `KUBECONFIG`, `EXTRA_VARS`; `vmaas` and `full` automatically enable the underlay/EVPN setup. Uses OCP, DNS, Netris, and snapshot-restore variables below. |
+| `deploy-infra` | `playbooks/deploy-infra.yml` | `DEPLOY_SUITE`, `EXTRA_VARS`; `vmaas`, `caas` and `full` automatically enable the OCP underlay. Uses the infrastructure/network variables below and variables from the Netris lab submodule. |
+| `deploy-ocp` | `playbooks/deploy-ocp.yml` | `DEPLOY_SUITE`, `KUBECONFIG`, `EXTRA_VARS`; `vmaas`, `caas` and `full` automatically enable the underlay/EVPN setup. Uses OCP, DNS, Netris, and snapshot-restore variables below. |
 | `deploy-osac` | `install-osac`; writes `.env.infra` after a successful install | `DEPLOY_SUITE`, `OSAC_NAMESPACE`, `KUBECONFIG`, `OSAC_VM_KUBECONFIG`, `OSAC_PULL_SECRET_PATH`, `EXTRA_VARS`; installs the profile derived from `DEPLOY_SUITE`. |
 | `install-osac` | Composite: `prep-osac`, `run-osac-setup`, then `ingress-forward` | `DEPLOY_SUITE`, `OSAC_NAMESPACE`, `KUBECONFIG`, `EXTRA_VARS`; requires OCP to have been restored by `deploy-ocp`. |
 | `ingress-forward` | `playbooks/ingress-forward.yml` | `OSAC_NAMESPACE`, `KUBECONFIG`, `EXTRA_VARS`; points Keycloak and every issuer consumer at the forwarded ingress port, adds the Keycloak host alias to the OSAC workloads, and allows the forwarded callback on the `osac-ui` client. Idempotent; also runs inside `post-install`. |
@@ -409,7 +409,7 @@ catalog and `all.yml` list different keys.
 | `networking_provisioning_enabled` | `true` | `prep-osac` |
 | `netris_tenant_network_cidr` | `192.168.101.0/24` | `configure-caas-tenant-network`, `create-caas`, `prep-osac` |
 | `netris_tenant_subnet_cidr` | `192.168.101.0/24` | `configure-caas-tenant-network`, `prep-osac` |
-| `netris_k8s_manager_suites` | `[vmaas, full]` | `deploy-ocp playbook`, `prep-osac` |
+| `netris_k8s_manager_suites` | `[vmaas, caas, full]` | `deploy-ocp playbook`, `prep-osac` |
 | `netris_private_allocation_cidr` | `10.0.0.0/8` | `prep-osac` |
 | `netris_extra_excluded_cidrs` | `[]` | `prep-osac` |
 | `netris_storage_endpoint_enabled` | `false` | `prep-osac`: adds the VAST CIDR to `global.networking.excludedIpv4Cidrs`, turns off the OSAC CSI driver install (`operator.vmaasCsiDriverInstall`), sets `operator.vendorControllers.vast`, and enables the `storageFulfillment` instance group with the VIP-pool supernet. Install-time only; without it osac's storage fixture cannot provision tenant VIP pools. |
@@ -511,6 +511,7 @@ catalog and `all.yml` list different keys.
 | `caas_netris_ingress_ip` | `192.168.101.28` | `configure-caas-tenant-network` |
 | `caas_tenant_dhcp_start` | `192.168.101.100` | `configure-caas-tenant-network` |
 | `caas_tenant_dhcp_end` | `192.168.101.254` | `configure-caas-tenant-network` |
+| `caas_guest_ingress_ip_range` | empty; set `172.22.1.240-172.22.1.243` for `caas_networking` | `prep-osac` |
 | `caas_baremetal_instance_type` | `ci-worker` | `Makefile`, `create-caas`, `prepare-caas-bmaas`, `setup-caas` |
 | `caas_baremetal_instance_type_profiles` | list, see `all.yml` | `prep-osac`, `prepare-caas-bmaas`, `setup-caas` |
 | `caas_baremetal_instance_type_fabric_port` | list, see `all.yml` | `setup-caas` |

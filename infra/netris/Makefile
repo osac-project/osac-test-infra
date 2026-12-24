@@ -57,8 +57,8 @@ ANSIBLE_EXTRA = $(if $(EXTRA_VARS),-e '$(EXTRA_VARS)') \
 	-e 'kubeconfig_path=$(KUBECONFIG_ABS)' \
 	-e 'pull_secret_path=$(OSAC_PULL_SECRET_PATH)'
 
-# vmaas and full configure the OCP host as an EVPN VTEP.
-EVPN_DEPLOY_SUITES = vmaas full
+# vmaas, caas and full configure the OCP host as an EVPN VTEP.
+EVPN_DEPLOY_SUITES = vmaas caas full
 VMAAS_UNDERLAY_EXTRA = $(if $(filter $(EVPN_DEPLOY_SUITES),$(DEPLOY_SUITE)),-e ocp_underlay_enabled=true,)
 OCP_ANSIBLE_EXTRA = $(ANSIBLE_EXTRA) $(VMAAS_UNDERLAY_EXTRA)
 EVPN_VALUES_FILE = $(abspath .evpn-values.yaml)
