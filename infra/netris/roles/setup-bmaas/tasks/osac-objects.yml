@@ -1,0 +1,154 @@
+---
+# The osac objects the manual deploy-bmaas flow needs: osac CLI config,
+# catalog items, shared DiskImage and BMI type. CI no longer includes this file:
+# osac's E2E session fixtures create the catalog items and the BMI type from the
+# exported lab facts. deploy-bmaas includes it with
+#   include_role: name=setup-bmaas tasks_from=osac-objects
+
+- name: Get fulfillment internal API URL
+  ansible.builtin.shell:
+    cmd: oc get route fulfillment-internal-api -n {{ osac_namespace }} -o jsonpath='{.status.ingress[0].host}'
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: _fulfillment_host
+  changed_when: false
+  until: _fulfillment_host.rc == 0 and _fulfillment_host.stdout | length > 0
+  retries: 10
+  delay: 15
+
+- name: Set fulfillment API URL
+  ansible.builtin.set_fact:
+    _fulfillment_api: "https://{{ _fulfillment_host.stdout }}"
+
+- name: Get service account token
+  no_log: true
+  ansible.builtin.shell:
+    cmd: oc create token -n {{ osac_namespace }} admin
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: _sa_token
+  changed_when: false
+  until: _sa_token.rc == 0 and _sa_token.stdout | length > 0
+  retries: 10
+  delay: 15
+
+- name: Detect the bare-metal REST path spelling
+  ansible.builtin.include_tasks: api-paths.yml
+
+- name: Ensure osac CLI config directory exists
+  ansible.builtin.file:
+    path: /root/.config/osac
+    state: directory
+    mode: "0700"
+
+- name: Configure osac CLI
+  ansible.builtin.copy:
+    content: |
+      {
+        "token_script": "oc create token -n {{ osac_namespace }} admin --duration 1h",
+        "insecure": true,
+        "address": "{{ _fulfillment_host.stdout }}:443"
+      }
+    dest: /root/.config/osac/config.json
+    mode: "0600"
+
+- name: Wait for BMI template to be published by AAP
+  no_log: true
+  ansible.builtin.uri:
+    url: "{{ _bm_api }}_instance_templates/{{ bmaas_bmi_template }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _sa_token.stdout }}"
+    validate_certs: false
+    status_code: [200]
+  register: _bmi_template
+  until: _bmi_template.status == 200
+  retries: 40
+  delay: 15
+  # no_log hides the response; the next task says what was missing.
+  failed_when: false
+
+- name: Report a BMI template AAP did not publish
+  when:
+    - _bmi_template.status | default(-1) != 200
+  ansible.builtin.fail:
+    msg: >-
+      BMI template {{ bmaas_bmi_template }} was not published: GET
+      /api/private/v1/{{ _bm_api | basename }}_instance_templates/{{ bmaas_bmi_template }}
+      on the fulfillment API (host left out of the log) last returned HTTP {{ _bmi_template.status | default('none') }} after 40 attempts.
+      Read the osac-publish-templates AAP job output (aap-jobs in the artifacts):
+      "BMaaS service not available (HTTP 404)" there means the execution
+      environment published to an API path this fulfillment-service does not serve.
+
+- name: Create BMI catalog item
+  no_log: true
+  ansible.builtin.uri:
+    url: "{{ _bm_api }}_instance_catalog_items"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _sa_token.stdout }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      metadata:
+        name: "{{ bmaas_catalog_item }}"
+      title: "{{ bmaas_catalog_item_title }}"
+      description: "{{ bmaas_catalog_item_description }}"
+      template:
+        id: "{{ _bmi_template.json.id }}"
+      published: true
+      fields:
+        ssh_key:
+          editable: {}
+        instance_type:
+          editable: {}
+        disk_image:
+          editable: {}
+        network_attachments:
+          editable: {}
+    validate_certs: false
+    status_code: [200, 201, 409]
+
+- name: Create BMI catalog item with auto ExternalIP
+  no_log: true
+  ansible.builtin.uri:
+    url: "{{ _bm_api }}_instance_catalog_items"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _sa_token.stdout }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      metadata:
+        name: "{{ bmaas_auto_eip_catalog_item }}"
+      title: "{{ bmaas_auto_eip_catalog_item_title }}"
+      description: "{{ bmaas_auto_eip_catalog_item_description }}"
+      template:
+        id: "{{ _bmi_template.json.id }}"
+      published: true
+      fields:
+        ssh_key:
+          editable: {}
+        instance_type:
+          editable: {}
+        disk_image:
+          editable: {}
+        network_attachments:
+          editable: {}
+        auto_external_ip_attachment:
+          editable: {}
+    validate_certs: false
+    status_code: [200, 201, 409]
+
+- name: Verify catalog items are accessible
+  ansible.builtin.command:
+    cmd: osac get baremetalinstancecatalogitems
+  register: _catalog_check
+  changed_when: false
+  until: bmaas_catalog_item in _catalog_check.stdout and bmaas_auto_eip_catalog_item in _catalog_check.stdout
+  retries: 10
+  delay: 5
+
+# Keep reusable prerequisites with BMaaS setup; deploy-bmaas only creates BMIs.
+- name: Prepare reusable BMaaS image and instance type
+  ansible.builtin.include_tasks: persistent-image-type.yml

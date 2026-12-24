@@ -229,6 +229,10 @@
     version: "{{ osac_branch }}"
     force: true
   become: false
+  register: _osac_clone
+  until: _osac_clone is succeeded
+  retries: 3
+  delay: 15
 
 - name: Ensure non-root install directory exists
   ansible.builtin.file:
@@ -247,6 +251,10 @@
   environment:
     GOPATH: "{{ lookup('env', 'HOME') }}/go"
     GOCACHE: "{{ lookup('env', 'HOME') }}/.cache/go-build"
+  register: _osac_cli_build
+  until: _osac_cli_build is succeeded  # module downloads from proxy.golang.org fail now and then
+  retries: 3
+  delay: 15
 
 - name: Verify host dependencies for the E2E test suites
   ansible.builtin.shell:

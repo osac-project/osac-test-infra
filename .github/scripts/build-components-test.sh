@@ -25,6 +25,7 @@ case "$*" in
       } > "$2/$file"
     done
     ;;
+  *" fetch "*) [[ "$(grep -c '^git .* fetch ' "${STUB_LOG}")" -gt "${STUB_FETCH_FAILURES:-0}" ]] ;;
   *"rev-parse HEAD"*) echo "${STUB_SHA:-abc123}" ;;
 esac
 STUB
@@ -35,6 +36,7 @@ case "$1" in
   build)
     sleep "${STUB_BUILD_SLEEP:-0}"
     echo "stub build output for $*"
+    [[ "$(grep -c '^podman build' "${STUB_LOG}")" -gt "${STUB_BUILD_FAILURES:-0}" ]] || exit 1
     exit "${STUB_PODMAN_RC:-0}"
     ;;
   image) exit "${STUB_IMAGE_INSPECT_RC:-0}" ;;
@@ -98,6 +100,8 @@ assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] || fail "$3: '$2' not found in: $1"; }
 count_calls() { grep -c -- "$1" "${STUB_LOG}" || true; }
 
+export RETRY_DELAY=0
+
 # Fresh state directory, call log and step-output file for one test.
 reset() {
   CURRENT="$1"
@@ -106,7 +110,7 @@ reset() {
   rm -rf "${COMPONENT_STATE_DIR}"
   : > "${STUB_LOG}"
   : > "${GITHUB_OUTPUT}"
-  unset STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC
+  unset STUB_FETCH_FAILURES STUB_BUILD_FAILURES STUB_PODMAN_RC STUB_BUILD_SLEEP STUB_PODMAN_PULL_RC STUB_IMAGE_INSPECT_RC
   export COMPONENTS_JSON_INPUT='[]'
 }
 
@@ -164,6 +168,15 @@ test_build_fails_when_podman_fails() {
   run build
   [[ "${RC}" -ne 0 ]] || fail "expected a non-zero exit"
   [[ ! -e "${COMPONENT_STATE_DIR}/overrides.json" ]] || fail "overrides.json was written after a failed build"
+}
+
+test_build_retries_failed_downloads() {
+  reset build_retries_failed_downloads
+  export STUB_FETCH_FAILURES=2 STUB_BUILD_FAILURES=1
+  run build
+  assert_eq "${RC}" 0 "exit code (${OUT})"
+  assert_eq "$(count_calls '^git .* fetch ')" 8 "fetch count (6 components and 2 retries)"
+  assert_eq "$(count_calls '^podman build')" 7 "podman build count (6 components and 1 retry)"
 }
 
 test_build_prepulls_and_retags_ubi_bases() {
@@ -353,6 +366,7 @@ test_build_ignores_overridden_core_keys
 test_build_rejects_unknown_image_key
 test_build_uses_venv_for_ansible_builder
 test_build_fails_when_podman_fails
+test_build_retries_failed_downloads
 test_build_prepulls_and_retags_ubi_bases
 test_build_pulls_mirror_when_missing_locally
 test_build_falls_back_when_mirror_pull_fails

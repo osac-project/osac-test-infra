@@ -110,6 +110,26 @@ apt:
 {{- end }}
 `
 
+// dhcpRangeXslt limits the DHCP range of a libvirt network. The provider always hands
+// out the whole subnet, so any VM could lease an address the lab reserves later (the
+// OCP node's 10.99.0.254, which Ironic needs).
+func dhcpRangeXslt(start, end string) string {
+	return fmt.Sprintf(`<?xml version="1.0" ?>
+<xsl:stylesheet version="1.0"
+xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:output omit-xml-declaration="yes" indent="yes"/>
+<xsl:template match="node()|@*">
+<xsl:copy>
+<xsl:apply-templates select="node()|@*"/>
+</xsl:copy>
+</xsl:template>
+<xsl:template match="/network/ip/dhcp/range">
+<range start="%s" end="%s"/>
+</xsl:template>
+</xsl:stylesheet>
+`, start, end)
+}
+
 func domainXslt(vmSpecs ToTemplate) string {
 
 	// Create a function map with the 'mod' and 'div' functions
@@ -165,6 +185,15 @@ xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
 {{- end }}
 {{- end }}
 </devices>
+</xsl:template>
+<!-- Keep the serial console in a file: it is the only log of a VM that never gets on
+the network. gather-infra collects /var/log/libvirt/qemu/*.log. -->
+<xsl:template match="/domain/devices/console">
+<xsl:copy>
+<xsl:apply-templates select="@*"/>
+<log file="/var/log/libvirt/qemu/{/domain/name}-serial.log" append="on"/>
+<xsl:apply-templates select="node()"/>
+</xsl:copy>
 </xsl:template>
 </xsl:stylesheet>
 `)

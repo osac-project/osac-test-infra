@@ -580,3 +580,44 @@ func TestSoftgateRetriesTheNetrisInstaller(t *testing.T) {
 		t.Fatalf("three failed installer runs must fail cloud-init, exit %d, output:\n%s", code, out)
 	}
 }
+
+func applyXslt(t *testing.T, xslt, xml string) string {
+	t.Helper()
+	if _, err := exec.LookPath("xsltproc"); err != nil {
+		t.Skip("xsltproc is not installed")
+	}
+	file := filepath.Join(t.TempDir(), "in.xslt")
+	if err := os.WriteFile(file, []byte(strings.TrimSpace(xslt)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("xsltproc", file, "-")
+	cmd.Stdin = strings.NewReader(xml)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("xsltproc: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func TestDhcpRangeXsltLimitsTheRange(t *testing.T) {
+	out := applyXslt(t, dhcpRangeXslt("10.99.0.10", "10.99.0.199"),
+		`<network><name>bmc-net</name><ip address="10.99.0.1" prefix="24"><dhcp><range start="10.99.0.2" end="10.99.0.254"/></dhcp></ip></network>`)
+	for _, want := range []string{`<range start="10.99.0.10" end="10.99.0.199"/>`, `address="10.99.0.1"`, `<name>bmc-net</name>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "10.99.0.254") {
+		t.Errorf("the old range is still there:\n%s", out)
+	}
+}
+
+func TestDomainXsltLogsTheSerialConsole(t *testing.T) {
+	out := applyXslt(t, domainXslt(ToTemplate{}),
+		`<domain><name>ns-softgate-1</name><devices><console type="pty"><target type="serial" port="0"/></console></devices></domain>`)
+	for _, want := range []string{`<console type="pty">`, `<log file="/var/log/libvirt/qemu/ns-softgate-1-serial.log" append="on"/>`, `<target type="serial" port="0"/>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}

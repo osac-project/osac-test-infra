@@ -42,19 +42,9 @@ tests:
     since: 2026-12-19
     reason: Metal3 CRD round-trip intermittently reads an unset Secure Boot status.
   - suite: e2e
-    test: "tests/e2e/vmaas/regression/ssh_key_registry/test_ssh_key_vm_lifecycle.py::test_ssh_key_reference_cannot_be_changed"
-    ticket: OSAC-9384
-    owner: wg-vmaas
-    since: 2026-12-19
-  - suite: e2e
     test: "tests/e2e/vmaas/regression/ssh_key_registry/test_authorization.py::test_same_key_name_in_different_projects"
     ticket: OSAC-9385
     owner: wg-core
-    since: 2026-12-19
-  - suite: e2e
-    test: "tests/e2e/vmaas/regression/provisioning/test_compute_instance_retry_status.py::test_compute_instance_retry_cli"
-    ticket: OSAC-9382
-    owner: wg-vmaas
     since: 2026-12-19
   - suite: e2e
     test: "tests/e2e/vmaas/sanity/test_metering_billing.py::test_metering_delete_ends_billing"

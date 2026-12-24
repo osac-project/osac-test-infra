@@ -226,7 +226,13 @@
     _gather_lab_command:
       label: "QEMU log {{ _gather_qemu_log.path | basename }}"
       path: "libvirt/qemu/{{ _gather_qemu_log.path | basename }}"
-      argv: [tail, -n, '4000', "{{ _gather_qemu_log.path }}"]
+      argv:
+        - bash
+        - -c
+        - tail -n 4000 "$1" | bash "$2" --mask
+        - _
+        - "{{ _gather_qemu_log.path }}"
+        - "{{ role_path }}/../../scripts/lab-boot-read.sh"
 
 - name: Find K3s installer response diagnostics
   ansible.builtin.find:

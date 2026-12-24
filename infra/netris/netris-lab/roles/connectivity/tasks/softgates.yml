@@ -50,21 +50,13 @@
   delay: 10
   changed_when: false
 
-- name: Wait for all softgate VMs to be SSH-accessible
-  wait_for:
-    host: "{{ item.mgmt_ip }}"
-    port: 22
-    timeout: 600
-    sleep: 15
-  loop: "{{ softgates }}"
-
 - name: Remove stale SSH host keys for softgates
   shell: ssh-keygen -R {{ item.mgmt_ip }} 2>/dev/null || true
   loop: "{{ softgates }}"
   changed_when: false
 
 # All softgates are polled together under one deadline of 18 minutes (a healthy
-# lab needs 5-8). Waiting for them one after another allowed up to 15 minutes
+# lab needs 5-8), including the time until SSH answers. Waiting for them one after another allowed up to 15 minutes
 # each, so a stalled softgate ran into the step timeout before any task could say
 # which softgate and which download had stalled. The deadline is measured in the
 # shell and bounds each SSH check and each sleep too, so slow or hung SSH

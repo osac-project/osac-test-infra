@@ -3,5 +3,6 @@
 # flaky anonymous pulls from registry.access.redhat.com -- it is not a pattern
 # for product images. Repositories are paths relative to the source registry;
 # blank lines and lines starting with '#' are ignored.
+ubi10
 ubi10-minimal
 ubi10/go-toolset

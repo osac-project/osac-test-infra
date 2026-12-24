@@ -187,6 +187,11 @@ jobs:
       run-key: caas-netris  # one runner name per suite
       instance-type: ${{ inputs.instance-type }}
       aws-region: ${{ inputs.aws-region }}
+      # Every lab disk shares the root volume. gp3's baseline (3000 IOPS,
+      # 125 MB/s) slows the snapshot restore, the K3s install and the operator
+      # installs by about 10 minutes per run.
+      root-volume-iops: "16000"
+      root-volume-throughput: "1000"
       orchestrator-runner-label: ${{ inputs.orchestrator-runner-label }}
       tooling-check-cmds: ${{ inputs.tooling-check-cmds }}
       test-infra-repository: ${{ inputs.test-infra-repository }}

@@ -152,7 +152,6 @@
         bmaas_vm_vcpu: "{{ caas_worker_vcpu }}"
         bmaas_vm_memory_mb: "{{ caas_worker_memory_mb }}"
         bmaas_vm_disk_gb: "{{ caas_worker_disk_gb }}"
-        bmaas_create_catalog_items: false
         bmaas_reconfigure_vm_names: "{{ _caas_reconfigure_vms }}"
 
     - name: Configure Netris identity labels for BMaaS-created Agents

@@ -40,6 +40,8 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 UBI_MIRROR_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/ubi-mirror.sh"
+# shellcheck source=.github/scripts/retry.sh
+source "${SCRIPT_DIR}/../../.github/scripts/retry.sh"
 LOAD_IMAGE_SCRIPT="${SCRIPT_DIR}/../../.github/scripts/load_image_onto_node.py"
 
 MODE="${1:-}"
@@ -156,10 +158,10 @@ build() {
     if [[ -n "${pinned_sha[$repo]:-}" ]]; then
       sha="${pinned_sha[$repo]}"
       echo "Cloning ${repo} at pinned SHA ${sha} (first clone resolved this from ref '${ref}')."
-      git -C "${src}" fetch --depth 1 "${repo_url}" "${sha}"
+      retry 3 git -C "${src}" fetch --depth 1 "${repo_url}" "${sha}"
       git -C "${src}" checkout FETCH_HEAD
     else
-      git -C "${src}" fetch --depth 1 "${repo_url}" "${ref}"
+      retry 3 git -C "${src}" fetch --depth 1 "${repo_url}" "${ref}"
       git -C "${src}" checkout FETCH_HEAD
       sha=$(git -C "${src}" rev-parse HEAD)
       pinned_sha[$repo]="${sha}"
@@ -178,13 +180,14 @@ build() {
       build_context="${component_dir}"
     fi
 
+    # Finished layers stay cached, so a second build only repeats the step that failed.
     if [[ "${build_type}" == "ansible-builder" ]]; then
       ansible_builder create --file "${component_dir}/${containerfile_name}" --context "${component_dir}/context"
       prepull_ubi_bases "${component_dir}/context/Containerfile"
-      podman build -t "${tag}" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
+      retry 2 podman build -t "${tag}" -f "${component_dir}/context/Containerfile" "${component_dir}/context"
     else
       prepull_ubi_bases "${component_dir}/${containerfile_name}"
-      podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG -t "${tag}" -f "${component_dir}/${containerfile_name}" "${build_context}"
+      retry 2 podman build --env GODEBUG=http2client=0 --unsetenv GODEBUG -t "${tag}" -f "${component_dir}/${containerfile_name}" "${build_context}"
     fi
 
     var_name=$(var_name_for "${image_key}")

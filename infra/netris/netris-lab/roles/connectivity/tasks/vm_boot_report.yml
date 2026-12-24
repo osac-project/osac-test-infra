@@ -13,13 +13,9 @@
 #   vm_boot_report_hosts:  list of {name, ip} (or {name, mgmt_ip}, as in softgates) to read
 #   vm_boot_report_units:  systemd units to show (default: none)
 #
-# The job log is public: values after --auth and after auth/token/password/secret/key
-# keys, and URL credentials (user:password@), are masked with the expressions of
-# scripts/lab-boot-read.sh: a quoted value whole (escaped quotes included), and an
-# unclosed quote to the end of the line.
+# The job log is public: credentials are masked by lab-boot-read.sh --mask.
 - name: Read the boot state of the VMs that did not finish setting up
   ansible.builtin.shell: |
-    key='(([Aa][Uu][Tt][Hh]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Kk][Ee][Yy])[A-Za-z_]*["\x27]?[ ]*[:=][ ]*)'
     remote=$(cat <<'REMOTE'
     cloud-init status --long 2>&1 | head -12
     echo '-- download and apt results'
@@ -51,17 +47,15 @@
              # Unreachable over SSH: say whether the domain runs and whether its guest
              # agent answers (alive without sshd vs. hung or rebooting).
              echo "domstate: $(timeout 10 virsh domstate --reason {{ host.name }} 2>&1)"
-             echo "guest-agent: $(timeout 15 virsh qemu-agent-command {{ host.name }} '{"execute":"guest-ping"}' --timeout 5 2>&1)"; }
+             echo "guest-agent: $(timeout 15 virsh qemu-agent-command {{ host.name }} '{"execute":"guest-ping"}' --timeout 5 2>&1)"
+             # A guest that runs but is not on the network: its own addresses, and its console.
+             echo "guest addresses:"; timeout 15 virsh domifaddr {{ host.name }} --source agent 2>&1
+             echo "lab host neighbor: $(ip neigh show {{ ip }} 2>&1)"
+             echo "-- serial console (last 40 lines)"
+             tail -n 40 /var/log/libvirt/qemu/{{ host.name }}-serial.log 2>&1 | tr -d '\r'; }
     {% endfor %}
     echo "===== lab host: loadavg $(cat /proc/loadavg), $(head -n 1 /proc/pressure/cpu 2>/dev/null), io $(head -n 1 /proc/pressure/io 2>/dev/null)"
-    } | sed -E \
-        -e 's#(://)[^/@ ]+@#\1<masked>@#g' \
-        -e 's/(--auth[= ]+)("([^"\\]|\\.)*"|\x27([^\x27\\]|\\.)*\x27)/\1<masked>/g' \
-        -e 's/(--auth[= ]+)["\x27].*$/\1<masked>/' \
-        -e 's/(--auth[= ]+)[^ ]+/\1<masked>/g' \
-        -e "s/${key}(\"([^\"\\\\]|\\\\.)*\"|\\x27([^\\x27\\\\]|\\\\.)*\\x27)/\\1<masked>/g" \
-        -e "s/${key}[\"\\x27].*\$/\\1<masked>/" \
-        -e "s/${key}[^ \"\\x27]+/\\1<masked>/g"
+    } | bash "{{ role_path }}/../../../scripts/lab-boot-read.sh" --mask
   args:
     executable: /bin/bash
   register: _vm_boot_report

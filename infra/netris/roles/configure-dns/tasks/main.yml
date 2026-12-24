@@ -1,81 +1,94 @@
 ---
-- name: Get Route 53 hosted zone ID
-  no_log: true
-  ansible.builtin.shell:
-    cmd: >-
-      aws route53 list-hosted-zones-by-name
-      --dns-name {{ dns_hosted_zone }}
-      --query "HostedZones[0].Id"
-      --output text
+- name: Create the OCP DNS records in Route 53
   environment:
     AWS_ACCESS_KEY_ID: "{{ aws_access_key_id }}"
     AWS_SECRET_ACCESS_KEY: "{{ aws_secret_access_key }}"
     AWS_DEFAULT_REGION: "{{ aws_region }}"
-  register: _r53_zone_id
-  changed_when: false
+  block:
+    - name: Get Route 53 hosted zone ID
+      no_log: true
+      ansible.builtin.shell:
+        cmd: >-
+          aws route53 list-hosted-zones-by-name
+          --dns-name {{ dns_hosted_zone }}
+          --query "HostedZones[0].Id"
+          --output text
+      register: _r53_zone_id
+      until: _r53_zone_id is succeeded
+      retries: 5
+      delay: 10
+      changed_when: false
 
-- name: Check for existing OCP record under this lab name
-  no_log: true
-  ansible.builtin.shell:
-    cmd: >-
-      aws route53 list-resource-record-sets
-      --hosted-zone-id {{ _r53_zone_id.stdout | trim }}
-      --query "ResourceRecordSets[?Name == 'api.{{ ocp_cluster_name }}.{{ ocp_base_domain }}.'].ResourceRecords[0].Value"
-      --output text
-  environment:
-    AWS_ACCESS_KEY_ID: "{{ aws_access_key_id }}"
-    AWS_SECRET_ACCESS_KEY: "{{ aws_secret_access_key }}"
-    AWS_DEFAULT_REGION: "{{ aws_region }}"
-  register: _r53_existing
-  changed_when: false
+    - name: Check for existing OCP record under this lab name
+      no_log: true
+      ansible.builtin.shell:
+        cmd: >-
+          aws route53 list-resource-record-sets
+          --hosted-zone-id {{ _r53_zone_id.stdout | trim }}
+          --query "ResourceRecordSets[?Name == 'api.{{ ocp_cluster_name }}.{{ ocp_base_domain }}.'].ResourceRecords[0].Value"
+          --output text
+      register: _r53_existing
+      until: _r53_existing is succeeded
+      retries: 5
+      delay: 10
+      changed_when: false
 
-- name: Fail if lab name is already in use by another lab
-  ansible.builtin.fail:
-    msg: >-
-      api.{{ ocp_cluster_name }}.{{ ocp_base_domain }} already exists in Route 53
-      pointing to {{ _r53_existing.stdout | trim }} (expected {{ ocp_dnat_ip }}) —
-      another lab is using LAB_NAME="{{ lab_name }}". Choose a different name.
-  when: >-
-    _r53_existing.stdout | trim | length > 0 and
-    _r53_existing.stdout | trim != 'None' and
-    _r53_existing.stdout | trim != ocp_dnat_ip
+    - name: Fail if lab name is already in use by another lab
+      ansible.builtin.fail:
+        msg: >-
+          api.{{ ocp_cluster_name }}.{{ ocp_base_domain }} already exists in Route 53
+          pointing to {{ _r53_existing.stdout | trim }} (expected {{ ocp_dnat_ip }}) —
+          another lab is using LAB_NAME="{{ lab_name }}". Choose a different name.
+      when: >-
+        _r53_existing.stdout | trim | length > 0 and
+        _r53_existing.stdout | trim != 'None' and
+        _r53_existing.stdout | trim != ocp_dnat_ip
 
-- name: Create OCP DNS records in Route 53
-  no_log: true
-  ansible.builtin.shell:
-    cmd: >-
-      aws route53 change-resource-record-sets
-      --hosted-zone-id {{ _r53_zone_id.stdout | trim }}
-      --change-batch '{{ _r53_batch | to_json }}'
-  vars:
-    _r53_batch:
-      Changes:
-        - Action: UPSERT
-          ResourceRecordSet:
-            Name: "api.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
-            Type: A
-            TTL: 300
-            ResourceRecords:
-              - Value: "{{ ocp_dnat_ip }}"
-        - Action: UPSERT
-          ResourceRecordSet:
-            Name: "api-int.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
-            Type: A
-            TTL: 300
-            ResourceRecords:
-              - Value: "{{ ocp_dnat_ip }}"
-        - Action: UPSERT
-          ResourceRecordSet:
-            Name: "*.apps.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
-            Type: A
-            TTL: 300
-            ResourceRecords:
-              - Value: "{{ ocp_dnat_ip }}"
-  environment:
-    AWS_ACCESS_KEY_ID: "{{ aws_access_key_id }}"
-    AWS_SECRET_ACCESS_KEY: "{{ aws_secret_access_key }}"
-    AWS_DEFAULT_REGION: "{{ aws_region }}"
-  changed_when: true
+    - name: Create OCP DNS records in Route 53
+      no_log: true
+      ansible.builtin.shell:
+        cmd: >-
+          aws route53 change-resource-record-sets
+          --hosted-zone-id {{ _r53_zone_id.stdout | trim }}
+          --change-batch '{{ _r53_batch | to_json }}'
+      vars:
+        _r53_batch:
+          Changes:
+            - Action: UPSERT
+              ResourceRecordSet:
+                Name: "api.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
+                Type: A
+                TTL: 300
+                ResourceRecords:
+                  - Value: "{{ ocp_dnat_ip }}"
+            - Action: UPSERT
+              ResourceRecordSet:
+                Name: "api-int.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
+                Type: A
+                TTL: 300
+                ResourceRecords:
+                  - Value: "{{ ocp_dnat_ip }}"
+            - Action: UPSERT
+              ResourceRecordSet:
+                Name: "*.apps.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
+                Type: A
+                TTL: 300
+                ResourceRecords:
+                  - Value: "{{ ocp_dnat_ip }}"
+      changed_when: true
+      register: _r53_create
+      until: _r53_create is succeeded
+      retries: 5
+      delay: 10
+  rescue:
+    # The tasks above are no_log, so their error would be hidden.
+    - name: Show why the Route 53 setup failed
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_task.name }}:
+          {{ (ansible_failed_result.stderr | default(ansible_failed_result.msg, true) | trim)
+             | replace(aws_access_key_id, '<masked>') | replace(aws_secret_access_key, '<masked>')
+             | regex_replace('arn:aws[^ ]*', '<arn>') | regex_replace('[0-9]{12}', '<account>') }}
 
 - name: Configure DNS for OCP SNO
   ansible.builtin.copy:

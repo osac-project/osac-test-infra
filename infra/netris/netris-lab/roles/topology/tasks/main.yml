@@ -51,6 +51,10 @@
   args:
     chdir: "{{ topology_dir }}"
     creates: "{{ topology_dir }}/.terraform.lock.hcl"
+  register: tofu_init
+  until: tofu_init is succeeded  # downloads the providers from github.com
+  retries: 5
+  delay: 15
 
 # The softgate and fabric-link resources have no explicit depends_on and
 # can be created concurrently under default parallelism, occasionally

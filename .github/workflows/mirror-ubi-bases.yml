@@ -3,7 +3,7 @@ name: Mirror UBI Base Images
 # CI-only workaround, not a pattern to reuse. The e2e and integration image
 # builds pull registry.access.redhat.com bases anonymously, and that registry's
 # token endpoint intermittently answers 401, failing whole jobs. This workflow
-# keeps the two bases those builds share stocked in GHCR as byte-identical
+# keeps the bases those builds share stocked in GHCR as byte-identical
 # copies (digests preserved). The builds run .github/scripts/ubi-mirror.sh
 # prepull, which loads those copies and retags them under the source names, so
 # their Containerfiles stay unchanged.
@@ -27,6 +27,7 @@ on:
     paths:
       - '.github/scripts/ubi-mirror.sh'
       - '.github/ubi-mirror-repos.txt'
+      - '.github/scripts/retry.sh'
       - '.github/workflows/mirror-ubi-bases.yml'
 
 permissions:
@@ -76,29 +77,15 @@ jobs:
 
           # The Red Hat token endpoint intermittently answers 401, which skopeo
           # treats as an auth error and does not retry itself.
-          retry() {
-            local attempt delay
-            for attempt in 1 2 3 4 5; do
-              if "$@"; then
-                return 0
-              fi
-              if [ "${attempt}" -eq 5 ]; then
-                break
-              fi
-              delay=$((attempt * 10))
-              echo "::warning title=ubi-mirror::attempt ${attempt}/5 failed; retrying in ${delay}s" >&2
-              sleep "${delay}"
-            done
-            return 1
-          }
+          source .github/scripts/retry.sh
 
           while read -r ref; do
             target=$(.github/scripts/ubi-mirror.sh mirror "${ref}")
-            retry skopeo copy --all --preserve-digests "docker://${ref}" "docker://${target}"
+            retry 5 skopeo copy --all --preserve-digests "docker://${ref}" "docker://${target}"
             # For a multi-arch image skopeo reports Digest as the top-level
             # index digest, so equality here covers every architecture.
-            source_digest=$(retry skopeo inspect --no-tags --format '{{.Digest}}' "docker://${ref}")
-            target_digest=$(retry skopeo inspect --no-tags --format '{{.Digest}}' "docker://${target}")
+            source_digest=$(retry 5 skopeo inspect --no-tags --format '{{.Digest}}' "docker://${ref}")
+            target_digest=$(retry 5 skopeo inspect --no-tags --format '{{.Digest}}' "docker://${target}")
             if [ "${source_digest}" != "${target_digest}" ]; then
               echo "::error title=ubi-mirror::digest mismatch for ${ref}"
               exit 1

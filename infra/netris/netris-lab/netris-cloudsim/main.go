@@ -116,6 +116,8 @@ func main() {
 				vmRootPasswordHash = "$6$netrislab$5/Mp4SqWPZ0K4b5.CgvmirF5rn0M34HmAUPxgr2DP8FwVzPP/OeoIq6m8Ljwzsr138kz4LWdOjvqiQ1Nes5JE."
 			}
 			bmcNetwork := conf.Get("bmc_network")
+			bmcDhcpStart := conf.Get("bmc_dhcp_start")
+			bmcDhcpEnd := conf.Get("bmc_dhcp_end")
 			netrisInfo, err := getFromNetris(ctx, ctlCfg, serversGW, aptRepo)
 			if err != nil {
 				return err
@@ -321,6 +323,9 @@ func main() {
 						Addresses: pulumi.StringArray{pulumi.String("10.99.0.1/24")},
 						Dhcp: libvirt.NetworkDhcpArgs{
 							Enabled: pulumi.Bool(true),
+						},
+						Xml: libvirt.NetworkXmlArgs{
+							Xslt: pulumi.String(dhcpRangeXslt(bmcDhcpStart, bmcDhcpEnd)),
 						},
 					}, pulumi.Provider(provider))
 					if err != nil {

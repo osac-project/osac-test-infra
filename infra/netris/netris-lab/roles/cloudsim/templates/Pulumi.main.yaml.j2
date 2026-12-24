@@ -43,4 +43,6 @@ config:
   netris-air:vm_root_password_hash: {{ vm_root_password | password_hash('sha512') }}
 {% if bmc_net_name is defined and bare_metal_services | default(false) | bool %}
   netris-air:bmc_network: {{ bmc_net_name }}
+  netris-air:bmc_dhcp_start: {{ bmc_net_dhcp_start }}
+  netris-air:bmc_dhcp_end: {{ bmc_net_dhcp_end }}
 {% endif %}
