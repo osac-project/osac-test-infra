@@ -375,6 +375,18 @@
               ansible.builtin.debug:
                 msg: "ACL rule '{{ bmaas_provisioning_vnet_name }}-permit-all' deletion failed — may already be gone"
 
+        - name: Delete provisioning ACL metadata deny rule
+          block:
+            - ansible.builtin.include_role:
+                name: netris.controller.acl
+                tasks_from: delete
+              vars:
+                acl_name: "{{ bmaas_provisioning_vnet_name }}-deny-metadata"
+          rescue:
+            - name: ACL metadata deny rule deletion failed (non-fatal)
+              ansible.builtin.debug:
+                msg: "ACL rule '{{ bmaas_provisioning_vnet_name }}-deny-metadata' deletion failed — may already be gone"
+
         - name: Delete provisioning VPC
           ansible.builtin.include_role:
             name: netris.controller.vpc

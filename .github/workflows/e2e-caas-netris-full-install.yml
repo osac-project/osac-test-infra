@@ -510,7 +510,10 @@ jobs:
           if ! command -v jq >/dev/null 2>&1; then
             sudo dnf install -y jq
           fi
-          EXTRA_VARS='{"dns_server":"8.8.8.8","bare_metal_services":true}'
+          # The CaaS Netris suite creates its tenant subnet as
+          # 172.22.1.0/24; reserve guest ingress VIPs from that subnet's
+          # load-balancer block (see infra/netris inventory all.yml).
+          EXTRA_VARS='{"dns_server":"8.8.8.8","bare_metal_services":true,"caas_guest_ingress_ip_range":"172.22.1.240-172.22.1.243"}'
           declare -A OVERRIDES=(
             [osac_repo]="$OSAC_REPO"
             [osac_branch]="$OSAC_BRANCH"
@@ -653,7 +656,7 @@ jobs:
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
         run: |
-          export OSAC_CLUSTER_TEMPLATE=osac.templates.ocp_small
+          export OSAC_CLUSTER_TEMPLATE=ocp-small
           export OSAC_EXTERNAL_IP_POOL=netris-lab-public
           export OSAC_SSH_PUBLIC_KEY_PATH=/root/.ssh/id_rsa.pub
           make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE=caas_networking

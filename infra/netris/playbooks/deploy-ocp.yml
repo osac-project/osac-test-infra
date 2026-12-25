@@ -12,7 +12,7 @@
     - configure-dns
     - restore-ocp
   post_tasks:
-    - name: Configure CUDN EVPN prerequisites for VMaaS and full-ci
+    - name: Configure CUDN EVPN prerequisites for VMaaS, CaaS and full-ci
       ansible.builtin.include_role:
         name: configure-cudn-evpn
       vars:
