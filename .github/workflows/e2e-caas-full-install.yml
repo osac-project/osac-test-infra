@@ -1118,6 +1118,8 @@ jobs:
         id: gather
         if: always() && !cancelled()
         uses: ./.github/actions/collect-artifacts
+        env:
+          OSAC_REPORT_MCE_HOOK_STAGES: ${{ github.repository == 'osac-project/osac' && github.event_name == 'schedule' && steps.install-infra.outcome == 'failure' && 'true' || '' }}
         with:
           namespace: ${{ inputs.namespace }}
           kubeconfig-path: ${{ runner.temp }}/kubeconfig
