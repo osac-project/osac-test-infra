@@ -8,6 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
+# CaaS cleanup removes the same host bridges used by BMaaS AgentlessNet.
+# Hold the common lock before tearing down VMs or deleting those bridges.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 LAB_NAME="agentless-net-lab"
 VM_DIR="/var/lib/libvirt/images/${LAB_NAME}"
 HOST_VMS=("host-1" "host-2")
@@ -30,8 +36,21 @@ done
 
 for br in "${HOST_BRIDGES[@]}"; do
     if ip link show "$br" &>/dev/null; then
-        ip link del "$br" 2>/dev/null || true
-        info "Removed bridge $br"
+        # BMaaS AgentlessNet shares these host bridge names. Keep a bridge
+        # attached to any interface rather than detaching another live fabric.
+        if ! members="$(ip -o link show master "$br" 2>/dev/null)"; then
+            echo "WARN: could not inspect ${br} members; preserving the bridge." >&2
+            continue
+        fi
+        if [[ -n "$members" ]]; then
+            echo "WARN: preserving ${br}; it still has attached interfaces." >&2
+            continue
+        fi
+    if sudo ip link delete "$br" 2>/dev/null; then
+            info "Removed unused bridge $br"
+        else
+            echo "WARN: could not remove unused bridge ${br}; continuing CaaS cleanup." >&2
+        fi
     fi
 done
 
