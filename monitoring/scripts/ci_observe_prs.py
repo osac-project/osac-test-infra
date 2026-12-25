@@ -101,6 +101,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
@@ -1602,6 +1603,67 @@ def pr_runs_where(number):
         "(pr_display = ? OR LOWER(workflow) LIKE ?)",
         [f"#{number}", f"e2e suite · % · #{number} · %"],
     )
+
+
+def queue_depth_history(
+    prs: list[dict], events: list[dict], coverage: list[tuple[datetime, datetime]],
+    start: datetime, end: datetime, now: datetime,
+) -> tuple[list[dict], int, bool]:
+    """Reverse saved membership changes, preserving unknown collection intervals."""
+    by_pr = {}
+    for event in events:
+        by_pr.setdefault((event["repo"], event["number"]), []).append(event)
+    deltas = {}
+    incomplete = []
+    ending_depth = 0
+    for pr in prs:
+        items = by_pr.get((pr["repo"], pr["number"]), [])
+        opened = parse_iso(pr["opened_at"]) or start
+        terminal = parse_iso(pr["merged_at"] or pr["closed_at"])
+        if (pr["record_version"] or 0) < LIFECYCLE_RECORD_VERSION:
+            incomplete.append((opened, terminal or now))
+        if not items:
+            continue
+        if any(event["url"] or parse_iso(event["at"]) is None for event in items):
+            incomplete.append((opened, terminal or now))
+        items = [event for event in items if parse_iso(event["at"]) is not None and parse_iso(event["at"]) <= now]
+        if not items:
+            continue
+        if terminal is not None and terminal <= now:
+            items.append({"at": _iso(terminal), "kind": "dequeued", "seq": float("inf")})
+        items.sort(key=lambda event: (event["at"], event["seq"]))
+        # State transitions deduplicate repeated removals and the merge's own removal.
+        active = items[0]["kind"] == "dequeued"
+        if active:
+            incomplete.append((opened, parse_iso(items[0]["at"])))
+            deltas[opened] = deltas.get(opened, 0) + 1
+        for event in items:
+            queued = event["kind"] == "queued"
+            if queued == active:
+                continue
+            at = parse_iso(event["at"])
+            deltas[at] = deltas.get(at, 0) + (1 if queued else -1)
+            active = queued
+        if active and pr["state"] != "open":
+            incomplete.append((terminal or opened, now))
+            deltas[now] = deltas.get(now, 0) - 1
+            active = False
+        ending_depth += int(active)
+    incomplete = [(lo, hi) for lo, hi in incomplete if lo <= end and hi >= start]
+    moments = {start, end}
+    moments.update(at for at in deltas if start <= at <= end)
+    for lo, hi in coverage + incomplete:
+        moments.update(at for at in (lo, hi, hi + timedelta(seconds=1)) if start <= at <= end)
+    depth = ending_depth
+    history = []
+    for at in sorted(moments | deltas.keys(), reverse=True):
+        if start <= at <= end:
+            known = any(lo <= at <= hi for lo, hi in coverage)
+            known = known and not any(lo <= at <= hi for lo, hi in incomplete)
+            history.append({"at": _iso(at), "depth": depth if known else None})
+        # Undo every change after the requested endpoint as well as those inside it.
+        depth -= deltas.get(at, 0)
+    return list(reversed(history)), ending_depth, bool(incomplete)
 
 
 class StandaloneAPI:
@@ -3216,8 +3278,64 @@ class CIObservePRs:
             })
         return entries
 
+    def queue_history_document(self, days: int, now: datetime, repo: str, window_to: datetime) -> dict:
+        """Queue depth reconstructed backwards from one saved ending membership."""
+        now = now.replace(microsecond=0)
+        window_to = window_to.replace(microsecond=0)
+        window_from = window_to - timedelta(days=days)
+        document = {
+            "mode": "queue-history", "generated_at": _iso(now),
+            "window_from": _iso(window_from), "window_to": _iso(window_to),
+            "ending_at": _iso(now), "ending_depth": None,
+            "history": [], "merges": [], "coverage": [], "coverage_until": None, "notes": [],
+        }
+        if not os.path.exists(self.db_file):
+            document["notes"] = ["The pull request store has no database yet."]
+            return document
+        with closing(self._db()) as conn, conn:
+            conn.execute("BEGIN")
+            prs = [dict(row) for row in conn.execute(
+                "SELECT repo, number, state, opened_at, merged_at, closed_at, record_version "
+                "FROM pr_events" + (" WHERE repo = ?" if repo else ""), (repo,) if repo else (),
+            )]
+            events = [dict(row) for row in conn.execute(
+                "SELECT repo, number, seq, at, kind, url FROM pr_timeline "
+                "WHERE kind IN ('queued', 'dequeued')" + (" AND repo = ?" if repo else ""),
+                (repo,) if repo else (),
+            )]
+            coverage = [dict(row) for row in conn.execute(
+                "SELECT window_from, window_to FROM pr_backfill_runs "
+                "WHERE listing_complete = 1 AND ok = 1 ORDER BY window_from"
+            )]
+        ranges = []
+        for row in coverage:
+            start, end = parse_iso(row["window_from"]), parse_iso(row["window_to"])
+            if start is None or end is None or start > end:
+                continue
+            start, end = max(start, now - timedelta(days=PRS_HISTORY_DAYS)), min(end, now)
+            if start > end:
+                continue
+            if ranges and start <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(end, ranges[-1][1]))
+            else:
+                ranges.append((start, end))
+        history, ending_depth, incomplete = queue_depth_history(prs, events, ranges, window_from, window_to, now)
+        document.update(
+            history=history, ending_depth=ending_depth,
+            coverage_until=_iso(ranges[-1][1]) if ranges else None,
+            coverage=[{"from": _iso(start), "to": _iso(end)} for start, end in ranges],
+            merges=[{"repo": pr["repo"], "number": pr["number"], "at": pr["merged_at"]}
+                    for pr in prs if pr["state"] == "merged"
+                    and (merged := parse_iso(pr["merged_at"])) is not None and window_from <= merged < window_to],
+            notes=["Depth uses saved queue transitions and ending membership from the same database snapshot; "
+                   "it can lag GitHub. Times outside successful collection coverage are unknown."],
+        )
+        if incomplete:
+            document["notes"].append("Depth is unknown while a PR has missing or run-inferred queue history.")
+        return document
+
     def get_json(self, params, now=None):
-        """The /api/ci-observe/prs document.
+        """The /api/ci-observe/prs index, detail or mode=queue-history document.
 
         ?number=<n>[&repo=<name>]  one pull request: its row, its stages and
                                    its queue attempts
@@ -3256,6 +3374,19 @@ class CIObservePRs:
                                     f" starts before the {PRS_HISTORY_DAYS} days the store keeps; move end"
                                     " forward or shorten days")
             window_to = parsed
+
+        if (_param(params, "mode") or "").strip() == "queue-history":
+            repo = _param(params, "repo")
+            if repo.lower() == "all":
+                repo = ""
+            if repo and repo not in PRS_REPOS:
+                raise FilterRefused(f"unknown repository {repo!r}")
+            if any(_param(params, key) for key in ("number", "author", "wgs")):
+                raise FilterRefused("queue history accepts repository and window filters")
+            return self._cached_index(
+                ("queue-history", days, repo, window_to, int(now.timestamp() // INDEX_CACHE_SECONDS)),
+                lambda: self.queue_history_document(days, now, repo, window_to),
+            )
 
         number = _param(params, "number")
         if number:
