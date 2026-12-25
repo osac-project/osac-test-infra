@@ -49,6 +49,27 @@
   failed_when: false
   changed_when: false
 
+# The journals the Ironic ramdisk uploads end up in a container log that the kubelet
+# rotates, and oc logs reads its newest file only: the boot of the host inspection is
+# always missing. Keep the network, LLDP and image pull lines of every boot.
+- name: Gather the network timeline of every ramdisk boot
+  ansible.builtin.shell:
+    cmd: |
+      node=$(oc get nodes -o jsonpath='{.items[0].metadata.name}')
+      out={{ _gather_dir }}/mgmt-cluster/bmaas/ramdisk-network.txt
+      {
+        timeout 180 oc debug "node/$node" -q -- chroot /host sh -c '
+          for log in $(ls -tr /var/log/pods/openshift-machine-api_metal3-*/metal3-ramdisk-logs/*); do
+            case $log in *.gz) zcat "$log";; *) cat "$log";; esac
+          done' || echo "CAPTURE FAILED: the ramdisk logs of ${node:-an unknown node} (exit $?)"
+      } 2>&1 \
+        | grep -E 'CAPTURE FAILED|^error: |No such file|dhcp4 \(|state change: .*(activated|failed)|Wait Online|Ironic Agent|ironic-agent\.service: |rying to pull|image pull|podman.*[Ee]rror|LLDP info for|LLDP timed out|Received lookup' \
+        | cut -c1-400 > "$out"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  failed_when: false
+  changed_when: false
+
 - name: Gather BMF operator logs
   ansible.builtin.shell:
     cmd: >-

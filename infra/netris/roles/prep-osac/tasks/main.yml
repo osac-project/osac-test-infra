@@ -383,6 +383,14 @@
   register: _prov_cr
   changed_when: "'created' in _prov_cr.stdout or 'configured' in _prov_cr.stdout"
 
+# The bare metal hosts boot after the install, which gives this network the time it
+# needs to become active.
+- name: Set up the BM provisioning network early
+  ansible.builtin.include_role:
+    name: setup-bmaas
+    tasks_from: provisioning-network
+  when: bare_metal_services | bool
+
 - name: Report OSAC preparation complete
   ansible.builtin.debug:
     msg: "OSAC prepared. Run 'make run-osac-setup' to install via Helm."

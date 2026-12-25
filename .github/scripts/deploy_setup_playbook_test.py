@@ -67,5 +67,15 @@ class DeploySetupPlaybookTest(unittest.TestCase):
         )
 
 
+class ProvisioningNetworkTest(unittest.TestCase):
+    def test_the_hosts_network_is_set_up_before_the_osac_install(self) -> None:
+        # Created right before the hosts boot, it was not active yet: they had no address and could not pull.
+        roles = Path(__file__).resolve().parents[2] / "infra/netris/roles"
+        early = (roles / "prep-osac/tasks/main.yml").read_text(encoding="utf-8")
+        self.assertRegex(early, r"name: setup-bmaas\n +tasks_from: provisioning-network\n +when: bare_metal_services")
+        late = (roles / "setup-bmaas/tasks/main.yml").read_text(encoding="utf-8")
+        self.assertLess(late.index("include_tasks: provisioning-network.yml"), late.index("kind: BareMetalHost\n"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

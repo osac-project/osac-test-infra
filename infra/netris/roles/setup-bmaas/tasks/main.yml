@@ -93,213 +93,25 @@
     KUBECONFIG: /root/.kube/config
   changed_when: false
 
-# Phase 1b: BM provisioning V-Net
-# Create the Netris "bm-provisioning" V-Net (gateway + DHCP + SNAT) and attach
-# every server's fabric port (eth9) to it, BEFORE the BMHs boot for inspection.
-# This gives the metal3 IPA internet egress (to pull the ironic-agent image from
-# quay.io) via its fabric NIC, so bmc-net can stay isolated (no default route,
-# no multi-NIC default-route conflict). The OSAC operator later moves the port
-# bm-provisioning -> tenant V-Net on provision and back on delete
-# (NETRIS_BM_PROVISIONING_VNET). The vendored netris.controller.vnet role only
-# exposes dhcpEnabled (no range), so the V-Net is created via a direct API call
-# to set the explicit DHCP range; VPC/IPAM/SNAT reuse the roles (mirrors
-# configure-netris).
-- name: Set up BM provisioning V-Net
-  no_log: true
+# Phase 1b: BM provisioning V-Net, the hosts' way to the internet
+- name: Set up the BM provisioning network
+  ansible.builtin.include_tasks: provisioning-network.yml
+
+- name: Create V-Net lock Lease for provisioning network
   when: bmaas_provisioning_enabled | bool
-  block:
-    - name: Discover Netris controller URL (k3s)
-      ansible.builtin.shell:
-        cmd: kubectl get svc traefik -n kube-system -o jsonpath='{.spec.ports[?(@.name=="web")].nodePort}'
-      environment:
-        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
-      register: _provisioning_traefik_nodeport
-      changed_when: false
-      until: _provisioning_traefik_nodeport.rc == 0 and _provisioning_traefik_nodeport.stdout | length > 0
-      retries: 10
-      delay: 15
-
-    - name: Set Netris controller URL
-      ansible.builtin.set_fact:
-        netris_controller_url: "http://localhost:{{ _provisioning_traefik_nodeport.stdout }}"
-
-    - name: Authenticate to Netris controller
-      ansible.builtin.include_role:
-        name: netris.controller.auth
-
-    - name: Create provisioning VPC
-      ansible.builtin.include_role:
-        name: netris.controller.vpc
-      vars:
-        vpc_name: "{{ bmaas_provisioning_vpc_name }}"
-        vpc_state: present
-        vpc_tenant_id: 1
-
-    - name: Create IPAM allocation for provisioning
-      ansible.builtin.include_role:
-        name: netris.controller.ipam
-      vars:
-        ipam_state: create_allocation
-        ipam_name: "{{ bmaas_provisioning_vnet_name }}-allocation"
-        ipam_cidr: "{{ bmaas_provisioning_cidr }}"
-        ipam_tenant_id: 1
-        ipam_vpc_id: "{{ vpc_id }}"
-
-    - name: Create IPAM subnet for provisioning
-      ansible.builtin.include_role:
-        name: netris.controller.ipam
-      vars:
-        ipam_state: create_subnet
-        ipam_name: "{{ bmaas_provisioning_vnet_name }}-subnet"
-        ipam_cidr: "{{ bmaas_provisioning_cidr }}"
-        ipam_purpose: common
-        ipam_site_id: 1
-        ipam_tenant_id: 1
-        ipam_vpc_id: "{{ vpc_id }}"
-
-    - name: Build provisioning fabric port list
-      ansible.builtin.set_fact:
-        _provisioning_ports: "{{ _provisioning_ports | default([]) + [{'name': bmaas_provisioning_fabric_iface ~ '@' ~ item, 'accessMode': true}] }}"
-      loop: "{{ bmaas_vm_patterns }}"
-
-    - name: Get existing V-Nets
-      ansible.builtin.uri:
-        url: "{{ netris_controller_url }}/api/v2/vnet"
-        method: GET
-        headers:
-          Cookie: "connect.sid={{ netris_session_cookie }}"
-        status_code: 200
-        validate_certs: "{{ netris_validate_certs | default(false) }}"
-      register: _provisioning_vnet_list
-      no_log: true
-
-    - name: Create provisioning V-Net (gateway + DHCP range + fabric ports)
-      ansible.builtin.uri:
-        url: "{{ netris_controller_url }}/api/v2/vnet"
-        method: POST
-        headers:
-          Cookie: "connect.sid={{ netris_session_cookie }}"
-          Content-Type: "application/json"
-        body_format: json
-        body:
-          name: "{{ bmaas_provisioning_vnet_name }}"
-          # Single Jinja expression so the dict (and its int id) survives as JSON;
-          # a quoted "{{ vpc_id | int }}" would stringify id and Netris rejects it
-          # ("Invalid vpc/id: must be integer").
-          vpc: "{{ {'id': vpc_id | int} }}"
-          sites: [{id: 1}]
-          state: active
-          vlan: auto
-          tenant: {id: 1}
-          gateways:
-            - prefix: "{{ bmaas_provisioning_gateway }}"
-              dhcpEnabled: true
-              dhcpStartIp: "{{ bmaas_provisioning_dhcp_start }}"
-              dhcpEndIp: "{{ bmaas_provisioning_dhcp_end }}"
-          ports: "{{ _provisioning_ports }}"
-        status_code: [200, 201]
-        validate_certs: "{{ netris_validate_certs | default(false) }}"
-      register: _provisioning_vnet_create
-      changed_when: true
-      when: >-
-        (_provisioning_vnet_list.json.data | default([])
-         | selectattr('name', 'equalto', bmaas_provisioning_vnet_name) | list | length) == 0
-
-    - name: Resolve existing provisioning V-Net id (for port update)
-      ansible.builtin.set_fact:
-        _provisioning_vnet_id: >-
-          {{ (_provisioning_vnet_list.json.data | default([])
-              | selectattr('name', 'equalto', bmaas_provisioning_vnet_name)
-              | map(attribute='id') | list | first) | default('') }}
-      when: _provisioning_vnet_create is skipped
-
-    - name: Ensure provisioning V-Net has fabric ports attached
-      no_log: false
-      ansible.builtin.uri:
-        url: "{{ netris_controller_url }}/api/v2/vnet/{{ _provisioning_vnet_id }}"
-        method: PUT
-        headers:
-          Cookie: "connect.sid={{ netris_session_cookie }}"
-          Content-Type: "application/json"
-        body_format: json
-        body:
-          ports: "{{ _provisioning_ports }}"
-        status_code: [200]
-        validate_certs: "{{ netris_validate_certs | default(false) }}"
-      when:
-        - _provisioning_vnet_create is skipped
-        - _provisioning_vnet_id | length > 0
-        - (_provisioning_vnet_list.json.data | default([])
-           | selectattr('name', 'equalto', bmaas_provisioning_vnet_name)
-           | map(attribute='ports') | first | default([]) | length) == 0
-      changed_when: true
-
-    # The SNAT target IP must belong to a Netris IPAM subnet with purpose "nat",
-    # in the Default VPC (mirrors the mgmt "Public NAT Allocation"/"NAT pool" that
-    # backs ocp_snat_ip). Without it Netris rejects the SNAT rule with
-    # "Destination address is out of any defined subnets."
-    - name: Create IPAM allocation for provisioning SNAT pool
-      ansible.builtin.include_role:
-        name: netris.controller.ipam
-      vars:
-        ipam_state: create_allocation
-        ipam_name: "{{ bmaas_provisioning_vnet_name }}-snat-allocation"
-        ipam_cidr: "{{ bmaas_provisioning_snat_cidr }}"
-        ipam_tenant_id: 1
-        ipam_vpc_id: "{{ bmaas_provisioning_snat_vpc_id }}"
-
-    - name: Create IPAM subnet for provisioning SNAT pool (purpose nat)
-      ansible.builtin.include_role:
-        name: netris.controller.ipam
-      vars:
-        ipam_state: create_subnet
-        ipam_name: "{{ bmaas_provisioning_vnet_name }}-snat-pool"
-        ipam_cidr: "{{ bmaas_provisioning_snat_cidr }}"
-        ipam_purpose: nat
-        ipam_site_id: 1
-        ipam_tenant_id: 1
-        ipam_vpc_id: "{{ bmaas_provisioning_snat_vpc_id }}"
-
-    - name: Create provisioning SNAT rule
-      ansible.builtin.include_role:
-        name: netris.controller.nat
-      vars:
-        nat_name: "{{ bmaas_provisioning_vnet_name }}-snat"
-        nat_state: present
-        nat_action: snat
-        nat_protocol: all
-        nat_site_id: 1
-        nat_vpc_id: "{{ vpc_id }}"
-        nat_source_address: "{{ bmaas_provisioning_cidr }}"
-        nat_snat_to_ip: "{{ bmaas_provisioning_snat_ip }}"
-
-    - name: Create ACL permit rule for provisioning subnet
-      ansible.builtin.include_role:
-        name: netris.controller.acl
-        tasks_from: create
-      vars:
-        acl_name: "{{ bmaas_provisioning_vnet_name }}-permit-all"
-        acl_action: permit
-        acl_proto: all
-        acl_vpc_id: "{{ vpc_id }}"
-        acl_src_prefix: "{{ bmaas_provisioning_cidr }}"
-        acl_dst_prefix: "0.0.0.0/0"
-        acl_reverse: "yes"
-        acl_comment: "Allow all traffic from provisioning subnet"
-
-    - name: Create V-Net lock Lease for provisioning network
-      kubernetes.core.k8s:
-        state: present
-        definition:
-          apiVersion: coordination.k8s.io/v1
-          kind: Lease
-          metadata:
-            name: "netris-vnet-lock-{{ bmaas_provisioning_vnet_name }}"
-            namespace: "{{ osac_namespace }}"
-          spec:
-            leaseDurationSeconds: 120
-      environment:
-        KUBECONFIG: /root/.kube/config
+  no_log: true
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: coordination.k8s.io/v1
+      kind: Lease
+      metadata:
+        name: "netris-vnet-lock-{{ bmaas_provisioning_vnet_name }}"
+        namespace: "{{ osac_namespace }}"
+      spec:
+        leaseDurationSeconds: 120
+  environment:
+    KUBECONFIG: /root/.kube/config
 
 # Phase 2: Prepare virtual BMH VMs (repurpose HGX VMs)
 # Skip if BMHs already exist and are available (idempotent re-run)
