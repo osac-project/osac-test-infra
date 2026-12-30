@@ -150,10 +150,8 @@
 # namespace this override renders into the inventory secret. Pointing it at
 # osac_namespace leaves the operator searching an empty namespace, so every
 # BareMetalInstance fails with NoMatchingHosts.
-- name: Configure the Metal3 test backend for bare-metal services
-  when:
-    - bare_metal_services | bool
-    - _profile_values.global.services.bmaas.enabled | default(false) | bool
+- name: Configure the Metal3 test backend when the profile enables BMaaS
+  when: _profile_values.global.services.bmaas.enabled | default(false) | bool
   ansible.builtin.set_fact:
     _values_overrides: >-
       {{ _values_overrides | combine({

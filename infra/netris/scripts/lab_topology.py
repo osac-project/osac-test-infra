@@ -55,6 +55,7 @@ SUITE_SERVERS: dict[str, tuple[int, str]] = {
     "caas": (2, "one cluster worker"),
     "caas-sanity": (4, "two clusters at once, one of them scales to two workers"),
     "caas-sanity-regression": (6, "three clusters at once hold up to five bare metal hosts"),
+    "caas_vm_networking": (1, "its VMs run on the OCP node"),
     "maas": (3, "two cluster workers"),
     "full": (4, "it runs the CaaS and BMaaS suites, on up to three hosts"),
 }

@@ -1,0 +1,51 @@
+---
+- name: Require a configured BMaaS worker profile
+  ansible.builtin.assert:
+    that:
+      - caas_baremetal_instance_type in (caas_baremetal_instance_type_profiles | map(attribute="name") | list)
+    fail_msg: "No worker profile is configured for '{{ caas_baremetal_instance_type }}'."
+
+- name: Validate requested worker count against the configured BMaaS worker pool
+  ansible.builtin.assert:
+    that:
+      - caas_worker_count | int > 0
+      - caas_worker_count | int <= caas_worker_vm_patterns | length
+    fail_msg: >-
+      caas_worker_count={{ caas_worker_count }} must be between 1 and
+      {{ caas_worker_vm_patterns | length }}, the configured BMaaS worker count.
+
+# CI setup makes no osac calls: osac's E2E fixtures create the pool and wait for the
+# cluster template; the CaaS tests create their own BMI type. Only the metal3
+# capacity gate stays; prep-osac renders NETRIS_RESOURCE_CLASS_MAP into the Helm values.
+- name: Get available BMaaS worker hosts for the selected profile
+  ansible.builtin.command:
+    cmd: >-
+      oc get bmh -n {{ bmaas_bmh_namespace }}
+      -l osac.openshift.io/host-type={{ caas_baremetal_instance_type }}
+      -o json
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: _caas_worker_bmhs
+  changed_when: false
+
+- name: Set available BMaaS worker names
+  ansible.builtin.set_fact:
+    _caas_available_worker_names: >-
+      {{ (_caas_worker_bmhs.stdout | from_json).get('items', [])
+         | selectattr('metadata.name', 'in', caas_worker_vm_patterns)
+         | rejectattr('metadata.deletionTimestamp', 'defined')
+         | rejectattr('spec.consumerRef', 'defined')
+         | selectattr('spec.online', 'equalto', true)
+         | selectattr('status.provisioning.state', 'defined')
+         | selectattr('status.provisioning.state', 'equalto', 'available')
+         | map(attribute='metadata.name') | list }}
+
+- name: Require enough available BMaaS workers for the requested cluster
+  ansible.builtin.assert:
+    that:
+      - caas_worker_count | int <= _caas_available_worker_names | length
+    fail_msg: >-
+      Requested {{ caas_worker_count }} {{ caas_baremetal_instance_type }} workers,
+      but only {{ _caas_available_worker_names | length }} configured workers are
+      online, available, and labeled for that BMaaS profile:
+      {{ _caas_available_worker_names }}.

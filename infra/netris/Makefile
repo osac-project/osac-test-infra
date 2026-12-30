@@ -288,6 +288,9 @@ endif
 test-caas-networking test-caas_networking:
 	$(MAKE) -C ../.. run-tests INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_networking
 
+test-caas-vm-networking test-caas_vm_networking:
+	$(MAKE) -C ../.. run-tests INFRA=netris DEPLOY_SUITE=caas TEST_SUITE=caas_vm_networking
+
 test-maas-networking test-maas_networking:
 	$(MAKE) -C ../.. run-tests INFRA=netris DEPLOY_SUITE=maas TEST_SUITE=maas_networking
 
@@ -567,7 +570,7 @@ health-check:
         vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
         golden-info build-golden push-golden \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
-        test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
+        test-caas-networking test-caas_networking test-caas-vm-networking test-caas_vm_networking test-maas-networking test-maas_networking \
         prepare-suite deploy-suite \
         destroy-ocp destroy-infra destroy-setup destroy-full destroy-suite \
         destroy-caas force-destroy-caas \

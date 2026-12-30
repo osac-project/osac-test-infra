@@ -153,7 +153,7 @@ the root `make e2e` does not wire up.
 | `caas-sanity` | `tests/e2e/caas/sanity/` | `caas` |
 | `caas-sanity-regression` | `tests/e2e/caas/` and `tests/e2e/references/` | `caas` |
 
-`maas`, `caas_networking`, `maas_networking`, `storage`, `metering` and
+`maas`, `caas_networking`, `caas_vm_networking`, `maas_networking`, `storage`, `metering` and
 `references` also exist as `test-<suite>` targets. `tests/e2e/networking/vmaas/`
 holds one ordered module whose tests depend on each other: `test-vmaas` runs
 `test_vmaas_networking.py` (`test_00` to `test_14`) with `-x` (stops at the first failure; the
@@ -172,6 +172,7 @@ The PR E2E commands use the same split:
 | `/test vmaas-netris` | `vmaas` | `vmaas` | `vmaas-ci` | `E2E / VMaaS Netris Full Install` |
 | `/test bmaas-netris` | `bmaas` | `bmaas` | `bmaas-ci` | `E2E / BMaaS Netris Full Install` |
 | `/test caas-netris` | `caas` | `caas_networking` | `caas-ci` | `E2E / CaaS Netris Full Install` |
+| `/test caas-vm-netris` | `caas` | `caas_vm_networking` | `caas-ci` | `E2E / CaaS VM Netris Full Install` |
 
 ## Make variables
 
@@ -319,7 +320,7 @@ The playbook shown is the direct backend Makefile entry point.
 | `setup-vmaas` | `playbooks/setup-vmaas.yml` | `KUBECONFIG`, `EXTRA_VARS`; uses the EVPN validation and VMaaS return-path variables below. |
 | `gather-vmaas` | `playbooks/gather-vmaas.yml` | `KUBECONFIG`, `OSAC_VM_KUBECONFIG`, `OSAC_NAMESPACE`, `EXTRA_VARS`; read-only (`oc get`, `oc logs`): writes `mgmt-cluster/vmaas/` (hub CRs, workload VMs and VMIs reduced to an allow-list without cloud-init data, UDN/NADs, SSH helper Pods, OSAC operator logs). The workflow runs `gather-infra` separately; `gather-full` runs both. |
 | `destroy-vmaas` | Makefile only | `KUBECONFIG` (hub). VMaaS setup creates no tenant resources, but the target deletes the helper Pods, Secrets and NetworkPolicies labeled `osac-e2e/ssh-helper=true` in every namespace (`kubectl delete -A`; nothing found is fine). Cluster prerequisites are removed by `destroy-ocp`. |
-| `setup-caas` | `playbooks/setup-caas.yml` | `CAAS_*`, `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; prepares BMaaS worker VMs, checks worker capacity, and exports the lab ExternalIPPool facts to `.env.infra`; it makes no osac calls (osac's E2E fixtures create the pool; the CaaS tests create their own `ci-worker-bm` type; the manual `deploy-caas` flow registers the DiskImage, ClusterVersion link, `ci-worker`/`g5` BMI types and `netris-ocp-small` catalog item through `create-caas/tasks/osac-catalog.yml`). Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
+| `setup-caas` | `playbooks/setup-caas.yml` | `CAAS_*`, `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; prepares and checks BMaaS workers when `BARE_METAL_SERVICES=true` and always exports the lab ExternalIPPool facts to `.env.infra`; it makes no osac calls (osac's E2E fixtures create the pool; the CaaS tests create their own `ci-worker-bm` type; the manual `deploy-caas` flow registers the DiskImage, ClusterVersion link, `ci-worker`/`g5` BMI types and `netris-ocp-small` catalog item through `create-caas/tasks/osac-catalog.yml`). Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `deploy-caas` | `playbooks/deploy-caas.yml` | `CAAS_*`, `OSAC_TEST_TENANT_NAME`, `EXTRA_VARS`; creates the CaaS catalog cluster with one `ci-worker` BareMetalInstanceType. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `setup-bmc` | `playbooks/setup-bmc.yml` | `EXTRA_VARS`; uses `bare_metal_services`, `bmc_net_*`, and `sushy_tools_*`. |
 | `setup-bmaas` | `playbooks/setup-bmaas.yml` | `DEPLOY_SUITE=bmaas`, `EXTRA_VARS`; uses BMC, BMaaS, and BM provisioning-network variables. Appends the BMaaS and lab ExternalIPPool keys to `.env.infra`; osac's E2E fixtures create the catalog items and BMI type. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
@@ -335,7 +336,7 @@ The playbook shown is the direct backend Makefile entry point.
 | `destroy-bmaas` | `playbooks/destroy-bmaas.yml` | `EXTRA_VARS`; uses BMaaS and BMC variables. Task commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `prepare-suite` | Runs `setup-<DEPLOY_SUITE>`, then `setup-storage` when the VAST appliance runs and `.env.infra` has `OSAC_E2E_STORAGE_ENABLED=true` | `DEPLOY_SUITE`, `EXTRA_VARS`; the suite preparation that `make e2e` runs before pytest. Tenants are created by the pytest fixtures. The storage endpoint itself is not part of `make e2e`: deploy it between `deploy-osac` and `prepare-suite`. |
 | `deploy-suite` | `prepare-suite`, then the persistent deploy playbook | `DEPLOY_SUITE` (`caas`, `maas` or `bmaas`), `SUITE_STAGE`, `EXTRA_VARS`; prepares pytest tenants, Netris tenant networking and the persistent workloads on an installed lab. Unrelated to the `DEPLOY_SUITE` variable. |
-| `test-caas-networking`, `test-maas-networking` | Root `run-tests` with `TEST_SUITE=caas_networking` or `maas_networking` | Run dedicated OSAC suites when the OSAC path exists; fail otherwise. |
+| `test-caas-networking`, `test-caas-vm-networking`, `test-maas-networking` | Root `run-tests` with `TEST_SUITE=caas_networking`, `caas_vm_networking` or `maas_networking` | Run dedicated OSAC suites when the OSAC path exists; fail otherwise. |
 | `gather-infra` | `playbooks/gather-infra.yml` | `DEPLOY_SUITE`, `KUBECONFIG`, `EXTRA_VARS`; collects backend and cluster diagnostics. |
 | `gather-mgmt-cluster` / `gather-caas` / `gather-bmaas` | Corresponding gather playbook | `EXTRA_VARS`; uses the matching cluster/service variables. These commands use `kubeconfig_path` (default `/root/.kube/config`). |
 | `gather-full` | Calls `gather-caas`, `gather-bmaas`, `gather-infra` | `EXTRA_VARS`; collects the full deployment's diagnostics. |

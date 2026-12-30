@@ -3,7 +3,7 @@ REPORTS_DIR ?= reports
 # DEPLOY_SUITE selects what is deployed; TEST_SUITE selects the OSAC tests and
 # defaults to the same name. See infra/netris/targets.md.
 .PHONY: test lint format test-vmaas test-vmaas-sanity test-vmaas-sanity-regression test-stretched test-caas test-caas-sanity test-caas-sanity-regression test-caas-networking \
-        test-caas_networking test-maas test-maas-networking test-maas_networking \
+        test-caas_networking test-caas-vm-networking test-caas_vm_networking test-maas test-maas-networking test-maas_networking \
         test-storage test-vmaas-storage test-bmaas test-metering test-references test-full
 
 test:
@@ -172,9 +172,10 @@ OSAC_CAAS_NETRIS_TEST_PATH ?= tests/e2e/networking/caas
 OSAC_MAAS_NETRIS_TEST_PATH ?= tests/e2e/maas/regression/netris
 
 test-caas-networking test-caas_networking:
-	@if [ -e "$(OSAC_MONO_DIR)/$(OSAC_CAAS_NETRIS_TEST_PATH)" ]; then \
-		cd $(OSAC_MONO_DIR) && uv run pytest $(OSAC_CAAS_NETRIS_TEST_PATH) -x -n 0 -v --tb=short; \
-	else echo "ERROR: CaaS Netris tests do not exist at $(OSAC_MONO_DIR)/$(OSAC_CAAS_NETRIS_TEST_PATH)" >&2; exit 2; fi
+	cd $(OSAC_MONO_DIR) && uv run pytest $(OSAC_CAAS_NETRIS_TEST_PATH)/bmaas -x -n 0 -v --tb=short
+
+test-caas-vm-networking test-caas_vm_networking:
+	cd $(OSAC_MONO_DIR) && uv run pytest $(OSAC_CAAS_NETRIS_TEST_PATH)/vmaas -x -n 0 -v --tb=short
 
 test-maas-networking test-maas_networking:
 	@if [ -e "$(OSAC_MONO_DIR)/$(OSAC_MAAS_NETRIS_TEST_PATH)" ]; then \

@@ -453,6 +453,7 @@ jobs:
       LAB_OCP_VCPU: ${{ inputs.lab-ocp-vcpu }}
       LAB_HOST_VCPU: ${{ inputs.lab-host-vcpu }}
       LAB_TEST_SUITE: ${{ inputs.test-suite }}
+      BARE_METAL_SERVICES: ${{ inputs.test-suite != 'caas_vm_networking' }}
     outputs:
       result: ${{ steps.test.outcome == 'success' && 'PASSED' || 'FAILED' }}
     steps:
@@ -522,7 +523,7 @@ jobs:
           if ! command -v jq >/dev/null 2>&1; then
             sudo dnf install -y jq
           fi
-          EXTRA_VARS='{"dns_server":"8.8.8.8","bare_metal_services":true}'
+          EXTRA_VARS='{"dns_server":"8.8.8.8"}'
           declare -A OVERRIDES=(
             [osac_repo]="$OSAC_REPO"
             [osac_branch]="$OSAC_BRANCH"
