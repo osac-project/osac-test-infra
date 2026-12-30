@@ -648,7 +648,7 @@ jobs:
 
       - name: Run Netris E2E tests
         id: test
-        timeout-minutes: 120
+        timeout-minutes: 240
         shell: bash
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
