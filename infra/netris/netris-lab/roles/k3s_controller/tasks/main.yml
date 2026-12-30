@@ -152,7 +152,7 @@
   changed_when: false
 
 - name: Record controller Helm job before image upgrade
-  shell: kubectl get job helm-install-netris-controller -n netris-controller -o jsonpath='{.metadata.uid}' 2>/dev/null || true
+  command: kubectl get job helm-install-netris-controller -n netris-controller --ignore-not-found -o jsonpath='{.metadata.uid}'
   environment:
     KUBECONFIG: /etc/rancher/k3s/k3s.yaml
   register: _upgrade_helm_job_before
@@ -165,9 +165,9 @@
   register: _upgrade_manifest
 
 - name: Wait for controller Helm upgrade to complete
-  when: _upgrade_manifest.changed
+  when: _upgrade_manifest.changed or _upgrade_helm_job_before.stdout | length > 0
   shell: |
-    previous_uid="{{ _upgrade_helm_job_before.stdout | trim }}"
+    previous_uid="{{ _upgrade_helm_job_before.stdout if _upgrade_manifest.changed else '' }}"
     deadline=$(( $(date +%s) + 600 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       current_uid=$(kubectl get job helm-install-netris-controller -n netris-controller -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
