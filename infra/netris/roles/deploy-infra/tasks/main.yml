@@ -49,6 +49,17 @@
     fi
   changed_when: false
 
+# Ignition can accept an empty metadata response before it reads the ConfigDrive.
+- name: Block tenant NATGateway traffic to the lab host's cloud metadata service
+  when: connectivity_mode == "isolated"
+  ansible.builtin.iptables:
+    chain: FORWARD
+    action: insert
+    in_interface: "{{ public_bridge_name }}"
+    source: "{{ osac_external_ip_pool_cidr }}"
+    destination: 169.254.169.254/32
+    jump: DROP
+
 - name: Masquerade VM bridge traffic for internet access (isolated mode)
   when: connectivity_mode == "isolated"
   ansible.builtin.iptables:
