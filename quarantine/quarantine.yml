@@ -57,6 +57,11 @@ tests:
     owner: wg-core
     since: 2026-12-19
     reason: The spec intermittently times out starting its PostgreSQL test fixture.
+  - suite: e2e
+    test: "tests/e2e/vmaas/sanity/test_metering_billing.py::test_metering_stop_ends_billing"
+    ticket: OSAC-9621
+    owner: wg-metering
+    since: 2026-12-30
 #  - suite: it-fulfillment-service
 #    test: "Clusters create rejects a duplicate name"
 #    ticket: OSAC-1234
