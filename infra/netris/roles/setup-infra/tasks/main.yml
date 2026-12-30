@@ -177,12 +177,21 @@
   changed_when: true
   when: _awscli_import.rc != 0
 
-- name: Install oc CLI
+- name: Check for oc and kubectl
+  ansible.builtin.stat:
+    path: "/usr/local/bin/{{ item }}"
+    get_checksum: false
+  loop: [oc, kubectl]
+  register: _openshift_clients
+
+- name: Install missing OpenShift clients
+  vars:
+    _missing_clients: "{{ _openshift_clients.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
   ansible.builtin.shell:
     cmd: |
       curl -fsSL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz \
-        | tar xzf - -C /usr/local/bin oc kubectl
-    creates: /usr/local/bin/oc
+        | tar xzf - -C /usr/local/bin {{ _missing_clients | join(' ') }}
+  when: _missing_clients | length > 0
 
 - name: Install helm
   ansible.builtin.command:
