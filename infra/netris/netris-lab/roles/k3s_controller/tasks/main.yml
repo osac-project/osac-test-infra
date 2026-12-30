@@ -126,8 +126,7 @@
     while [ "$(date +%s)" -lt "$deadline" ]; do
       current_uid=$(kubectl get job helm-install-netris-controller -n netris-controller -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
       if [ -n "$current_uid" ] && [ "$current_uid" != "$previous_uid" ]; then
-        kubectl wait --for=condition=complete --timeout=600s job/helm-install-netris-controller -n netris-controller
-        exit 0
+        exec kubectl wait --for=condition=complete --timeout=600s job/helm-install-netris-controller -n netris-controller
       fi
       sleep 5
     done
@@ -173,8 +172,7 @@
     while [ "$(date +%s)" -lt "$deadline" ]; do
       current_uid=$(kubectl get job helm-install-netris-controller -n netris-controller -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
       if [ -n "$current_uid" ] && [ "$current_uid" != "$previous_uid" ]; then
-        kubectl wait --for=condition=complete --timeout=600s job/helm-install-netris-controller -n netris-controller
-        exit 0
+        exec kubectl wait --for=condition=complete --timeout=600s job/helm-install-netris-controller -n netris-controller
       fi
       sleep 5
     done
