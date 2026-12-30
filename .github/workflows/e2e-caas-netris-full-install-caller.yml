@@ -74,7 +74,7 @@ on:
       lab-ocp-memory-gb:
         description: "Memory of the OCP node, in GiB (32-128)"
         required: false
-        default: ""
+        default: "80"
       lab-host-memory-gb:
         description: "Memory of each CaaS worker host, in GiB (4-32; empty is 16)"
         required: false
@@ -249,7 +249,7 @@ jobs:
       lab-oob: ${{ inputs.lab-oob || '' }}
       lab-switch-memory-gb: ${{ inputs.lab-switch-memory-gb || '' }}
       lab-softgate-memory-gb: ${{ inputs.lab-softgate-memory-gb || '' }}
-      lab-ocp-memory-gb: ${{ inputs.lab-ocp-memory-gb || '' }}
+      lab-ocp-memory-gb: ${{ inputs.lab-ocp-memory-gb || '80' }}
       lab-host-memory-gb: ${{ inputs.lab-host-memory-gb || '' }}
       lab-switch-vcpu: ${{ inputs.lab-switch-vcpu || '' }}
       lab-softgate-vcpu: ${{ inputs.lab-softgate-vcpu || '' }}

@@ -59,7 +59,7 @@ on:
         description: "Memory of the OCP node, in GiB (32-128)"
         required: false
         type: string
-        default: ""
+        default: "80"
       lab-host-memory-gb:
         description: "Memory of each CaaS worker host, in GiB (4-32; empty is 16)"
         required: false
