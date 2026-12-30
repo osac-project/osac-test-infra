@@ -678,7 +678,8 @@ jobs:
         continue-on-error: true
         env:
           DEPLOY_SUITE: ${{ inputs.deploy-suite }}
-        run: make gather-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}"
+        # stage-netris-artifacts.sh discards raw must-gather and inspect directories before upload.
+        run: make gather-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS='gather_raw_diagnostics=false'
 
       - name: Select kubeconfig for artifact collection
         id: artifact-kubeconfig
