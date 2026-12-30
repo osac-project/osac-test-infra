@@ -202,6 +202,7 @@
   failed_when: false
   when: _hc_ns.stdout | default('') | length > 0
 
+# stage-netris-artifacts.sh discards raw must-gather and inspect directories before upload.
 - name: Run oc adm must-gather on hosted cluster
   ansible.builtin.shell: |
     oc adm must-gather \
@@ -211,7 +212,9 @@
     KUBECONFIG: /tmp/caas-hosted-kubeconfig
   changed_when: false
   failed_when: false
-  when: _hc_ns.stdout | default('') | length > 0
+  when:
+    - _hc_ns.stdout | default('') | length > 0
+    - lookup('ansible.builtin.env', 'GITHUB_ACTIONS') != 'true'
 
 - name: Run oc adm inspect on hosted control plane namespace
   ansible.builtin.shell: |
@@ -223,7 +226,9 @@
     KUBECONFIG: /root/.kube/config
   changed_when: false
   failed_when: false
-  when: _hc_name.stdout | default('') | length > 0
+  when:
+    - _hc_name.stdout | default('') | length > 0
+    - lookup('ansible.builtin.env', 'GITHUB_ACTIONS') != 'true'
 
 - name: Clean up hosted cluster kubeconfig
   ansible.builtin.file:
