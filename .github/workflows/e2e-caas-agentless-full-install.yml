@@ -274,6 +274,14 @@ jobs:
           echo "::error::Use 'Re-run all jobs' to provision a fresh lab and re-run the suite."
           exit 1
 
+      - name: Checkout trusted workflow code
+        id: checkout-workflow
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
       - name: Smoke check on the provisioned runner
         shell: bash
         env:
@@ -297,7 +305,10 @@ jobs:
           echo "Staged CaaS Agentless smoke secrets are present; job wiring is OK."
 
       - name: Gather EC2 runner artifacts
-        if: always() && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+        if: >-
+          always()
+          && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+          && steps.checkout-workflow.outcome == 'success'
         uses: ./.github/actions/gather-ec2-runner-artifacts
 
   teardown:
