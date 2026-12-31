@@ -58,6 +58,15 @@ on:
         required: false
         type: boolean
         default: false
+      storage-csp-enabled:
+        description: >-
+          Also prepare the csp-managed VAST side (setup-storage-pool) and run the
+          storage-tier csp suite on top of the storage-over-SNAT tests. Needs
+          run-tests, and an osac checkout that has the tier-lifecycle module
+          (osac#3111): pass osac-repo/osac-branch while it lives on a fork.
+        required: false
+        type: boolean
+        default: false
       pr-number:
         description: "PR number to report against (optional)"
         required: false
@@ -90,6 +99,8 @@ jobs:
       # A hand dispatch checks the infrastructure by default; the scheduled runs
       # keep running the suites, which is their point.
       run-tests: ${{ github.event_name == 'schedule' || inputs.run-tests }}
+      # Scheduled runs never turn on the csp suite; only a hand dispatch can.
+      storage-csp-enabled: ${{ inputs.storage-csp-enabled == true }}
       # Periodic failures page the on-call; a run asked for by hand does not.
       notify-on-failure: ${{ github.event_name == 'schedule' }}
       vast-golden-ref: ${{ inputs.vast-golden-ref || vars.VAST_GOLDEN_REF || 'quay.io/osac-project/osac-vast-golden:latest' }}

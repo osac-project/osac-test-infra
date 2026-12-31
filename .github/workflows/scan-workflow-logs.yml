@@ -26,6 +26,7 @@ on:
       - E2E BMaaS Netris Full Install
       - E2E VMaaS Netris Full Install
       - E2E VMaaS Netris VAST Full Install
+      - E2E Netris Storage CSP Full Install
       - E2E BMaaS Netris PR suite
       - E2E VMaaS Netris PR suite
       - E2E VMaaS Netris VAST PR suite

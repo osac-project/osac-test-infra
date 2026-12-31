@@ -1,0 +1,84 @@
+---
+# On-demand full-install run of the csp-managed storage-tier suite: the Netris
+# lab with the VAST storage endpoint, the csp-side VAST objects
+# (setup-storage-pool) and the storage-tier lifecycle regression module
+# (tests/e2e/storage/regression/test_storage_tier_lifecycle.py in the osac
+# mono-repo), which exercises both the csp- and osac-managed provider flows.
+#
+# A thin workflow_dispatch caller of e2e-vmaas-netris-full-install.yml that
+# turns on its default-off storage-csp-enabled input: the shared pipeline owns
+# the deployment and the two gated csp steps, and its scheduled and PR runs
+# are unchanged. GitHub triggers live per file, which is why the caller is a
+# separate file at all.
+#
+# Dispatch-only: the suite module lives on an osac branch (e2e-storage-csp)
+# until it merges upstream, so a hand dispatch passes osac-repo/osac-branch
+# pointing at the fork and branch that have it. Once the module is on osac
+# main, a schedule can be added here (offset from the netris-vast cron slots,
+# 12 6,18 * * *) and the osac-repo/osac-branch inputs left empty. A
+# workflow_dispatch target is resolved on the default branch, so this file
+# must land on main before it can be started by hand.
+name: E2E Netris Storage CSP Full Install
+run-name: "E2E Netris Storage CSP Full Install"
+
+permissions:
+  contents: read
+
+concurrency:
+  # A manual run gets a group of its own: dispatches are rare, so no run
+  # should ever wait or be cancelled because another suite is mid-flight.
+  group: netris-storage-csp-${{ github.run_id }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy-suite:
+        description: "Deployment scenario to provision"
+        required: false
+        type: choice
+        options:
+          - "vmaas"
+          - "full"
+        default: "vmaas"
+      run-tests:
+        description: >-
+          Run the storage-tier suite after the deployment. false deploys and
+          verifies only -- deploy-storage plus verify-storage, which asserts the
+          appliance, the export, the isolation rules and the VIPs -- so the run
+          proves the infrastructure without the storage-tier tests that still
+          live on an osac branch (osac#2933).
+        required: false
+        type: boolean
+        default: true
+      osac-repo:
+        description: "Override osac mono-repo git URI -- empty means upstream"
+        required: false
+        type: string
+        default: ""
+      osac-branch:
+        description: "Branch, tag, or commit of the osac mono-repo to clone -- empty means main"
+        required: false
+        type: string
+        default: ""
+      notify-on-failure:
+        description: "Post a Slack alert when the job fails"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  e2e-storage-csp:
+    uses: ./.github/workflows/e2e-vmaas-netris-full-install.yml
+    with:
+      deploy-suite: ${{ inputs.deploy-suite }}
+      # The storage variant configures ~275 GiB (fabric 80 + OCP SNO 64 +
+      # appliance 128), so it needs m5n.metal; the shared workflow refuses
+      # c5n.metal when storage is enabled.
+      instance-type: m5n.metal
+      storage-enabled: true
+      storage-csp-enabled: true
+      run-tests: ${{ inputs.run-tests }}
+      osac-repo: ${{ inputs.osac-repo }}
+      osac-branch: ${{ inputs.osac-branch }}
+      notify-on-failure: ${{ inputs.notify-on-failure }}

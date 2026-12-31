@@ -1,0 +1,42 @@
+---
+# Prepare the CSP-managed VAST side for a POOL of candidate tenants: the
+# setup_storage_csp role runs once per tenant (idempotent), each claiming
+# the first free /32 address in lab_vast_csp_vip_range, and .env.infra
+# ends up with the full candidate list in OSAC_STORAGE_TENANT_POOL so the
+# storage-tier suite can rotate tenants freely.
+#
+# lab_vast_csp_tenants lists the pool (comma-separated string: EXTRA_VARS
+# quoting cannot mangle it). All other variables are setup-storage-csp's:
+# the array endpoint and admin credentials, the shared
+# lab_vast_csi_password (one password for every pool manager), and the
+# VIP range the addresses are claimed from.
+- name: Prepare the CSP-managed VAST storage for the E2E tenant pool
+  hosts: all
+  gather_facts: false
+  vars:
+    lab_vast_csp_tenants: ""
+  tasks:
+    - name: Require the tenant pool
+      ansible.builtin.fail:
+        msg: >-
+          lab_vast_csp_tenants must list the pool's candidate tenants
+          (comma-separated), e.g. 'tenant3,tenant4'
+      when: lab_vast_csp_tenants | trim | length == 0
+
+    - name: Prepare each pool tenant
+      ansible.builtin.include_role:
+        name: setup_storage_csp
+      loop: "{{ lab_vast_csp_tenants.split(',') | map('trim') | reject('equalto', '') | list }}"
+      loop_control:
+        loop_var: pool_tenant
+      vars:
+        lab_vast_csp_tenant: "{{ pool_tenant }}"
+
+    - name: Publish the tenant pool to .env.infra
+      # Each per-tenant role run publishes its own single-tenant line;
+      # replace it with the full candidate list the suite claims from.
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/../.env.infra"
+        regexp: "^OSAC_STORAGE_TENANT_POOL="
+        line: "OSAC_STORAGE_TENANT_POOL={{ lab_vast_csp_tenants.split(',') | map('trim') | reject('equalto', '') | join(',') }}"
+        mode: "0600"

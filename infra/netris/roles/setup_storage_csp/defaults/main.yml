@@ -1,0 +1,79 @@
+---
+# CSP-managed VAST prerequisites for the storage-tier E2E suite
+# (tests/e2e/storage/regression/test_storage_tier_lifecycle.py in the mono-repo).
+#
+# The csp-managed test models a service provider that prepared storage
+# out-of-band: OSAC never runs AAP against the array for the pinned tenant.
+# This role creates what the CSP would: the tenant, its VIP pool, a view
+# policy, one BLOCK view (the subsystem the suite's StorageClass points at),
+# and a tenant-scoped TENANT_ADMIN manager whose login the suite's CSI Secret
+# authenticates with. The OSAC-side objects (StorageBackend, tiers,
+# StorageClasses, the CSI Secret itself) are created by the test from the
+# variables this role publishes to .env.infra.
+#
+# This is the AAP vast_storage role's tenant-onboarding step 1, relocated to
+# lab-setup time. It deliberately skips the local provider: the CSI path never
+# touches it (the driver authenticates as the manager with an X-Tenant-Name
+# header), and the suite has no identity provisioning.
+#
+# Everything is looked up by name first, so the role is idempotent and safe to
+# re-run every suite: the test deletes the OSAC tenant it creates, but these
+# array-side objects are the CSP's and survive.
+
+# The pinned OSAC/VAST tenant. The suite's StorageClass embeds
+# vip_pool_name=osac-<tenant>-vippool and tenant_name=<tenant>, so the
+# array-side objects must be keyed to this exact name
+# (OSAC_STORAGE_TENANT_POOL on the suite side).
+lab_vast_csp_tenant: "tenant3"
+
+lab_vast_csp_pool_name: "osac-{{ lab_vast_csp_tenant }}-vippool"
+# One /32 address per tenant pool: a block tenant consumes a single VIP, so
+# the pool holds exactly one address. The address is claimed from
+# lab_vast_csp_vip_range: the first address no existing pool already uses,
+# so repeated runs for new tenants never collide. Set lab_vast_csp_vip_addr
+# to pin an explicit address instead. The range must sit inside one /24 so
+# addresses can be enumerated by their last octet. Comma-separated string:
+# EXTRA_VARS quoting cannot mangle it (a YAML list loses its quotes through
+# the make/shell/ansible -e chain and arrives as a plain string).
+lab_vast_csp_vip_range: "192.168.124.40,192.168.124.59"
+lab_vast_csp_vip_addr: ""
+# Pool gateway: set only when the environment actually has one. Empty (the
+# default) omits gw_ip from the pool entirely, matching the AAP-created pools.
+lab_vast_csp_vip_gateway: ""
+
+lab_vast_csi_role_name: "osac-csi-{{ lab_vast_csp_tenant }}-csp"
+# Manager and view names derive from the tenant so the storage-tier suite's
+# env vars can compose PREFIX + claimed-tenant (OSAC_STORAGE_VAST_CSI_USERNAME_PREFIX,
+# OSAC_STORAGE_VAST_SC_SUBSYSTEM_PREFIX) and rotate a tenant pool.
+lab_vast_csi_manager_prefix: "osac-"
+lab_vast_csi_manager_name: "{{ lab_vast_csi_manager_prefix }}{{ lab_vast_csp_tenant }}"
+
+# One password for every pool manager: empty generates one per tenant; a
+# fixed value lets the suite carry a single password env var for the whole
+# tenant pool.
+lab_vast_csi_password: ""
+
+# ── Where the VAST array lives ───────────────────────────────────────────
+# Default is the lab appliance: the libvirt domain on this host whose defaults
+# are loaded from lab_vast_storage (management IP on the lab's br-mgmt bridge).
+# Point this at a remote VAST to run against a real array instead — every API
+# call and the published OSAC_STORAGE_VAST_ENDPOINT follow it. Admin
+# credentials and TLS verification are separate knobs so a real array can use
+# vaulted values and a valid certificate. Both local and remote arrays are
+# treated the same: the first task authenticates against the API (retried, so
+# an appliance still booting or a remote array behind a VPN gets a graceful
+# wait), and its failure message explains both cases.
+lab_vast_csp_endpoint: "{{ lab_vast_mgmt_ip }}"
+lab_vast_csp_admin_user: "{{ lab_vast_admin_user }}"
+lab_vast_csp_admin_password: "{{ lab_vast_admin_password }}"
+lab_vast_csp_validate_certs: false
+lab_vast_csp_api_retries: 30
+lab_vast_csp_api_delay: 10
+
+lab_vast_csp_policy_name: "osac-{{ lab_vast_csp_tenant }}-csp-policy"
+# Requested view name; VAST may rewrite it (the UI auto-names subsystem views
+# subsystem-<id>), so the role reads the API-reported name back and publishes
+# that one as OSAC_STORAGE_VAST_SC_SUBSYSTEM.
+lab_vast_csp_view_prefix: "view-"
+lab_vast_csp_view_name: "{{ lab_vast_csp_view_prefix }}{{ lab_vast_csp_tenant }}"
+lab_vast_csp_view_path: "/{{ lab_vast_csi_manager_prefix }}{{ lab_vast_csp_tenant }}/block"

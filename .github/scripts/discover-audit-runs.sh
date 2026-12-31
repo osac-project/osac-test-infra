@@ -49,6 +49,7 @@ LOCAL_CALLERS=(
   e2e-caas-netris-full-install-caller.yml
   e2e-caas-full-install-caller.yml
   e2e-bmaas-full-install-caller.yml
+  e2e-netris-storage-csp.yml
 )
 # Cross-repo entry points that call into this repo's reusable e2e workflows.
 # Add a repo:workflow line when a new adopter lands (or an existing adopter

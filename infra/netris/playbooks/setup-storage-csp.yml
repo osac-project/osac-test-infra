@@ -1,0 +1,14 @@
+---
+# Prepare the CSP-side VAST objects the storage-tier E2E suite consumes:
+# the pinned tenant, its VIP pool, a BLOCK view and a TENANT_ADMIN manager,
+# with the suite's OSAC_STORAGE_* variables published to .env.infra.
+# Against the default lab appliance, run after deploy-storage; against a
+# remote VAST (lab_vast_csp_endpoint), no deploy is needed. Safe to re-run
+# (idempotent).
+- name: Prepare the CSP-managed VAST storage for the E2E suite
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Prepare the CSP-managed VAST objects
+      ansible.builtin.include_role:
+        name: setup_storage_csp

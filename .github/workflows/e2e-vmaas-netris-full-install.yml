@@ -27,6 +27,11 @@ on:
         required: false
         type: boolean
         default: false
+      storage-csp-enabled:
+        description: "With storage-enabled: also prepare the csp-managed VAST side (setup-storage-pool) and run the storage-tier csp suite"
+        required: false
+        type: boolean
+        default: false
       vast-golden-ref:
         description: "Published VAST golden image (qcow2 + .meta OCI artifact) to pull"
         required: false
@@ -513,7 +518,9 @@ jobs:
         ${{ ((inputs.golden-build-ref != '' && steps.golden.outcome == 'success')
             || (inputs.golden-build-ref == ''
                 && (inputs.run-tests == false
-                    || (inputs.storage-enabled && steps.storage_tests.outcome == 'success')
+                    || (inputs.storage-enabled
+                        && steps.storage_tests.outcome == 'success'
+                        && (inputs.storage-csp-enabled == false || steps.storage_csp_tests.outcome == 'success'))
                     || (inputs.storage-enabled == false && steps.test.outcome == 'success'))))
            && steps.guard.outcome != 'failure'
            && 'PASSED' || 'FAILED' }}
@@ -894,6 +901,22 @@ jobs:
             make setup-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
           fi
 
+      # setup-storage-pool is not part of prepare-suite: it runs only when the
+      # csp suite is requested, publishing the OSAC_STORAGE_* variables that
+      # test-storage-csp requires. The tier-lifecycle module has two tests and
+      # each claims a tenant name from OSAC_STORAGE_TENANT_POOL (a claimed name
+      # stays taken until purged), so the pool needs one candidate per test.
+      - name: Set up csp-managed VAST storage
+        if: inputs.storage-enabled && inputs.storage-csp-enabled && inputs.golden-build-ref == '' && inputs.run-tests
+        timeout-minutes: 30
+        shell: bash
+        env:
+          DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+          EXTRA_VARS: ${{ steps.prepare-osac.outputs.extra-vars }}
+        run: |
+          EXTRA_VARS=$(echo "${EXTRA_VARS}" | jq -c '. + {"lab_vast_csp_tenants": "tenant3,tenant4"}')
+          make setup-storage-pool INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
       - name: Run Netris E2E tests
         id: test
         if: inputs.storage-enabled == false && inputs.golden-build-ref == '' && inputs.run-tests
@@ -915,6 +938,19 @@ jobs:
         run: |
           set -a && . infra/netris/.env.infra && set +a
           make test-vmaas-storage
+
+      # The csp-managed storage-tier lifecycle suite: consumes the VAST objects
+      # the "Set up csp-managed VAST storage" step provisioned (via .env.infra's
+      # OSAC_STORAGE_* variables). The job result includes this step's outcome,
+      # so a failure here fails the run.
+      - name: Run storage-tier csp tests
+        id: storage_csp_tests
+        if: inputs.storage-enabled && inputs.storage-csp-enabled && inputs.golden-build-ref == '' && inputs.run-tests
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -a && . infra/netris/.env.infra && set +a
+          make test-storage-csp
 
       # Two at once: they write to different directories.
       - name: Gather infra and management cluster diagnostics

@@ -225,6 +225,23 @@ netris-orphan-sweep:
 setup-storage:
 	ansible-playbook playbooks/setup-storage.yml $(ANSIBLE_EXTRA)
 
+# Prepare the CSP-side VAST objects the storage-tier E2E suite consumes:
+# the pinned tenant, its VIP pool, a BLOCK view (the subsystem) and a
+# TENANT_ADMIN manager, publishing the suite's OSAC_STORAGE_* variables to
+# .env.infra. Idempotent: reuses a manager whose published password still
+# authenticates. Run after setup-storage; the suite skips csp-managed VAST
+# without these variables.
+setup-storage-csp:
+	ansible-playbook playbooks/setup-storage-csp.yml $(ANSIBLE_EXTRA)
+
+# Prepare the CSP-managed VAST storage for a POOL of candidate tenants:
+# the setup_storage_csp role runs once per lab_vast_csp_tenants entry
+# (comma-separated), each claiming the first free /32 address in
+# lab_vast_csp_vip_range, and .env.infra ends up with the full list in
+# OSAC_STORAGE_TENANT_POOL so the storage-tier suite can rotate tenants.
+setup-storage-pool:
+	ansible-playbook playbooks/setup-storage-pool.yml $(ANSIBLE_EXTRA)
+
 # Remove the Netris objects a test run created (tenant VPCs/VNets/Subnets/NAT/
 # ExternalIPs) while keeping the lab ExternalIPPool, so the cluster stays
 # installed and ready for another run. netris-orphan-sweep is the full reset
@@ -563,7 +580,7 @@ health-check:
 .PHONY: deploy \
         _check-lab-topology \
         deploy-setup setup-infra deploy-infra deploy-storage verify-storage destroy-storage _storage-env capture-golden deploy-ocp deploy-osac _check-osac-images \
-        vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage \
+        vast-vip-routes netris-orphan-sweep clean-netris clean-vast setup-storage setup-storage-csp setup-storage-pool \
         golden-info build-golden push-golden \
         setup-caas deploy-caas setup-vmaas gather-vmaas destroy-vmaas \
         test-caas-networking test-caas_networking test-maas-networking test-maas_networking \
