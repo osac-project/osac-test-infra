@@ -6,4 +6,6 @@
     - prepare-caas-network
     - role: prepare-caas-bmaas
       when: bare_metal_services | bool
-    - setup-caas
+    - role: validate-caas-bmaas
+      when: bare_metal_services | bool
+    - lab-external-ip-pool

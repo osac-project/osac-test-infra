@@ -1,8 +1,0 @@
----
-- name: Validate the bare-metal worker pool
-  ansible.builtin.import_tasks: validate-bare-metal.yml
-  when: bare_metal_services | bool
-
-- name: Export the tenant ExternalIP pool for CaaS tests
-  ansible.builtin.include_role:
-    name: lab-external-ip-pool

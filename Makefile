@@ -172,7 +172,10 @@ OSAC_CAAS_NETRIS_TEST_PATH ?= tests/e2e/networking/caas
 OSAC_MAAS_NETRIS_TEST_PATH ?= tests/e2e/maas/regression/netris
 
 test-caas-networking test-caas_networking:
-	cd $(OSAC_MONO_DIR) && uv run pytest $(OSAC_CAAS_NETRIS_TEST_PATH)/bmaas -x -n 0 -v --tb=short
+	cd $(OSAC_MONO_DIR) || exit 2; \
+	tests="$(OSAC_CAAS_NETRIS_TEST_PATH)"; \
+	if [ -d "$$tests/bmaas" ]; then tests="$$tests/bmaas"; fi; \
+	uv run pytest "$$tests" -x -n 0 -v --tb=short
 
 test-caas-vm-networking test-caas_vm_networking:
 	cd $(OSAC_MONO_DIR) && uv run pytest $(OSAC_CAAS_NETRIS_TEST_PATH)/vmaas -x -n 0 -v --tb=short
