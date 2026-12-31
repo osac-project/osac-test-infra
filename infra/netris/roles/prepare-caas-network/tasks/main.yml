@@ -1,4 +1,46 @@
 ---
+# OVN gives VMs cluster DNS. The SNO resolver returns the private node IP for
+# hub routes, but tenant VMs reach Assisted Service through the lab DNAT IP.
+- name: Resolve hub application routes through the lab resolver
+  environment:
+    KUBECONFIG: /root/.kube/config
+  vars:
+    _apps_zone: "apps.{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
+    _apps_server:
+      name: netris-hub-apps
+      zones: ["{{ _apps_zone }}"]
+      forwardPlugin:
+        upstreams: ["{{ dns_server }}"]
+  block:
+    - name: Read the hub DNS forwarding rules
+      ansible.builtin.command: oc get dns.operator.openshift.io default -o json
+      register: _hub_dns
+      changed_when: false
+
+    - name: Configure forwarding for the hub apps zone
+      vars:
+        _dns: "{{ _hub_dns.stdout | from_json }}"
+        _other_servers: "{{ _dns.spec.servers | default([]) | rejectattr('name', 'equalto', _apps_server.name) | list }}"
+        _patch:
+          metadata:
+            resourceVersion: "{{ _dns.metadata.resourceVersion }}"
+          spec:
+            servers: "{{ _other_servers + [_apps_server] }}"
+      ansible.builtin.command: >-
+        oc patch dns.operator.openshift.io default --type=merge -p {{ _patch | to_json | quote }}
+      register: _dns_patch
+      changed_when: "'no change' not in _dns_patch.stdout"
+
+    - name: Wait for cluster DNS to return the hub DNAT address
+      ansible.builtin.command: >-
+        oc -n openshift-dns exec ds/dns-default -c dns --
+        dig +short @127.0.0.1 -p 5353 caas-dns-check.{{ _apps_zone }} A
+      register: _apps_lookup
+      changed_when: false
+      until: _apps_lookup.rc == 0 and _apps_lookup.stdout == ocp_dnat_ip
+      retries: 36
+      delay: 5
+
 # An existing ClusterOrder may still have workers using the previous DHCP DNS
 # setting. Defer DNS cleanup until no orders remain.
 - name: Read existing ClusterOrders before changing worker DHCP DNS
