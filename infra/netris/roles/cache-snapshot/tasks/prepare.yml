@@ -1,0 +1,109 @@
+---
+- name: Pull flavor OCI image with skopeo
+  no_log: true
+  ansible.builtin.command:
+    argv:
+      - skopeo
+      - copy
+      - --retry-times
+      - "5"
+      - --src-authfile
+      - "{{ _oci_tmp.path }}/auth.json"
+      - "docker://{{ snapshot_flavor_image }}"
+      - "oci:{{ _oci_tmp.path }}/oci:latest"
+  register: _skopeo_pull
+  until: _skopeo_pull.rc == 0
+  retries: 3
+  delay: 30
+
+- name: Remove Quay auth file after download
+  ansible.builtin.file:
+    path: "{{ _oci_tmp.path }}/auth.json"
+    state: absent
+
+- name: Read OCI index
+  ansible.builtin.slurp:
+    src: "{{ _oci_tmp.path }}/oci/index.json"
+  register: _oci_index_raw
+
+- name: Parse OCI index to get manifest digest
+  ansible.builtin.set_fact:
+    _oci_manifest_digest: "{{ (_oci_index_raw.content | b64decode | from_json).manifests[0].digest | replace('sha256:', '') }}"
+
+- name: Read OCI manifest
+  ansible.builtin.slurp:
+    src: "{{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_manifest_digest }}"
+  register: _oci_manifest_raw
+
+- name: Parse OCI manifest layers
+  ansible.builtin.set_fact:
+    _oci_layers: "{{ (_oci_manifest_raw.content | b64decode | from_json).layers }}"
+
+# manifest.json contains flavor metadata
+- name: Extract layer 1 — manifest.json
+  ansible.builtin.command:
+    argv:
+      - tar
+      - xzf
+      - "{{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_layers[0].digest | replace('sha256:', '') }}"
+      - -C
+      - "{{ snapshot_flavor_dir }}"
+      - manifest.json
+  changed_when: true
+
+- name: Extract layer 2 — crypto directory
+  ansible.builtin.command:
+    argv:
+      - tar
+      - xzf
+      - "{{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_layers[1].digest | replace('sha256:', '') }}"
+      - -C
+      - "{{ snapshot_flavor_dir }}"
+  changed_when: true
+
+- name: Read flavor manifest for disk info
+  ansible.builtin.slurp:
+    src: "{{ snapshot_flavor_dir }}/manifest.json"
+  register: _flavor_manifest_raw
+
+- name: Parse flavor manifest
+  ansible.builtin.set_fact:
+    _flavor_manifest: "{{ _flavor_manifest_raw.content | b64decode | from_json }}"
+
+- name: Build disk layer mapping
+  ansible.builtin.set_fact:
+    _disk_layer_map: >-
+      {%- set ns = namespace(offset=2, result=[]) -%}
+      {%- for disk in _flavor_manifest.disks -%}
+        {%- set layers = [] -%}
+        {%- for i in range(disk.chunk_count) -%}
+          {%- set _ = layers.append(_oci_layers[ns.offset + i].digest | replace('sha256:', '')) -%}
+        {%- endfor -%}
+        {%- set _ = ns.result.append({'index': loop.index0, 'layers': layers}) -%}
+        {%- set ns.offset = ns.offset + disk.chunk_count -%}
+      {%- endfor -%}
+      {{ ns.result }}
+
+- name: Set correct permissions on crypto directory
+  ansible.builtin.file:
+    path: "{{ snapshot_flavor_dir }}/crypto"
+    mode: "0700"
+
+- name: Set correct permissions on SSH key
+  ansible.builtin.file:
+    path: "{{ snapshot_flavor_dir }}/crypto/cluster-tool.key"
+    mode: "0600"
+  failed_when: false
+
+- name: Write the script that reassembles the disks
+  ansible.builtin.template:
+    src: reassemble-disks.sh.j2
+    dest: "{{ _oci_tmp.path }}/reassemble-disks.sh"
+    mode: "0700"
+
+- name: Reassemble the snapshot disks
+  ansible.builtin.command:
+    argv:
+      - /bin/bash
+      - "{{ _oci_tmp.path }}/reassemble-disks.sh"
+  changed_when: true

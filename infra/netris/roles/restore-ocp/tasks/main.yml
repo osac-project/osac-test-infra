@@ -8,7 +8,7 @@
       - ocp_server_port is defined
     fail_msg: The configure-netris role must resolve and verify the OCP uplink first.
 
-# setup-infra started reassembling them; disk-0 appears last.
+# setup-infra started the download and reassembly; disk-0 appears last.
 - name: Wait for the snapshot disks
   ansible.builtin.shell:
     cmd: |
@@ -17,7 +17,7 @@
         [ -f "$disk" ] && exit 0
         if ! systemctl is-active --quiet {{ snapshot_disks_unit }}; then
           [ -f "$disk" ] && exit 0
-          echo "$disk is missing and {{ snapshot_disks_unit }} does not run; run make setup-infra" >&2
+          echo "Snapshot preparation did not produce $disk; see {{ snapshot_disks_unit }} and rerun make setup-infra" >&2
           journalctl -u {{ snapshot_disks_unit }} --no-pager -n 50 >&2
           exit 1
         fi

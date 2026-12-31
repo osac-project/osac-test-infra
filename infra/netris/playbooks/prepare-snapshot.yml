@@ -1,0 +1,11 @@
+---
+# The launcher supplies the private work directory and flavor. The systemd
+# service owns cleanup of the work directory.
+- name: Prepare the OpenShift snapshot
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Pull the flavor and reassemble its disks
+      ansible.builtin.import_role:
+        name: cache-snapshot
+        tasks_from: prepare

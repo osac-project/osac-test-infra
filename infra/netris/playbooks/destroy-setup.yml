@@ -8,7 +8,7 @@
       ansible.builtin.include_vars:
         file: "{{ netris_lab_dir }}/group_vars/all.yml"
 
-    - name: Stop reassembling the snapshot disks
+    - name: Stop preparing the snapshot
       ansible.builtin.command: systemctl stop {{ snapshot_disks_unit }}
       changed_when: false
       failed_when: false

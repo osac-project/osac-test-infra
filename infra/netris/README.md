@@ -199,9 +199,9 @@ make e2e INFRA=netris DEPLOY_SUITE=full TEST_SUITE=stretched EXTRA_VARS="$IMG"
 
 The root target runs these steps in order:
 
-1. `setup-infra` — install backend prerequisites and cache the OCP SNO image.
-2. `deploy-infra` — provision the Netris lab.
-3. `deploy-ocp` — configure OCP networking and restore the SNO cluster.
+1. `setup-infra` — install backend prerequisites and start preparing the OCP SNO snapshot in the background.
+2. `deploy-infra` — provision the Netris lab while the snapshot downloads and its disks are reassembled.
+3. `deploy-ocp` — configure OCP networking, wait for the snapshot disks, and restore the SNO cluster.
 4. `deploy-osac` — install OSAC using the profile derived from `DEPLOY_SUITE`.
 5. `prepare-suite` — run `setup-<DEPLOY_SUITE>` for the selected deployment
    (plus `setup-storage` when the VAST appliance is running).

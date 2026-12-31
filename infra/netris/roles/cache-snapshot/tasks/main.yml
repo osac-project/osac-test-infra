@@ -1,19 +1,21 @@
 ---
-- name: Check if flavor is already cached
-  ansible.builtin.stat:
-    path: "{{ snapshot_flavor_dir }}/disk-0.qcow2"
-  register: _flavor_cached
-
-- name: Check if the disks are being reassembled
-  ansible.builtin.command: systemctl is-active {{ snapshot_disks_unit }}
-  register: _disks_running
+- name: Check whether snapshot preparation is already running
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "{{ snapshot_disks_unit }}"]
+  register: _snapshot_service
   changed_when: false
   failed_when: false
 
-- name: Pull and extract flavor image
+- name: Check if the snapshot is already cached
+  ansible.builtin.stat:
+    path: "{{ snapshot_flavor_dir }}/disk-0.qcow2"
+    get_checksum: false
+  register: _flavor_cached
+
+- name: Start snapshot preparation
   when:
     - not _flavor_cached.stat.exists
-    - _disks_running.rc != 0
+    - _snapshot_service.stdout not in ['active', 'activating']
   block:
     - name: Require Quay credentials for the snapshot flavor image
       ansible.builtin.assert:
@@ -24,155 +26,65 @@
           Set quay_username and quay_password in infra/netris/config. The account
           must have pull access to quay.io/osac-project/cluster-flavors.
 
-    - name: Log in to Quay for snapshot flavor pull
-      ansible.builtin.command:
-        argv:
-          - podman
-          - login
-          - quay.io
-          - --authfile
-          - /tmp/auth.json
-          - --username
-          - "{{ quay_username }}"
-          - --password-stdin
-        stdin: "{{ quay_password }}"
-      register: _quay_login
-      no_log: true
-
-    - name: Restrict Quay auth file permissions
-      ansible.builtin.file:
-        path: /tmp/auth.json
-        state: file
-        mode: "0600"
-
     - name: Ensure cache directory exists
       ansible.builtin.file:
         path: "{{ snapshot_flavor_dir }}"
         state: directory
         mode: "0755"
 
-    - name: Create temp directory for OCI download
+    - name: Create private work directory for snapshot preparation
       ansible.builtin.tempfile:
         state: directory
         prefix: flavor-oci-
       register: _oci_tmp
 
-    - name: Pull flavor OCI image with skopeo
-      no_log: true
-      ansible.builtin.command:
-        cmd: >-
-          skopeo copy
-          --retry-times 5
-          --src-authfile /tmp/auth.json
-          docker://{{ snapshot_flavor_image }}
-          oci:{{ _oci_tmp.path }}/oci:latest
-      register: _skopeo_pull
-      until: _skopeo_pull.rc == 0
-      retries: 3
-      delay: 30
-
-    - name: Read OCI index
-      ansible.builtin.slurp:
-        src: "{{ _oci_tmp.path }}/oci/index.json"
-      register: _oci_index_raw
-
-    - name: Parse OCI index to get manifest digest
-      ansible.builtin.set_fact:
-        _oci_manifest_digest: "{{ (_oci_index_raw.content | b64decode | from_json).manifests[0].digest | replace('sha256:', '') }}"
-
-    - name: Read OCI manifest
-      ansible.builtin.slurp:
-        src: "{{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_manifest_digest }}"
-      register: _oci_manifest_raw
-
-    - name: Parse OCI manifest layers
-      ansible.builtin.set_fact:
-        _oci_layers: "{{ (_oci_manifest_raw.content | b64decode | from_json).layers }}"
-
-    # manifest.json contains flavor metadata
-    - name: Extract layer 1 — manifest.json
-      ansible.builtin.shell:
-        cmd: >-
-          tar xzf {{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_layers[0].digest | replace('sha256:', '') }}
-          -C {{ snapshot_flavor_dir }}/
-          manifest.json
-      args:
-        creates: "{{ snapshot_flavor_dir }}/manifest.json"
-
-    - name: Extract layer 2 — crypto directory
-      ansible.builtin.shell:
-        cmd: >-
-          tar xzf {{ _oci_tmp.path }}/oci/blobs/sha256/{{ _oci_layers[1].digest | replace('sha256:', '') }}
-          -C {{ snapshot_flavor_dir }}/
-
-    - name: Read flavor manifest for disk info
-      ansible.builtin.slurp:
-        src: "{{ snapshot_flavor_dir }}/manifest.json"
-      register: _flavor_manifest_raw
-
-    - name: Parse flavor manifest
-      ansible.builtin.set_fact:
-        _flavor_manifest: "{{ _flavor_manifest_raw.content | b64decode | from_json }}"
-
-    - name: Build disk layer mapping
-      ansible.builtin.set_fact:
-        _disk_layer_map: >-
-          {%- set ns = namespace(offset=2, result=[]) -%}
-          {%- for disk in _flavor_manifest.disks -%}
-            {%- set layers = [] -%}
-            {%- for i in range(disk.chunk_count) -%}
-              {%- set _ = layers.append(_oci_layers[ns.offset + i].digest | replace('sha256:', '')) -%}
-            {%- endfor -%}
-            {%- set _ = ns.result.append({'index': loop.index0, 'layers': layers}) -%}
-            {%- set ns.offset = ns.offset + disk.chunk_count -%}
-          {%- endfor -%}
-          {{ ns.result }}
-
-    - name: Set correct permissions on crypto directory
-      ansible.builtin.file:
-        path: "{{ snapshot_flavor_dir }}/crypto"
-        mode: "0700"
-
-    - name: Set correct permissions on SSH key
-      ansible.builtin.file:
-        path: "{{ snapshot_flavor_dir }}/crypto/cluster-tool.key"
+    - name: Write temporary Quay credentials for Skopeo
+      ansible.builtin.copy:
+        dest: "{{ _oci_tmp.path }}/auth.json"
         mode: "0600"
-      failed_when: false
+        content: >-
+          {{ {'auths': {'quay.io': {'auth': ((quay_username ~ ':' ~ quay_password) | b64encode)}}} | to_json }}
+      no_log: true
 
-    # Only deploy-ocp needs the disks, so the lab is deployed meanwhile and
-    # restore-ocp waits for them. The script removes the OCI directory.
-    - name: Write the script that reassembles the disks
-      ansible.builtin.template:
-        src: reassemble-disks.sh.j2
-        dest: "{{ snapshot_flavor_dir }}/reassemble-disks.sh"
-        mode: "0755"
-
-    - name: Forget an earlier failed reassembly
-      ansible.builtin.command: systemctl reset-failed {{ snapshot_disks_unit }}
+    - name: Forget an earlier failed snapshot preparation
+      ansible.builtin.command:
+        argv: [systemctl, reset-failed, "{{ snapshot_disks_unit }}"]
+      when: _snapshot_service.stdout == 'failed'
       changed_when: false
       failed_when: false
 
-    - name: Start reassembling the disks in the background
-      ansible.builtin.command: >-
-        systemd-run --unit={{ snapshot_disks_unit }}
-        /bin/bash {{ snapshot_flavor_dir }}/reassemble-disks.sh
-      register: _disks_started
+    # deploy-ocp waits for the disk marker, so the download and reassembly
+    # can both overlap deployment of the lab.
+    - name: Pull and prepare the snapshot in the background
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - "--unit={{ snapshot_disks_unit }}"
+          - "--working-directory={{ role_path | dirname | dirname }}"
+          - --property=Type=exec
+          - --property=RuntimeMaxSec=30min
+          - "--property=ExecStopPost=/usr/bin/rm -rf -- {{ _oci_tmp.path | quote }}"
+          - "{{ ansible_playbook_python }}"
+          - -m
+          - ansible.cli.playbook
+          - -i
+          - "localhost,"
+          - -c
+          - local
+          - playbooks/prepare-snapshot.yml
+          - --extra-vars
+          - >-
+            {{ {'_oci_tmp': {'path': _oci_tmp.path},
+                'snapshot_flavor_image': snapshot_flavor_image,
+                'snapshot_flavor_dir': snapshot_flavor_dir} | to_json }}
+      register: _snapshot_started
       changed_when: true
 
   always:
-    - name: Remove temporary Quay auth file
-      ansible.builtin.file:
-        path: /tmp/auth.json
-        state: absent
-
-    - name: Clean up OCI temp directory
+    - name: Remove the work directory if the service did not start
       ansible.builtin.file:
         path: "{{ _oci_tmp.path }}"
         state: absent
       when:
         - _oci_tmp is defined and _oci_tmp.path is defined
-        - _disks_started is not defined or _disks_started is not success
-
-- name: Report flavor cache status
-  ansible.builtin.debug:
-    msg: "Flavor {{ 'already cached' if _flavor_cached.stat.exists else 'pulled; its disks are reassembled by ' ~ snapshot_disks_unit }} at {{ snapshot_flavor_dir }}"
+        - _snapshot_started is not defined or _snapshot_started is not success
