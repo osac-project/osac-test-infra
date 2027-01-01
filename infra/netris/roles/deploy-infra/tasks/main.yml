@@ -163,6 +163,34 @@
   ansible.builtin.include_role:
     name: verify
 
+# The verification above already authenticated to the controller. Submit the
+# OCP VNet port now so it can become active during BMC setup. deploy-ocp
+# revalidates the live port and gates the restore on the attachment being active.
+- name: Submit the OCP VNet attachment before BMC setup in BMaaS CI
+  when:
+    - lookup('env', 'GITHUB_ACTIONS') == 'true'
+    - deploy_suite | default('') == 'bmaas'
+    - bare_metal_services | bool
+    - netris_session_cookie is defined
+    - traefik_np.stdout | default('') | trim | length > 0
+  vars:
+    netris_controller_url: "http://localhost:{{ traefik_np.stdout | trim }}"
+  block:
+    - name: Verify the OCP uplink for early attachment
+      ansible.builtin.include_role:
+        name: configure-netris
+        tasks_from: resolve-ocp-uplink
+
+    - name: Start OCP VNet port activation
+      ansible.builtin.include_role:
+        name: configure-netris
+        tasks_from: submit-ocp-vnet
+
+  rescue:
+    - name: Defer OCP VNet attachment to deploy-ocp
+      ansible.builtin.debug:
+        msg: "Early OCP VNet attachment did not complete. deploy-ocp will reconcile the live VNet."
+
 - name: Set up BMC network and sushy-tools
   when: bare_metal_services | bool
   ansible.builtin.include_role:
