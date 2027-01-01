@@ -1,0 +1,377 @@
+---
+name: E2E CaaS Agentless Full Install
+
+permissions:
+  contents: read
+
+# CaaS AgentlessNet wiring smoke run. It validates the requested OSAC revision
+# and authorization, provisions an ephemeral EC2 runner, stages the pull secret
+# and AAP license on it, checks that the runner and staged files are usable, and
+# tears the runner down. No OSAC code is executed and no lab is deployed.
+#
+# The lab deployment and the CaaS Agentless lifecycle test are added on top of
+# this workflow in a later change.
+on:
+  workflow_call:
+    inputs:
+      osac-repository:
+        description: "Required owner/repo holding the OSAC revision under test (osac-project/osac for nightlies)"
+        required: true
+        type: string
+      osac-sha:
+        description: "Required immutable full lowercase commit SHA under test"
+        required: true
+        type: string
+      pr-number:
+        description: "Pull request number; empty only for the trusted scheduled/manual upstream source"
+        required: false
+        type: string
+        default: ""
+      notify-on-failure:
+        description: "Send a Slack message when a nightly run fails"
+        required: false
+        type: boolean
+        default: false
+      instance-type:
+        description: "EC2 instance type"
+        required: false
+        type: string
+        default: "c5n.metal"
+      aws-region:
+        description: "AWS region to launch into"
+        required: false
+        type: string
+        default: "us-east-1"
+      orchestrator-runner-label:
+        description: "Self-hosted runner label for the orchestrator"
+        required: false
+        type: string
+        default: "osac-ci-orchestrator"
+      tooling-check-cmds:
+        description: "Semicolon-separated commands to run/verify on the box before JIT registration"
+        required: false
+        type: string
+        default: "dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman"
+
+jobs:
+  authorize:
+    runs-on: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout trusted workflow code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate inputs and source revision
+        id: validate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OSAC_REPOSITORY: ${{ inputs.osac-repository }}
+          OSAC_SHA: ${{ inputs.osac-sha }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for value in "${OSAC_REPOSITORY}" "${OSAC_SHA}" "${PR_NUMBER}" "${CALLER_REPOSITORY}"; do
+            if [[ "${value}" == *$'\n'* || "${value}" == *$'\r'* ]]; then
+              echo "::error::input values must be single-line"
+              exit 1
+            fi
+          done
+          [[ "${OSAC_REPOSITORY}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
+            echo "::error::osac-repository must be owner/repo, got '${OSAC_REPOSITORY}'"
+            exit 1
+          }
+          [[ "${OSAC_SHA}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::osac-sha must be a full lowercase 40-character commit SHA"
+            exit 1
+          }
+          if [[ -n "${PR_NUMBER}" ]]; then
+            [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || {
+              echo "::error::pr-number must be digits only"
+              exit 1
+            }
+            pr_json="$(gh api "repos/${CALLER_REPOSITORY}/pulls/${PR_NUMBER}")" || {
+              echo "::error::could not read PR #${PR_NUMBER} from ${CALLER_REPOSITORY}"
+              exit 1
+            }
+            actual_sha="$(jq -r '.head.sha // empty' <<<"${pr_json}")"
+            actual_repository="$(jq -r '.head.repo.full_name // empty' <<<"${pr_json}")"
+            base_repository="$(jq -r '.base.repo.full_name // empty' <<<"${pr_json}")"
+            state="$(jq -r '.state // empty' <<<"${pr_json}")"
+            fork_author="$(jq -r '.user.login // empty' <<<"${pr_json}")"
+            if [[ "${state}" != "open" ]]; then
+              echo "::error::PR #${PR_NUMBER} is not open; refusing to provision a lab"
+              exit 1
+            fi
+            if [[ "${base_repository}" != "${CALLER_REPOSITORY}" ]]; then
+              echo "::error::PR #${PR_NUMBER} base repository ${base_repository} is not ${CALLER_REPOSITORY}"
+              exit 1
+            fi
+            if [[ "${actual_sha}" != "${OSAC_SHA}" ]]; then
+              echo "::error::PR #${PR_NUMBER} head SHA changed; refusing to provision"
+              exit 1
+            fi
+            if [[ "${actual_repository}" != "${OSAC_REPOSITORY}" ]]; then
+              echo "::error::PR #${PR_NUMBER} head repository ${actual_repository} does not match osac-repository ${OSAC_REPOSITORY}"
+              exit 1
+            fi
+            if [[ -z "${fork_author}" || "${fork_author}" == *$'\n'* || "${fork_author}" == *$'\r'* ]]; then
+              echo "::error::PR #${PR_NUMBER} has no usable author login"
+              exit 1
+            fi
+            is_fork=false
+            if [[ "${actual_repository}" != "${CALLER_REPOSITORY}" ]]; then
+              is_fork=true
+            fi
+            {
+              echo "pr-mode=true"
+              echo "is-fork=${is_fork}"
+              echo "fork-author=${fork_author}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            # Non-PR runs are the trusted upstream-main path only. The nightly
+            # caller resolves upstream main once; validate that same SHA here.
+            [[ "${OSAC_REPOSITORY}" == "osac-project/osac" ]] || {
+              echo "::error::non-PR runs accept only osac-project/osac, got '${OSAC_REPOSITORY}'"
+              exit 1
+            }
+            upstream_main="$(gh api repos/osac-project/osac/commits/main --jq '.sha')" || {
+              echo "::error::could not resolve trusted upstream OSAC main"
+              exit 1
+            }
+            if [[ ! "${upstream_main}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::resolved upstream main SHA is invalid"
+              exit 1
+            fi
+            if [[ "${OSAC_SHA}" != "${upstream_main}" ]]; then
+              echo "::error::non-PR osac-sha ${OSAC_SHA} is not trusted upstream main ${upstream_main}"
+              exit 1
+            fi
+            {
+              echo "pr-mode=false"
+              echo "is-fork=false"
+              echo "fork-author="
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Authorize fork PR
+        if: steps.validate.outputs.is-fork == 'true'
+        uses: ./.github/actions/authorize-fork-pr
+        with:
+          role-id: ${{ steps.setup.outputs.role-id }}
+          secret-id: ${{ steps.setup.outputs.secret-id }}
+          fork-pr-author: ${{ steps.validate.outputs.fork-author }}
+          pr-number: ${{ inputs.pr-number }}
+
+  provision:
+    needs: authorize
+    uses: ./.github/workflows/ec2-runner-provision.yml
+    permissions:
+      contents: read
+    with:
+      run-key: caas-agentless-smoke
+      instance-type: ${{ inputs.instance-type || 'c5n.metal' }}
+      aws-region: ${{ inputs.aws-region || 'us-east-1' }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+      tooling-check-cmds: ${{ inputs.tooling-check-cmds || 'dnf install -y ansible-core python3-pip make podman; /usr/bin/python3 -m pip install --ignore-installed ansible; command -v ansible-playbook; command -v make; command -v podman' }}
+
+  # Vault is reachable from the orchestrator, not from the ephemeral box. Fetch
+  # only the pull secret and AAP license needed by this smoke run and copy them
+  # over as files; the box ends up with staged files and no Vault credentials.
+  push-secrets:
+    needs: provision
+    runs-on: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      KNOWN_HOSTS_FILE: /tmp/osac-ec2-known-hosts-${{ github.run_id }}-caas-agentless-smoke-${{ github.run_attempt }}
+    steps:
+      - name: Checkout trusted scripts
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      - name: Fetch pull secret and AAP license from Vault
+        id: vault-secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
+            secret/data/osac/e2e/aap-license license | AAP_LICENSE
+
+      - name: Write pull secret and AAP license to temp files
+        shell: bash
+        env:
+          PULL_SECRET: ${{ steps.vault-secrets.outputs.PULL_SECRET }}
+          AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret.json"
+          chmod 600 "$RUNNER_TEMP/pull-secret.json"
+          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
+          chmod 600 "$RUNNER_TEMP/aap-license.zip"
+          test -s "$RUNNER_TEMP/pull-secret.json"
+          test -s "$RUNNER_TEMP/aap-license.zip"
+
+      - name: Push secrets to ephemeral host
+        shell: bash
+        env:
+          SSH_USER: ${{ needs.provision.outputs.ssh-user }}
+          PUBLIC_IP: ${{ needs.provision.outputs.public-ip }}
+          PULL_SECRET_JSON_PATH: ${{ runner.temp }}/pull-secret.json
+          AAP_LICENSE_ZIP_PATH: ${{ runner.temp }}/aap-license.zip
+        run: |
+          export SSH_KEY_PATH="${HOME}/.ssh/osac_ec2_orchestrator"
+          ./scripts/ec2-runner/push-caas-agentless-smoke-secrets.sh
+
+  # Runs on the provisioned runner. This proves the runner has the tools the
+  # later lab steps need and that the orchestrator staged the two secret files
+  # with restrictive permissions, without printing any secret content.
+  e2e:
+    needs: [provision, push-secrets]
+    runs-on: >-
+      ${{ endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+          && needs.provision.outputs.runner-label
+          || inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse a stale failed-jobs retry
+        if: ${{ !endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt)) }}
+        run: |
+          echo "::error::'Re-run failed jobs' re-ran only this job; the suite's ephemeral lab was provisioned in an earlier attempt and was torn down afterwards."
+          echo "::error::Use 'Re-run all jobs' to provision a fresh lab and re-run the suite."
+          exit 1
+
+      - name: Checkout trusted workflow code
+        id: checkout-workflow
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Smoke check on the provisioned runner
+        shell: bash
+        env:
+          OSAC_REPOSITORY: ${{ inputs.osac-repository }}
+          OSAC_SHA: ${{ inputs.osac-sha }}
+        run: |
+          set -euo pipefail
+          echo "Runner: $(hostname) ($(uname -m))"
+          echo "Target revision: ${OSAC_REPOSITORY}@${OSAC_SHA}"
+          # Check each tool separately: `command -v a b c` succeeds when only
+          # one of them exists.
+          command -v ansible-playbook
+          command -v make
+          command -v podman
+          staging=/root/caas-agentless-smoke-secrets
+          [[ "$(stat -c '%a' "${staging}")" == "700" ]]
+          [[ "$(stat -c '%a' "${staging}/pull-secret.json")" == "600" ]]
+          [[ "$(stat -c '%a' "${staging}/aap-license.zip")" == "600" ]]
+          test -s "${staging}/pull-secret.json"
+          test -s "${staging}/aap-license.zip"
+          echo "Staged CaaS Agentless smoke secrets are present; job wiring is OK."
+
+      - name: Gather EC2 runner artifacts
+        if: >-
+          always()
+          && endsWith(needs.provision.outputs.runner-label, format('-{0}', github.run_attempt))
+          && steps.checkout-workflow.outcome == 'success'
+        uses: ./.github/actions/gather-ec2-runner-artifacts
+
+  teardown:
+    needs: [provision, push-secrets, e2e]
+    if: always() && needs.provision.result != 'skipped'
+    uses: ./.github/workflows/ec2-runner-teardown.yml
+    permissions:
+      contents: read
+    with:
+      run-key: caas-agentless-smoke
+      instance-id: ${{ needs.provision.outputs.instance-id }}
+      runner-id: ${{ needs.provision.outputs.runner-id }}
+      orchestrator-runner-label: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+      aws-region: ${{ needs.provision.outputs.region || inputs.aws-region || 'us-east-1' }}
+
+  # Nightly failures only. The caller sets notify-on-failure from schedule.
+  notify:
+    needs: [authorize, provision, push-secrets, e2e, teardown]
+    if: always() && inputs.notify-on-failure && contains(needs.*.result, 'failure')
+    runs-on: ${{ inputs.orchestrator-runner-label || 'osac-ci-orchestrator' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate and bootstrap
+        id: setup
+        uses: ./.github/actions/validate-and-bootstrap
+        with:
+          test-suite: ec2-runner
+          run-id: ${{ github.run_id }}
+
+      # Only the three Slack values, read directly from Vault. Nothing
+      # deployment-related is needed to say that this run failed.
+      - name: Fetch Slack credentials from Vault
+        id: secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: http://127.0.0.1:8200
+          method: approle
+          roleId: ${{ steps.setup.outputs.role-id }}
+          secretId: ${{ steps.setup.outputs.secret-id }}
+          exportEnv: false
+          secrets: |
+            secret/data/osac/e2e/slack-webhook-url url | SLACK_WEBHOOK_URL ;
+            secret/data/osac/monitoring/slack-bot bot_token | SLACK_BOT_TOKEN ;
+            secret/data/osac/monitoring/slack-bot channel_id | SLACK_CHANNEL_ID
+
+      - name: Notify Slack on failure
+        uses: ./.github/actions/notify-slack
+        with:
+          status: failure
+          workflow-name: "E2E CaaS Agentless Full Install"
+          slack-bot-token: ${{ steps.secrets.outputs.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ steps.secrets.outputs.SLACK_CHANNEL_ID }}
+          slack-webhook-url: ${{ steps.secrets.outputs.SLACK_WEBHOOK_URL }}
+          workflow-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          branch-name: ${{ github.ref_name }}
+          commit-sha: ${{ github.sha }}
+          artifact-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts

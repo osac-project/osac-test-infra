@@ -1,0 +1,56 @@
+---
+name: E2E CaaS Agentless Full Install
+
+# Thin nightly/manual caller for the CaaS-on-AgentlessNet workflow.
+permissions:
+  contents: read
+  pull-requests: read
+
+on:
+  schedule:
+    # 03:45 UTC, after the BMaaS Agentless slot and the other morning
+    # bare-metal runs so the single-use metal box does not compete.
+    - cron: "45 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  # Independent per attempt; never cancels another run or a PR suite.
+  group: e2e-caas-agentless-full-install-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      osac-sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # Resolve upstream OSAC main once per run. The reusable workflow
+      # rechecks that the selected SHA is still trusted upstream lineage.
+      - name: Resolve trusted upstream OSAC main
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api repos/osac-project/osac/commits/main --jq '.sha')"
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::upstream OSAC main SHA is invalid"
+            exit 1
+          }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  e2e-caas-agentless:
+    needs: resolve-upstream
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-caas-agentless-full-install.yml
+    with:
+      osac-repository: osac-project/osac
+      osac-sha: ${{ needs.resolve-upstream.outputs.osac-sha }}
+      pr-number: ""
+      notify-on-failure: ${{ github.event_name == 'schedule' }}
