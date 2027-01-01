@@ -4,9 +4,9 @@
 # with a different number of registered runner instances can override it
 # via fleet/inventory group_vars/host_vars (see fleet/inventory/group_vars/all.yml).
 #
-# Root-owned helpers are installed separately (native copy, not via the
-# script) because ansible.builtin.script only copies the one script file
-# to the remote host -- create_runner_user() cannot see sibling files here.
+# Root-owned helpers are installed separately because ansible.builtin.script
+# copies only machine-init.sh to the remote host. The two AgentlessNet source
+# helpers are staged temporarily so machine-init can install root-owned copies.
 - name: Install root-owned runner helpers
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../scripts/{{ item }}"
@@ -22,10 +22,40 @@
     - osac-compact-kubeconfig
     - osac-install-cluster-tool
 
-- name: Run machine-init.sh runner-user
-  ansible.builtin.script: "{{ playbook_dir }}/../../scripts/machine-init.sh runner-user"
-  environment:
-    RUNNER_COUNT: "{{ runner_count }}"
-  register: _runner_user_result
-  changed_when: true
-  failed_when: _runner_user_result.rc != 0
+- name: Run runner-user setup with AgentlessNet restore helpers staged
+  vars:
+    host_bridge_helper_source_dir: /tmp/osac-agentless-net-helper-source
+  block:
+    - name: Create a temporary directory for AgentlessNet helper sources
+      ansible.builtin.file:
+        path: "{{ host_bridge_helper_source_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Stage AgentlessNet restore helper sources for machine-init
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../infra/agentless-net/scripts/{{ item }}"
+        dest: "{{ host_bridge_helper_source_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - prepare-host-bridges.sh
+        - host-bridge-lock.sh
+
+    - name: Run machine-init.sh runner-user
+      ansible.builtin.script: "{{ playbook_dir }}/../../scripts/machine-init.sh runner-user"
+      environment:
+        RUNNER_COUNT: "{{ runner_count }}"
+        OSAC_HOST_BRIDGE_SOURCE_DIR: "{{ host_bridge_helper_source_dir }}"
+      register: _runner_user_result
+      changed_when: true
+      failed_when: _runner_user_result.rc != 0
+
+  always:
+    - name: Remove temporary AgentlessNet helper sources
+      ansible.builtin.file:
+        path: /tmp/osac-agentless-net-helper-source
+        state: absent
