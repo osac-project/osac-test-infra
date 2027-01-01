@@ -74,6 +74,12 @@ capture_with_timeout() {
     }
 }
 
+if [[ "${OSAC_REPORT_MCE_HOOK_STAGES:-}" == true ]]; then
+    for previous in false true; do
+        capture_with_timeout "MCE hook stages" 10s oc logs -n osac-infra job/osac-infra-configure-mce -c configure-mce --tail=200 --previous="$previous" 2>/dev/null |
+            LC_ALL=C grep -aFHx --label="MCE hook (previous=$previous)" -e 'Waiting for MCE CSV to appear...' -e 'Applying AgentServiceConfig...' -e 'Waiting for assisted-service deployment...' -e 'MCE configuration complete.' || true
+    done
+fi
 # Clone jobs stage their own kubeconfig here and embed the last seven run ID digits in the name.
 if [[ -n "${RUNNER_TEMP:-}" && "$KUBECONFIG" == "$RUNNER_TEMP/kubeconfig" &&
       -n "${GITHUB_RUN_ID:-}" && ${CLONE_NAME:-} == ?"${GITHUB_RUN_ID: -7}"-* ]]; then
