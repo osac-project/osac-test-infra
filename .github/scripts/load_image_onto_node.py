@@ -30,6 +30,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import signal
@@ -38,12 +39,25 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from time import monotonic
 from typing import BinaryIO, TextIO
 
 LOG_TAIL_LINES = 20
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 1200
 INITIAL_BACKOFF_SECONDS = 10
+DEBUG_START_TIMEOUT_SECONDS = 900
+DIAGNOSTIC_LEAD_SECONDS = 30
+DEBUG_POD_PATTERN = re.compile(rb"(?m)^Starting pod/([a-z0-9][a-z0-9.-]*)(?:, command was: | )")
+DEBUG_NAMESPACE_PATTERN = re.compile(
+    rb"(?m)^Temporary namespace ([a-z0-9][a-z0-9-]*) is created for debugging node"
+)
+STARTUP_REASONS = {
+    "ContainerCreating", "CreateContainerConfigError", "CreateContainerError",
+    "ErrImagePull", "ImagePullBackOff", "PodInitializing", "FailedScheduling",
+    "FailedCreatePodSandBox", "FailedMount", "FailedAttachVolume",
+    "Pulling", "Pulled", "Created", "Started", "Scheduled",
+}
 # Canonical decimal integers 1-10 only: no leading zeros, no octal ambiguity.
 ATTEMPT_COUNT_PATTERN = re.compile(r"(10|[1-9])\Z")
 # What the sanitized tail never shows: full URLs, internal cluster hostnames,
@@ -92,6 +106,56 @@ def _terminate_group(proc: subprocess.Popen[bytes]) -> None:
         print(f"EVIDENCE NOTE: killing {proc.args} failed: {exc}", file=sys.stderr)
 
 
+def _read_debug_resource(args: list[str]) -> dict:
+    result = subprocess.run(
+        ["oc", "get", *args, "--request-timeout=5s", "-o", "json"],
+        capture_output=True, check=True, timeout=6,
+    )
+    return json.loads(result.stdout)
+
+
+def debug_pod_evidence(log: BinaryIO) -> str:
+    # Read without moving the offset shared by the running subprocesses.
+    prefix = os.pread(log.fileno(), 262144, 0)
+    match = DEBUG_POD_PATTERN.search(prefix)
+    if match is None:
+        return "Debug pod snapshot: no startup marker observed."
+    pod_name = match[1].decode("ascii")
+    namespace = DEBUG_NAMESPACE_PATTERN.search(prefix[:match.start()])
+    try:
+        if namespace:
+            pod = _read_debug_resource(["pod", pod_name, "-n", namespace[1].decode("ascii")])
+        else:
+            pods = _read_debug_resource(
+                ["pods", "--all-namespaces", "--field-selector", f"metadata.name={pod_name}"]
+            )["items"]
+            if len(pods) != 1:
+                return "Debug pod snapshot: no unique pod found."
+            pod = pods[0]
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+        return "Debug pod snapshot: API read failed."
+    status = pod.get("status", {})
+    states = [item.get("state", {}) for item in status.get("containerStatuses", [])]
+    if any("running" in state for state in states):
+        observed = "container running"
+    elif any("terminated" in state for state in states):
+        observed = "container terminated"
+    else:
+        observed = "container waiting or status pending"
+    reasons = {state.get("waiting", {}).get("reason") for state in states}
+    try:
+        events = _read_debug_resource([
+            "events", "-n", pod["metadata"]["namespace"], "--field-selector",
+            f'involvedObject.uid={pod["metadata"]["uid"]}',
+        ])["items"]
+        reasons.update(event.get("reason") for event in events)
+        event_read = ""
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+        event_read = " Event API read failed."
+    tokens = ", ".join(sorted(STARTUP_REASONS.intersection(reasons))) or "none observed"
+    return f"Debug pod snapshot: {observed}. Startup reasons: {tokens}.{event_read}"
+
+
 def run_transfer(
     image_tag: str, node_name: str, log: BinaryIO, attempt_timeout_seconds: int
 ) -> int:
@@ -111,8 +175,18 @@ def run_transfer(
         # Let podman save see SIGPIPE if oc debug dies mid-stream, exactly
         # like the shell pipeline did.
         save.stdout.close()
+    evidence = ""
     try:
-        load_rc = load.wait(timeout=attempt_timeout_seconds)
+        probe_at = min(attempt_timeout_seconds, DEBUG_START_TIMEOUT_SECONDS) - DIAGNOSTIC_LEAD_SECONDS
+        if probe_at > 0:
+            deadline = monotonic() + attempt_timeout_seconds
+            try:
+                load_rc = load.wait(timeout=probe_at)
+            except subprocess.TimeoutExpired:
+                evidence = debug_pod_evidence(log)
+                load_rc = load.wait(timeout=max(0, deadline - monotonic()))
+        else:
+            load_rc = load.wait(timeout=attempt_timeout_seconds)
     except subprocess.TimeoutExpired:
         _terminate_group(load)
         _terminate_group(save)
@@ -125,6 +199,9 @@ def run_transfer(
             ).encode()
         )
         return TIMED_OUT_RC
+    finally:
+        if evidence:
+            log.write(f"\n{evidence}\n".encode())
     save_rc = save.wait()
     return load_rc if load_rc != 0 else save_rc
 

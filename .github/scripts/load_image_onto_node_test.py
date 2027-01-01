@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
 import types
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import load_image_onto_node as load_img  # noqa: E402
@@ -300,6 +302,65 @@ def test_pipeline_argv_reaches_popen() -> None:
     _assert(FakePopen.calls[1] == LOAD_CMD, FakePopen.calls)
 
 
+def test_failed_attempt_reports_debug_snapshot_before_retry() -> None:
+    class StalledDebug(FakePopen):
+        def __init__(self, cmd, **kwargs):
+            super().__init__(cmd, **kwargs)
+            self.stalls = cmd[0] == "oc" and type(self).calls.count(cmd) == 1
+            if self.stalls:
+                stderr = kwargs["stderr"]
+                stderr.write(self.startup_log)
+                stderr.flush()
+
+        def wait(self, timeout=None):
+            if self.stalls and timeout == 870:
+                raise subprocess.TimeoutExpired("oc debug", timeout)
+            return int(self.stalls)
+
+    for state, expected in (
+        ({"waiting": {"reason": "ImagePullBackOff"}}, "container waiting"),
+        ({"running": {}}, "container running"),
+        (None, "API read failed"),
+    ):
+        for named_read in (True, False):
+            startup = b"Starting pod/test-debug ...\n"
+            if named_read:
+                startup = (
+                    b"Temporary namespace openshift-debug-test is created for debugging node...\n"
+                    b"Starting pod/test-debug, command was: sleep infinity\n"
+                )
+            StalledDebug.startup_log = startup
+            pod = {
+                "metadata": {"namespace": "openshift-debug-test", "uid": "pod-uid"},
+                "status": {"containerStatuses": [{"state": state}]},
+            }
+            pod_query = ["pod", "test-debug", "-n", "openshift-debug-test"] if named_read else [
+                "pods", "--all-namespaces", "--field-selector", "metadata.name=test-debug",
+            ]
+            queries = [pod_query]
+            if state is not None:
+                queries.append(["events", "-n", "openshift-debug-test", "--field-selector", "involvedObject.uid=pod-uid"])
+            pod_response = pod if named_read else {"items": [pod]}
+            responses = [
+                subprocess.CompletedProcess("oc", 0, json.dumps(payload).encode())
+                for payload in (pod_response, {"items": [{"reason": "FailedMount", "message": "private detail"}]})
+            ]
+            if state is None:
+                responses = [subprocess.TimeoutExpired("oc get", 6)]
+            with Harness(StalledDebug) as h, patch.object(load_img.subprocess, "run", side_effect=responses) as run:
+                code, out, err = h.run("img", "node-a")
+            _assert(code == 0 and not err and h.sleeps == [10], (code, out, err))
+            snapshot = f"Debug pod snapshot: {expected}"
+            _assert(snapshot in out and out.index(snapshot) < out.index("retrying in 10s"), out)
+            _assert("successfully on attempt 2" in out and "private detail" not in out, out)
+            _assert("FailedMount" in out if state is not None else "FailedMount" not in out, out)
+            actual_queries = [call.args[0] for call in run.call_args_list]
+            _assert(
+                actual_queries == [["oc", "get", *query, "--request-timeout=5s", "-o", "json"] for query in queries],
+                actual_queries,
+            )
+
+
 def main() -> None:
     test_transfer_command_shape()
     test_success_first_try()
@@ -318,6 +379,7 @@ def main() -> None:
     test_save_half_failure_fails_the_attempt()
     test_both_halves_failing_exhausts_the_attempt()
     test_pipeline_argv_reaches_popen()
+    test_failed_attempt_reports_debug_snapshot_before_retry()
     print("load_image_onto_node_test.py: ok")
 
 
