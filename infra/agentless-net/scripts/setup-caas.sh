@@ -17,6 +17,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="${SCRIPT_DIR}/.."
 
+# CaaS keeps br-host1/br-host2 while BMaaS uses br-bmaas1/br-bmaas2. Serialize
+# both flows because each updates host links and firewall state.
+# shellcheck source=infra/agentless-net/scripts/host-bridge-lock.sh
+source "${SCRIPT_DIR}/host-bridge-lock.sh"
+acquire_agentless_host_lock
+
 # shellcheck source=infra/agentless-net/scripts/setup-caas-lib.sh
 source "${SCRIPT_DIR}/setup-caas-lib.sh"
 
@@ -167,15 +173,26 @@ for i in "${!HOST_VMS[@]}"; do
     br="${HOST_BRIDGES[$i]}"
     veth="${HOST_VETHS[$i]}"
 
-    if virsh domstate "$vm" 2>/dev/null | grep -q "running"; then
-        echo "  vm $i already running — skipping"
-        continue
+    # Do not move a live BMaaS uplink onto a CaaS bridge; CaaS can repair the
+    # same veth after destroy-fabric removes the dedicated BMaaS bridge.
+    if ! link_info="$(ip -o link show "$veth" 2>/dev/null)"; then
+        echo "ERROR: cannot inspect ${veth}; deploy the fabric before setting up CaaS VMs." >&2
+        exit 1
     fi
+    caas_veth_is_safe_to_attach "$veth" "$link_info" || exit 1
 
     if ! ip link show "$br" &>/dev/null; then
         sudo ip link add "$br" type bridge
-        sudo ip link set "$veth" master "$br"
-        sudo ip link set "$br" up
+    fi
+    # BMaaS teardown can leave this bridge down, and destroy-fabric can remove
+    # its CaaS uplink. Bring the reused bridge up and reattach the veth before
+    # the running-VM shortcut so a rerun repairs the existing fabric path.
+    sudo ip link set "$br" up
+    sudo ip link set "$veth" master "$br"
+
+    if virsh domstate "$vm" 2>/dev/null | grep -q "running"; then
+        echo "  vm $i already running — skipping"
+        continue
     fi
 
     if ! virsh dominfo "$vm" &>/dev/null; then

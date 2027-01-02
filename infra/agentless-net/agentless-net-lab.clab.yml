@@ -32,7 +32,7 @@ topology:
       kind: linux
       mgmt-ipv4: ${MGMT_PREFIX}.30
 
-    # Upstream router (simulates DC edge, eBGP peer for net-node)
+    # Upstream router (simulates the DC edge for the static BMaaS NAT path)
     upstream-router:
       kind: linux
       mgmt-ipv4: ${MGMT_PREFIX}.40
@@ -52,5 +52,5 @@ topology:
     # Net-node trunk to switch fabric
     - endpoints: ["leaf-1:swp3", "net-node:eth1"]
 
-    # Net-node <-> upstream router (eBGP peering link)
+    # Net-node <-> upstream router transit link; this lab stage uses a static route.
     - endpoints: ["net-node:eth2", "upstream-router:eth1"]
