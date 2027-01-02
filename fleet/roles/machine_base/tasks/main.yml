@@ -12,6 +12,10 @@
 # individual tasks here, it's redundant and was previously inconsistent
 # across files (some had it, some didn't, all happened to work anyway
 # since ansible_user is root -- see fleet/inventory/hosts.yml).
+- name: Hosts entry for the central host
+  ansible.builtin.import_tasks: hosts.yml
+  tags: [hosts]
+
 - name: Packages
   ansible.builtin.import_tasks: packages.yml
   tags: [packages]

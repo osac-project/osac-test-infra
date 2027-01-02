@@ -136,6 +136,9 @@ install_packages() {
     # ansible-builder is needed for building AAP execution-environment images
     python3 -m pip install --quiet ansible-builder
 
+    # libvirt 12.9+ and crun 1.31 break the E2E jobs on a fresh host; hold the working versions.
+    "${SCRIPT_DIR}/pin-packages.sh"
+
     echo "    Done."
 }
 
@@ -161,6 +164,11 @@ create_runner_user() {
         usermod -aG libvirt "${RUNNER_USER}"
         echo "    Added to libvirt group."
     fi
+
+    # Linger: github-runner's user services (the Vault tunnel, the monitoring exporters and timers) must keep running
+    # when nobody is logged in, and start at boot. Without it they stop at logout and after a reboot.
+    loginctl enable-linger "${RUNNER_USER}"
+    echo "    Linger enabled for ${RUNNER_USER}."
 
     # Agent VM storage directory for CaaS E2E. Lives here (not in
     # install_packages()) because it's chowned to RUNNER_USER, which must
@@ -419,10 +427,17 @@ EOF
 install_oc() {
     echo "==> Installing OpenShift CLI..."
 
+    # OC_VERSION (for example 4.22.8) pins the release so every host gets the same one; unset keeps the stable
+    # channel, which moves on. With it set, an oc of another version is replaced.
+    local want="${OC_VERSION:-}"
+    local have=""
     if command -v oc &>/dev/null; then
+        have="$(oc version --client 2>/dev/null | sed -n 's/^Client Version: //p' | head -1)"
+    fi
+    if command -v oc &>/dev/null && { [[ -z "${want}" ]] || [[ "${have}" == "${want}" ]]; }; then
         echo "    oc already installed: $(oc version --client 2>/dev/null | head -1)"
     else
-        OC_URL="https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable/openshift-client-linux.tar.gz"
+        OC_URL="https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${want:-stable}/openshift-client-linux.tar.gz"
         echo "    Downloading from ${OC_URL}..."
         TMP_OC=$(mktemp -d)
         curl -sL "${OC_URL}" | tar xz -C "${TMP_OC}"
@@ -652,14 +667,21 @@ EOF
 install_vault() {
     echo "==> Installing Vault CLI..."
 
-    if command -v vault &>/dev/null; then
+    # VAULT_VERSION (for example 2.0.4) pins the release so every host gets the same one; unset installs the newest
+    # in the HashiCorp repository. With it set, a vault of another version is replaced.
+    local want="${VAULT_VERSION:-}"
+    if command -v vault &>/dev/null && { [[ -z "${want}" ]] || [[ "$(vault --version)" == *"v${want}"* ]]; }; then
         echo "    vault already installed: $(vault --version)"
     else
         HASHICORP_REPO="/etc/yum.repos.d/hashicorp.repo"
         if [[ ! -f "${HASHICORP_REPO}" ]]; then
             dnf config-manager --add-repo https://rpm.releases.hashicorp.com/RHEL/hashicorp.repo
         fi
-        dnf install -y vault
+        if [[ -n "${want}" ]]; then
+            dnf install -y "vault-${want}" || dnf downgrade -y "vault-${want}"
+        else
+            dnf install -y vault
+        fi
         echo "    vault installed: $(vault --version)"
     fi
 }

@@ -30,7 +30,9 @@
 
 - name: Download osac CLI
   ansible.builtin.get_url:
-    url: "https://github.com/osac-project/osac/releases/download/v{{ osac_version }}/osac_Linux_x86_64"
+    # osac-project/osac hosts the releases of several components, each tagged <component>/vX.Y.Z (OSAC-3467), so the
+    # fulfillment-service CLI is under fulfillment-service/v<version>; a bare v<version> tag does not exist (404).
+    url: "https://github.com/osac-project/osac/releases/download/fulfillment-service/v{{ osac_version }}/osac_Linux_x86_64"
     dest: /usr/local/bin/osac
     mode: "0755"
   when: not _osac_up_to_date

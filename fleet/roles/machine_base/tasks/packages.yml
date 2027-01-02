@@ -30,6 +30,16 @@
       - iputils
     state: present
 
+# libvirt 12.9+ (dnsmasq files unreadable, clones never get their address) and crun 1.31 (--cap-drop all fails)
+# break the E2E jobs on a fresh host. See scripts/pin-packages.sh.
+- name: Hold libvirt and crun at the versions the E2E jobs work with
+  ansible.builtin.script: "{{ playbook_dir }}/../../scripts/pin-packages.sh"
+  environment:
+    LIBVIRT_VERSION: "{{ libvirt_version | default('12.8.0-1.el10') }}"
+    CRUN_VERSION: "{{ crun_version | default('1.28-1.el10') }}"
+  register: _pin_packages
+  changed_when: "'->' in _pin_packages.stdout"
+
 - name: Install ansible-builder (needed for AAP execution-environment images)
   ansible.builtin.pip:
     name: ansible-builder

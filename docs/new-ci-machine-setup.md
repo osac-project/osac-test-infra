@@ -12,6 +12,14 @@ Step-by-step guide for adding a new bare-metal machine as an OSAC e2e CI runner.
 
 ### 1. Machine initialization
 
+**Preferred: the fleet playbook.** It runs these steps with the tool versions the fleet is pinned to (`osac_version`,
+`oc_version`, `vault_version` and `cluster_tool_version` in `fleet/inventory/group_vars/all.yml`), so a new host matches
+the others instead of getting whatever is "latest" that day, and it adds the `osac-ci-1` entry to `/etc/hosts`. Add the
+host to `fleet/inventory/hosts.yml` (with its public IP as `ansible_host` if it has no DNS record), accept its SSH host
+key once, then run `ansible-playbook fleet/playbooks/site.yml --limit <host>` and
+`ansible-playbook fleet/playbooks/verify.yml --limit <host>` (see `fleet/README.md`). The rest of this step is the same
+thing done by hand.
+
 SSH into the new machine as root and clone the repo:
 
 ```bash
@@ -29,7 +37,7 @@ This runs all steps in order:
 
 | Step | What it does |
 |------|-------------|
-| `packages` | Install system packages: libvirt, qemu-kvm, podman, haproxy, pigz, skopeo, jq, etc. |
+| `packages` | Install system packages: libvirt, qemu-kvm, podman, haproxy, pigz, skopeo, jq, etc. Holds libvirt at 12.8 and crun at 1.28 (`scripts/pin-packages.sh`): libvirt 12.9+ writes dnsmasq files that dnsmasq cannot read, so cluster clones never get their address (jobs fail at "Boot cluster clone"), and crun 1.31 fails containers started with `--cap-drop all` (caas and bmaas jobs fail at "Setup virtual BareMetalHosts"). |
 | `runner-user` | Create `github-runner` user with libvirt group, passwordless sudo, and SSH keys |
 | `services` | Enable libvirtd, haproxy (SNI config), podman.socket; open firewall ports |
 | `oc` | Install OpenShift CLI from official mirror |
@@ -85,9 +93,26 @@ tunnels via SSH into the central Vault and fetches its own AppRole
 
 ```bash
 cd osac-test-infra
-export VAULT_TOKEN='<central vault root token>'   # from the central host's ~/.vault-server/.vault-init.json
+export VAULT_TOKEN='<central vault root token>'   # from the backup of the central vault's init output (see below)
 ./vault/scripts/vault-setup.sh --agent osac-ci-1.redhat.com
 ```
+
+**The root token.** On `osac-ci-1` the central Vault is a container run by root and the init file is *not* on the
+machine, so there is no `~/.vault-server/.vault-init.json` to read there; use the backup copy that was taken when the
+central Vault was initialized. Do not put the token on a command line or in a file on the agent: pass it on stdin
+(`ssh root@<host> 'IFS= read -r VAULT_TOKEN; export VAULT_TOKEN; runuser -l github-runner -w VAULT_TOKEN -c ...'`).
+
+**The tunnel key.** The script generates `~/.vault-server/.ssh/vault_tunnel_ed25519` (comment `vault-tunnel@<hostname>`)
+and then waits for you to authorize it on the central host. Authorize it in `github-runner`'s `authorized_keys` on
+`osac-ci-1` with exactly the options every existing agent has, so the key can do nothing but forward to Vault:
+
+```
+restrict,port-forwarding,permitopen="127.0.0.1:8200",permitopen="localhost:8200",command="/bin/false" ssh-ed25519 AAAA... vault-tunnel@<hostname>
+```
+
+To set up several hosts without the pause, create the key on each (`ssh-keygen -t ed25519 -N '' -f ~/.vault-server/.ssh/vault_tunnel_ed25519 -C
+"vault-tunnel@$(hostname)"` as `github-runner`), authorize them all on the central host, then run the script with
+`VAULT_AGENT_KEY_AUTHORIZED=1`.
 
 **Before running this**, make sure `osac-ci-1.redhat.com` resolves to the
 central host's **public** IP in this machine's `/etc/hosts` (check an
@@ -152,25 +177,24 @@ Get a registration token (expires in 1 hour):
 gh api -X POST orgs/osac-project/actions/runners/registration-token --jq .token
 ```
 
-Install runners as the `github-runner` user:
+Install the runners **as root** (`ssh root@<host>`), 5 per host like the rest of the fleet:
 
 ```bash
-su - github-runner
-./scripts/runners/action-runners-setup.sh <TOKEN> <NUM_RUNNERS>
+LABELS="self-hosted,osac-<N>" ./scripts/runners/action-runners-setup.sh <TOKEN> 5
 ```
 
-**Note:** this script installs/starts each runner's systemd service via
-`sudo ./svc.sh install|start`, which is a one-time provisioning action, not
-part of `github-runner`'s scoped sudo allowlist (see Troubleshooting below).
-On a host with the scoped policy already applied, run those two `svc.sh`
-calls as root directly instead (`cd` into each `runner-N` directory as
-root and run `./svc.sh install github-runner` / `./svc.sh start`) rather
-than expecting them to succeed from the `su - github-runner` shell above.
+The script then does the work that needs no privilege as `github-runner` (the download, `config.sh`, the runner files,
+via `runuser`) and only `svc.sh install|start` as root. That is needed because `github-runner`'s `sudo` is scoped to
+the e2e commands (see Troubleshooting below) and does not include the runner's own `svc.sh`, so run as
+`github-runner` the script stops at the service install. Run as an ordinary user it still calls `sudo ./svc.sh`.
 
 Each runner gets:
-- Labels: `self-hosted`, `osac-ci` (matches `runs-on: osac-ci` in workflows)
+- Labels: `LABELS` plus the `Linux` and `X64` labels `config.sh` always adds. Without `LABELS` the script uses
+  `self-hosted,osac-ci` (matches `runs-on: osac-ci` in workflows), which makes the machine take e2e jobs at once. To
+  register a machine that must not take jobs yet, label it only with its own name (`osac-<N>`) and add `osac-ci` in the
+  runners settings of the organization when it should start.
 - Name: `<hostname>-runner-01`, `<hostname>-runner-02`, etc.
-- Base directory: `~/action-runners/runner-N/`
+- Base directory: `~github-runner/action-runners/runner-N/`
 
 ### 6. Re-run podman setup
 
@@ -184,11 +208,19 @@ This second run detects the newly created runner systemd services and configures
 
 ### 7. Pull cluster flavors
 
+The flavors in use are `sno-4-22` (the default of the full-install workflows) and `mno-3node-24gb` (the large VMaaS
+runs). The repository `quay.io/osac-project/cluster-flavors` is private, so the pull needs a quay login, which the
+workflows set up themselves; a host without the flavors pulls them on its first job. Together they take about 130 GB.
+
+Once the host has its Vault agent (step 2b), `sudo scripts/runners/pull-cluster-flavors.sh` pulls both with the login the jobs use
+(the CI quay robot account from Vault) and removes the login again; the commands below are the same thing by hand.
+
 As `github-runner`, pull the required cluster flavors:
 
 ```bash
 su - github-runner
-sudo python3 /usr/local/bin/cluster-tool pull quay.io/osac-project/cluster-flavors:vmaas
+sudo python3 /usr/local/bin/cluster-tool pull quay.io/osac-project/cluster-flavors:sno-4-22
+sudo python3 /usr/local/bin/cluster-tool pull quay.io/osac-project/cluster-flavors:mno-3node-24gb
 ```
 
 This creates the `state.json` file that the e2e workflow checks during its preflight.

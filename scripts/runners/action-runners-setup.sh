@@ -13,6 +13,12 @@
 # EXAMPLE:
 #   ./action-runners-setup.sh AABBCCDDEE112233445566 2
 #
+# RUN AS ROOT (recommended on a host set up by machine-init.sh): github-runner's sudo is scoped to the e2e commands and
+# does not include the runner's own "svc.sh install|start", so as github-runner this script stops at the service
+# install. Run it as root instead (ssh root@<host>): the downloads, config.sh and the runner files then belong to
+# RUNNER_USER (default github-runner, via runuser) and only svc.sh runs as root. Run as a normal user it behaves as
+# before, calling "sudo ./svc.sh".
+#
 # LABELS, BASE_DIR, and RUNNER_NAME_PREFIX can be overridden via env vars to
 # register a dedicated runner (distinct name/directory, so it doesn't
 # collide with or replace the default e2e runners) for a different purpose
@@ -35,7 +41,27 @@ TOKEN="${1:-}"
 NUM_RUNNERS="${2:-1}"
 URL="https://github.com/osac-project"
 RUNNER_VERSION="2.339.1"
-BASE_DIR="${BASE_DIR:-$HOME/action-runners}"
+# The user the runners run as. As root that is RUNNER_USER (default github-runner); otherwise whoever runs the script.
+if [ "$(id -u)" -eq 0 ]; then
+    RUN_AS_USER="${RUNNER_USER:-github-runner}"
+    if ! id "$RUN_AS_USER" >/dev/null 2>&1; then
+        echo -e "${RED}${BOLD}ERROR: user $RUN_AS_USER does not exist (run scripts/machine-init.sh first).${RESET}"
+        exit 1
+    fi
+    RUNNER_HOME="$(getent passwd "$RUN_AS_USER" | cut -d: -f6)"
+    # config.sh refuses to run as root. It records its PATH in .path, which becomes the PATH of every job, so give
+    # it the runner user's login PATH (with ~/.local/bin, where "pip install --user" tools such as sushy-emulator
+    # live) rather than root's.
+    RUNNER_LOGIN_PATH="$(runuser -l "$RUN_AS_USER" -c 'echo $PATH')"
+    AS_RUNNER=(runuser -u "$RUN_AS_USER" -- env "PATH=$RUNNER_LOGIN_PATH")
+    SVC_SUDO=()                               # already root
+else
+    RUN_AS_USER="$(whoami)"
+    RUNNER_HOME="$HOME"
+    AS_RUNNER=()
+    SVC_SUDO=(sudo)
+fi
+BASE_DIR="${BASE_DIR:-$RUNNER_HOME/action-runners}"
 LABELS="${LABELS:-self-hosted,osac-ci}"
 RUNNER_NAME_PREFIX="${RUNNER_NAME_PREFIX:-runner}"
 HOST_PREFIX=$(hostname -s)
@@ -58,10 +84,11 @@ echo -e "${GREEN}Hostname prefix: $HOST_PREFIX${RESET}"
 echo -e "${GREEN}Runners to create: $NUM_RUNNERS${RESET}"
 echo -e "${GREEN}Labels: $LABELS${RESET}"
 echo -e "${GREEN}Base directory: $BASE_DIR${RESET}"
+echo -e "${GREEN}Runs as: $RUN_AS_USER${RESET}"
 echo ""
 
 # Ensure base directory exists
-mkdir -p "$BASE_DIR"
+"${AS_RUNNER[@]}" mkdir -p "$BASE_DIR"
 cd "$BASE_DIR" || { echo -e "${RED}Failed to access $BASE_DIR${RESET}"; exit 1; }
 
 # Download runner tarball
@@ -69,11 +96,11 @@ TARBALL="actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
 
 if [ -f "$TARBALL" ]; then
     echo -e "${YELLOW}Removing existing tarball to ensure fresh download...${RESET}"
-    rm -f "$TARBALL"
+    "${AS_RUNNER[@]}" rm -f "$TARBALL"
 fi
 
 echo -e "${GREEN}Downloading runner v${RUNNER_VERSION}...${RESET}"
-if curl -o "$TARBALL" -L "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/${TARBALL}"; then
+if "${AS_RUNNER[@]}" curl -o "$TARBALL" -L "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/${TARBALL}"; then
     if tar -tzf "$TARBALL" > /dev/null 2>&1; then
         echo -e "${GREEN}Download verified${RESET}"
     else
@@ -106,14 +133,14 @@ for i in $(seq 1 "$NUM_RUNNERS"); do
         fi
 
         echo -e "${YELLOW}Removing existing (inactive) runner directory...${RESET}"
-        (cd "$RUNNER_DIR" && sudo ./svc.sh stop 2>/dev/null || true)
-        (cd "$RUNNER_DIR" && sudo ./svc.sh uninstall 2>/dev/null || true)
+        (cd "$RUNNER_DIR" && "${SVC_SUDO[@]}" ./svc.sh stop 2>/dev/null || true)
+        (cd "$RUNNER_DIR" && "${SVC_SUDO[@]}" ./svc.sh uninstall 2>/dev/null || true)
         rm -rf "$RUNNER_DIR"
     fi
 
-    mkdir -p "$RUNNER_DIR"
+    "${AS_RUNNER[@]}" mkdir -p "$RUNNER_DIR"
     echo -e "${GREEN}Extracting runner files...${RESET}"
-    if ! tar xzf "$BASE_DIR/$TARBALL" -C "$RUNNER_DIR"; then
+    if ! "${AS_RUNNER[@]}" tar xzf "$BASE_DIR/$TARBALL" -C "$RUNNER_DIR"; then
         echo -e "${RED}Failed to extract runner${RESET}"
         exit 1
     fi
@@ -121,7 +148,7 @@ for i in $(seq 1 "$NUM_RUNNERS"); do
     cd "$RUNNER_DIR" || { echo -e "${RED}Failed to cd to $RUNNER_DIR${RESET}"; exit 1; }
 
     echo -e "${GREEN}Configuring runner...${RESET}"
-    if ! ./config.sh --url "$URL" \
+    if ! "${AS_RUNNER[@]}" ./config.sh --url "$URL" \
                 --token "$TOKEN" \
                 --name "$RUNNER_NAME" \
                 --labels "$LABELS" \
@@ -132,12 +159,12 @@ for i in $(seq 1 "$NUM_RUNNERS"); do
     fi
 
     echo -e "${GREEN}Installing systemd service...${RESET}"
-    if ! sudo ./svc.sh install "$(whoami)"; then
+    if ! "${SVC_SUDO[@]}" ./svc.sh install "$RUN_AS_USER"; then
         echo -e "${RED}Service installation failed${RESET}"
         exit 1
     fi
 
-    if ! sudo ./svc.sh start; then
+    if ! "${SVC_SUDO[@]}" ./svc.sh start; then
         echo -e "${RED}Service start failed${RESET}"
         exit 1
     fi

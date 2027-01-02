@@ -21,3 +21,12 @@
   register: _cluster_tool_result
   changed_when: true
   failed_when: _cluster_tool_result.rc != 0
+
+# machine-init.sh installs cluster-tool from the main branch. The fleet runs a tagged release instead: this puts
+# the pinned tag in place through the same root-owned helper as the "Fleet cluster-tool install" workflow (it
+# was installed by the runner-user step, which runs before this one).
+- name: Install the pinned cluster-tool release
+  ansible.builtin.command: "/usr/local/sbin/osac-install-cluster-tool {{ cluster_tool_version }}"
+  register: _cluster_tool_pin
+  when: (cluster_tool_version | default('')) | length > 0
+  changed_when: "'already matches' not in _cluster_tool_pin.stdout"

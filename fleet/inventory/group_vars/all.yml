@@ -8,7 +8,22 @@
 # last touched, instead of drifting based on install date (the failure mode
 # of scripts/machine-init.sh's install_osac(), which always resolves
 # "latest" unless OSAC_VERSION is set for that one invocation).
-osac_version: ""
+osac_version: "0.0.85"
+
+# The other tools are pinned the same way, to what the newest hosts (osac-11 through osac-15) run, so a host built
+# today matches one built months ago instead of getting whatever is "latest" on the day. Leave one empty to
+# fall back to machine-init.sh's own default for it (oc: the stable channel, vault: the newest in the HashiCorp
+# repository, cluster-tool: the main branch of its repository).
+# The public address of osac-ci-1, the central host (Vault and monitoring). Written to /etc/hosts as
+# osac-ci-1.redhat.com; see roles/machine_base/tasks/hosts.yml.
+central_host_ip: "169.63.211.54"
+
+oc_version: "4.22.8"
+vault_version: "2.0.4"
+# A cluster-tool release tag. It is installed through the root-owned osac-install-cluster-tool helper, the same
+# way the "Fleet cluster-tool install" workflow does, so the version record in
+# /usr/local/share/cluster-tool/VERSION is written too.
+cluster_tool_version: "v1.0.4"
 
 # Matches scripts/machine-init.sh's create_runner_user() RUNNER_COUNT default
 # (osac-ci-1's current topology). Override per-host if a machine runs a

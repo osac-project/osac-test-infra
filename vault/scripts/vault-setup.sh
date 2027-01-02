@@ -10,6 +10,8 @@
 #               Tunnel-only setup for agent runners.  Connects to the central
 #               Vault via an SSH tunnel and fetches AppRole credentials.
 #               Requires VAULT_TOKEN env var (root token of central vault).
+#               VAULT_AGENT_KEY_AUTHORIZED=1 skips the pause for adding the
+#               tunnel key to the central host (it was added beforehand).
 #
 # Central phases:
 #   1.  Create directory layout under ~/.vault-server/
@@ -160,8 +162,14 @@ if [[ "${MODE}" == "agent" ]]; then
     echo ""
     cat "${KEY_FILE}.pub"
     echo ""
-    echo "  Press Enter once the key has been added (or Ctrl+C to abort)..."
-    read -r
+    # VAULT_AGENT_KEY_AUTHORIZED=1 skips the wait: the key (the path above, comment vault-tunnel@<hostname>) was
+    # already authorized on the central host, which is what scripted setups of several hosts do.
+    if [[ "${VAULT_AGENT_KEY_AUTHORIZED:-}" == "1" ]]; then
+        echo "  VAULT_AGENT_KEY_AUTHORIZED=1: not waiting for the key to be added."
+    else
+        echo "  Press Enter once the key has been added (or Ctrl+C to abort)..."
+        read -r
+    fi
 
     ###########################################################################
     # Agent Phase 3: Install vault-tunnel.service, stop local vault
