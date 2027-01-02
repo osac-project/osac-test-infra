@@ -10,7 +10,7 @@ inputs:
   version:
     description: "grpcurl release version to install (without the leading v)"
     required: false
-    default: "1.9.1"
+    default: "1.9.4"
 
 runs:
   using: composite

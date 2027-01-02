@@ -670,7 +670,7 @@ install_vault() {
 install_grpcurl() {
     echo "==> Installing grpcurl..."
 
-    local version="1.9.3"
+    local version="1.9.4"
 
     if command -v grpcurl &>/dev/null && [[ "$(grpcurl --version 2>&1)" == *"${version}"* ]]; then
         echo "    grpcurl already installed: $(grpcurl --version)"
@@ -679,7 +679,7 @@ install_grpcurl() {
 
     local rpm="grpcurl_${version}_linux_amd64.rpm"
     local url="https://github.com/fullstorydev/grpcurl/releases/download/v${version}/${rpm}"
-    local sha256="6315dff469ce9ba4aedb39f1b830bfdd276a155095d51129393579a62c8190ab"
+    local sha256="535fad8f058f1486cad44c10768bbcefdef28fa1efb9bdf54e9010cac0ed2014"
     local tmp
     tmp=$(mktemp -d)
     trap 'rm -rf "${tmp}"' RETURN
