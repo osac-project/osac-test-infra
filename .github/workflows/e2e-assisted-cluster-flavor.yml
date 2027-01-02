@@ -116,6 +116,7 @@ jobs:
           roleId: ${{ steps.setup.outputs.role-id }}
           secretId: ${{ steps.setup.outputs.secret-id }}
           exportEnv: false
+          outputToken: true
           secrets: |
             secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
             secret/data/osac/e2e/aap-license license | AAP_LICENSE ;
@@ -124,13 +125,15 @@ jobs:
         shell: bash
         env:
           PULL_SECRET: ${{ steps.vault-secrets.outputs.PULL_SECRET }}
-          AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
+          VAULT_TOKEN: ${{ steps.vault-secrets.outputs.vault_token }}
         run: |
           jq -e '(.auths | type == "object")' <(printf '%s' "${PULL_SECRET}") > /dev/null
           umask 077
           printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
           chmod 600 "$RUNNER_TEMP/pull-secret-${{ github.run_id }}.json"
-          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
+          # An environment variable holds at most 128 KiB, and the license can be bigger.
+          curl -fsS --retry 3 -H @- http://127.0.0.1:8200/v1/secret/data/osac/e2e/aap-license \
+            <<< "X-Vault-Token: ${VAULT_TOKEN}" | jq -er .data.data.license | base64 -d > "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
           python3 -c 'import sys, zipfile; sys.exit(not zipfile.is_zipfile(sys.argv[1]))' "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
           chmod 600 "$RUNNER_TEMP/aap-license-${{ github.run_id }}.zip"
 

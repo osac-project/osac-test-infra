@@ -112,6 +112,7 @@ jobs:
           roleId: ${{ steps.setup.outputs.role-id }}
           secretId: ${{ steps.setup.outputs.secret-id }}
           exportEnv: false
+          outputToken: true
           secrets: |
             secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
             secret/data/osac/e2e/aap-license license | AAP_LICENSE ;
@@ -122,7 +123,7 @@ jobs:
         shell: bash
         env:
           PULL_SECRET: ${{ steps.vault-secrets.outputs.PULL_SECRET }}
-          AAP_LICENSE: ${{ steps.vault-secrets.outputs.AAP_LICENSE }}
+          VAULT_TOKEN: ${{ steps.vault-secrets.outputs.vault_token }}
           QUAY_USER: ${{ steps.vault-secrets.outputs.QUAY_USER }}
           QUAY_PASSWORD: ${{ steps.vault-secrets.outputs.QUAY_PASSWORD }}
         run: |
@@ -131,7 +132,9 @@ jobs:
             <(printf '%s' "${PULL_SECRET}") \
             > "$RUNNER_TEMP/pull-secret.json"
           chmod 600 "$RUNNER_TEMP/pull-secret.json"
-          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
+          # An environment variable holds at most 128 KiB, and the license can be bigger.
+          curl -fsS --retry 3 -H @- http://127.0.0.1:8200/v1/secret/data/osac/e2e/aap-license \
+            <<< "X-Vault-Token: ${VAULT_TOKEN}" | jq -er .data.data.license | base64 -d > "$RUNNER_TEMP/aap-license.zip"
           chmod 600 "$RUNNER_TEMP/aap-license.zip"
 
       - name: Fetch CaaS Route 53 credentials

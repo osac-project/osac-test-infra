@@ -136,6 +136,7 @@ jobs:
           roleId: ${{ steps.approle.outputs.role-id }}
           secretId: ${{ steps.approle.outputs.secret-id }}
           exportEnv: false
+          outputToken: true
           secrets: |
             secret/data/osac/e2e/pull-secret dockerconfigjson | PULL_SECRET ;
             secret/data/osac/e2e/aap-license license | AAP_LICENSE ;
@@ -146,11 +147,12 @@ jobs:
       - name: Write secrets
         env:
           PULL_SECRET: ${{ steps.vault.outputs.PULL_SECRET }}
-          AAP_LICENSE: ${{ steps.vault.outputs.AAP_LICENSE }}
+          VAULT_TOKEN: ${{ steps.vault.outputs.vault_token }}
           SNAPSHOT_REGISTRY_AUTH: ${{ steps.vault.outputs.SNAPSHOT_REGISTRY_AUTH }}
           QUAY_USER: ${{ steps.vault.outputs.QUAY_USER }}
           QUAY_PASSWORD: ${{ steps.vault.outputs.QUAY_PASSWORD }}
         run: |
+          set -o pipefail
           mkdir -p "${HOME}/.config/containers"
 
           # Merge OCP pull-secret with snapshot registry auth into a single
@@ -176,7 +178,9 @@ jobs:
           printf '%s' "${PULL_SECRET}" > "$RUNNER_TEMP/pull-secret.json"
           chmod 600 "$RUNNER_TEMP/pull-secret.json"
 
-          printf '%s' "${AAP_LICENSE}" | base64 -d > "$RUNNER_TEMP/aap-license.zip"
+          # An environment variable holds at most 128 KiB, and the license can be bigger.
+          curl -fsS --retry 3 -H @- http://127.0.0.1:8200/v1/secret/data/osac/e2e/aap-license \
+            <<< "X-Vault-Token: ${VAULT_TOKEN}" | jq -er .data.data.license | base64 -d > "$RUNNER_TEMP/aap-license.zip"
           chmod 600 "$RUNNER_TEMP/aap-license.zip"
 
       - name: Prepare cluster environment
