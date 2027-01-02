@@ -271,10 +271,10 @@ class PublishPrivateArtifactsTest(unittest.TestCase):
     def stub_curl(self, body: str, status: int = 0) -> None:
         stub = self.bin / "curl"
         stub.write_text(
-            "#!/bin/bash\n"
-            'while [[ $# -gt 0 ]]; do if [[ $1 == -d ]]; then printf "%s" "$2" > "$REQUEST_BODY"; fi; '
+            "#!/bin/bash\nout=/dev/stdout\n"
+            'while [[ $# -gt 0 ]]; do if [[ $1 == -o ]]; then out=$2; fi; if [[ $1 == -d ]]; then printf "%s" "$2" > "$REQUEST_BODY"; fi; '
             'if [[ $1 == https://* ]]; then printf "%s\\n" "$1" > "$REQUEST_BODY.url"; fi; shift; done\n'
-            f"printf '%s' {shlex.quote(body)}\nexit {status}\n"
+            f"printf '%s' {shlex.quote(body)} > \"$out\"\nexit {status}\n"
         )
         stub.chmod(0o755)
         self.environment["REQUEST_BODY"] = str(self.request)

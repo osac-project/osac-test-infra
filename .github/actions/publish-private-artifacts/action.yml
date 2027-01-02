@@ -149,17 +149,24 @@ runs:
               source_run_url: $run_url, source_workflow: $workflow, source_job: $job,
               source_sha: $sha, source_ref: $ref, source_event: $event,
               source_actor: $actor, source_runner: $runner}}')
-        if ! RESP=$(curl -fsS -X POST \
+        # A single GitHub error must not fail a job whose tests passed: --retry covers 429, 5xx and timeouts. A second
+        # dispatch is harmless: the first collect run deletes the files, and a later one finds nothing.
+        # The answer goes to a file, which curl empties before each attempt; on stdout a cut-off answer would stay in
+        # front of the good one. --retry-max-time stops a long Retry-After of the server from holding the job.
+        RESP_FILE="${RUNNER_TEMP}/publish-private-artifacts-response.json"
+        : > "${RESP_FILE}"
+        if ! curl -fsS -o "${RESP_FILE}" --retry 4 --retry-delay 5 --retry-max-time 180 \
+            --connect-timeout 10 --max-time 30 -X POST \
             -H "Authorization: Bearer ${GH_DISPATCH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${PRIVATE_REPO}/actions/workflows/${WORKFLOW}/dispatches" \
-            -d "${BODY}"); then
+            -d "${BODY}"; then
           # No host or path here: this log is public. The runner that ran
           # this job is named in the job header.
           echo "::error::Could not dispatch ${WORKFLOW} in ${PRIVATE_REPO}. The staged files stay on the runner host until a later job there prunes them, after a day."
           exit 1
         fi
-        URL=$(jq -r '.html_url // empty' <<<"${RESP}")
+        URL=$(jq -r '.html_url // empty' "${RESP_FILE}")
         if [[ -z "${URL}" ]]; then
           URL="https://github.com/${PRIVATE_REPO}/actions/workflows/${WORKFLOW}"
         fi
